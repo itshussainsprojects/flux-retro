@@ -594,6 +594,9 @@ func one(sub *subject, edit gitops.Edit, subject, action string, done func(Workl
 type automationRequest struct {
 	Automated *bool   `json:"automated"`
 	Policy    *string `json:"policy"`
+	// Unpin, with automating a chart, also takes the image tags out of the
+	// values of the HelmReleases that install it (WEB-22).
+	Unpin bool `json:"unpin"`
 }
 
 func (s *Server) setAutomation(r *http.Request, u auth.User) (int, any, *apiError) {
@@ -609,6 +612,9 @@ func (s *Server) setAutomation(r *http.Request, u auth.User) (int, any, *apiErro
 		return 0, nil, e
 	}
 
+	if req.Unpin && (!*req.Automated || sub.w.Kind != flux.KindChart) {
+		return 0, nil, fail(http.StatusBadRequest, "BadRequest", `"unpin" goes with automating a chart: it hands the images of its releases over to it`)
+	}
 	if *req.Automated {
 		if e := s.chartLed(r.Context(), sub); e != nil {
 			return 0, nil, e
@@ -640,7 +646,7 @@ func (s *Server) setAutomation(r *http.Request, u auth.User) (int, any, *apiErro
 		s.pairOperator(r.Context(), u, sub, &ch)
 	}
 	if sub.w.Kind == flux.KindChart && want {
-		s.leadReleases(r.Context(), u, sub, &ch)
+		s.leadReleases(r.Context(), u, sub, &ch, req.Unpin)
 	}
 	return s.run(r, u, ch)
 }

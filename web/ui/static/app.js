@@ -570,7 +570,18 @@ function releaseDrawer(drawer, r, close) {
       h("p", {}, x.text),
       ...x.caveats.map((c) => h("p", { class: "caveat" }, c)),
       !x.on && !x.enabled && x.reason && h("p", { class: "why" }, x.reason),
-      x.action && h("div", { class: "actions" }, button(x.action, x.w, x.action.action === "automate" && "auto")),
+      x.unpin && !x.on && x.enabled && h("p", { class: "hint" }, x.unpin.offer),
+      x.unpin && x.on && h("p", { class: "caveat" }, x.unpin.still),
+      (x.action || x.more) &&
+        h(
+          "div",
+          { class: "actions" },
+          x.action && x.action.action === "automate" && x.unpin
+            ? h("button", { type: "button", class: "btn", onclick: () => askChartWay(x) }, icon("auto"), x.action.label)
+            : x.action && button(x.action, x.w, x.action.action === "automate" && "auto"),
+          x.more &&
+            h("button", { type: "button", class: "btn", disabled: !x.more.enabled, title: x.more.enabled ? "" : x.more.reason, onclick: () => askUnpin(x) }, x.more.label),
+        ),
     );
 
   const member = (m) => {
@@ -1130,20 +1141,26 @@ function askAutomateRelease(r) {
         input.checked = x.way === choice.chosen;
         return input;
       });
+      const boxes = choice.ways.map((x) => x.unpin && unpinBox(x.unpin, "f-unpin-" + x.way));
       body.append(
         h(
           "div",
           { class: "ways" },
           ...choice.ways.map((x, i) =>
             h(
-              "label",
-              { class: "way" + (x.enabled ? "" : " off") + (x.recommended ? " recommended" : ""), for: inputs[i].id },
+              "div",
+              { class: "way" + (x.enabled ? "" : " off") + (x.recommended ? " recommended" : "") },
               inputs[i],
               h(
                 "div",
                 {},
-                h("div", { class: "way-head" }, h("span", { class: "name" }, x.title), x.recommended && h("span", { class: "badge" }, "Recommended"), x.on && h("span", { class: "mark" }, "on")),
-                h("p", {}, x.text),
+                h(
+                  "label",
+                  { for: inputs[i].id },
+                  h("div", { class: "way-head" }, h("span", { class: "name" }, x.title), x.recommended && h("span", { class: "badge" }, "Recommended"), x.on && h("span", { class: "mark" }, "on")),
+                  h("p", {}, x.text),
+                ),
+                x.enabled && boxes[i] && boxes[i].el,
                 ...x.caveats.map((c) => h("p", { class: "caveat" }, c)),
                 !x.enabled && x.reason && h("p", { class: "why" }, x.reason),
               ),
@@ -1152,12 +1169,45 @@ function askAutomateRelease(r) {
         ),
       );
       return () => {
-        const picked = choice.ways.find((x, i) => inputs[i].checked && x.enabled);
-        if (!picked) return { error: "Neither way can be chosen for this release." };
-        return { req: L.automationRequest(picked.w, true) };
+        const at = choice.ways.findIndex((x, i) => inputs[i].checked && x.enabled);
+        if (at < 0) return { error: "Neither way can be chosen for this release." };
+        return { req: L.automationRequest(choice.ways[at].w, true, undefined, { unpin: !!boxes[at] && boxes[at].input.checked }) };
       };
     },
   });
+}
+
+// unpinBox is the offer, taken to begin with, to take an image's tag out of
+// a release's values when its chart is chosen (UI-24).
+function unpinBox(unpin, id) {
+  const input = h("input", { type: "checkbox", id });
+  input.checked = true;
+  const kept = h("p", { class: "caveat" }, unpin.kept);
+  kept.hidden = true;
+  input.addEventListener("change", () => (kept.hidden = input.checked));
+  return {
+    input,
+    el: h("div", { class: "unpin" }, h("label", { for: id }, input, h("span", {}, unpin.label)), h("p", { class: "hint" }, [unpin.also, unpin.unknown].filter(Boolean).join(" ")), kept),
+  };
+}
+
+// askChartWay asks the same of a chart chosen in the detail (UI-24).
+function askChartWay(x) {
+  const text = L.confirmation("automate", x.w, state.me, { pair: L.oneWayNote(x.w, state.workloads) });
+  ask({
+    ...text,
+    form: (body) => {
+      const box = unpinBox(x.unpin, "f-unpin");
+      body.append(box.el);
+      return () => ({ req: L.automationRequest(x.w, true, undefined, { unpin: box.input.checked }) });
+    },
+  });
+}
+
+// askUnpin takes a tag left in the values out, under a chart that is
+// automated already (UI-24).
+function askUnpin(x) {
+  ask({ ...L.confirmation("unpin", x.w, state.me, { unpin: x.unpin }), request: () => L.automationRequest(x.w, true, undefined, { unpin: true }) });
 }
 
 function askAction(action, w) {

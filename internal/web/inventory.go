@@ -104,8 +104,11 @@ type Container struct {
 	// list this image's tags to Flux as it is set up (WEB-3).
 	NeedsCredentials bool     `json:"needsCredentials,omitempty"`
 	Candidates       []string `json:"candidates,omitempty"`
-	// ChartDefault says the HelmRelease that renders the container does
-	// not name its image in its values: the chart decides the tag (WEB-19).
+	// Pin says how the values of the HelmRelease that renders the container
+	// decide its tag: locate.PinTag, PinImage or PinOther (WEB-19).
+	Pin string `json:"pin,omitempty"`
+	// ChartDefault says those values set no tag for the image: the chart
+	// decides it (WEB-19).
 	ChartDefault bool       `json:"chartDefault,omitempty"`
 	Status       string     `json:"status"`
 	Message      string     `json:"message,omitempty"`

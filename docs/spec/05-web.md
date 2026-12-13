@@ -173,9 +173,12 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
 - **WEB-19** A Deployment that a HelmRelease renders names that release's
   chart in `chart`, where the chart is an OCIRepository (DSC-10): its
   namespace and name, whether it is `automated`, and the range it
-  `follows`, if any. Each of its containers has `chartDefault` set when the
-  HelmRelease's values, as the cluster holds them, do not name its image:
-  the tag is then the chart's own and moves with the chart.
+  `follows`, if any. Each of its containers says how the HelmRelease's
+  values, as the cluster holds them, decide its tag: `pin` is `"tag"` when
+  they hold it in a `tag` of its own beside the `repository`, and `"image"`
+  when it is part of one `image: name:tag` string (LOC-13). With neither,
+  `chartDefault` is set: the values set no tag for the image, so the tag
+  is the chart's own and moves with the chart.
 - **WEB-20** A HelmRelease is upgraded one way: through its chart, or
   through an image tag in its values, not both from here. Turning
   automation on for a Deployment a HelmRelease renders is refused with
@@ -191,6 +194,24 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   so. A release declared in another repository or branch, or one the user
   may not change, is left as it is, and the plan's `notes` say that its
   image tag is still automated and where to stop it.
+- **WEB-22** `PUT …/automation?kind=OCIRepository` with
+  `{"automated": true, "unpin": true}` also hands the images of the
+  HelmReleases that install the chart over to it: for every container of a
+  Deployment such a release renders whose `pin` is `"tag"` (WEB-19), the
+  same commit removes that tag from the values (GIT-18), and the subject
+  says that the chart now decides the image. It does so whether or not the
+  chart was automated before, so a pin left behind can be removed later.
+  Where that leaves the values of a release setting no tag at all, the
+  commit also removes flux-retro's annotations from that HelmRelease, as
+  untracking does: its policy had those tags to follow and nothing else,
+  so the scanning for it ends too.
+  `unpin` with anything but automating a chart is `400`. A release that is
+  locked, declared in another repository or branch, or not the user's to
+  change, and an image whose `pin` is `"image"`, keep their tag, and the
+  plan's `notes` say which and why. In the plan's `rollout` (WEB-16) each
+  container handed over is an entry with `by: "chart"`, the tag running
+  now as `from`, and no `to`: the chart decides it, and flux-retro does
+  not read charts.
 
   Automating a FluxInstance also automates the operator's chart, as a
   second workload of the same commit, when that chart can be changed by the
@@ -327,9 +348,9 @@ three views: Deploy, History and Setup.
   and when it cannot be chosen, why: the release has no chart that
   flux-retro follows, the chart cannot be changed, or the values do not
   name the image (WEB-19), which then comes with the chart. The chart is
-  chosen to begin with whenever it can be. Where the values name an image,
-  the chart's way says that those values keep deciding that image's tag
-  until the line is taken out of them. Choosing leads to the review of
+  chosen to begin with whenever it can be. Where the values set an image's
+  tag, the chart's way says that those values keep deciding that tag for
+  as long as the line is in them (UI-24). Choosing leads to the review of
   that one change (UI-9). The row is automated when either way is, and
   says which.
 - **UI-23** Once a release's chart is automated or follows a range, its
@@ -339,6 +360,18 @@ three views: Deploy, History and Setup.
   on stays visible and can be stopped. Where an image tag is automated
   and the chart is not, the detail offers the move to the chart and says
   that the commit ends the image tag automation (WEB-21).
+- **UI-24** Where the values of a HelmRelease set an image's tag in a line
+  of its own (WEB-19), choosing the chart's way offers to take that line
+  out of the values in the same commit (WEB-22), and the offer is taken to
+  begin with: left in, the line outranks the chart's own image, and the
+  chart's version would move without it. It names the image and the tag,
+  and says what leaving the line in means. The same is asked wherever the
+  chart's way is chosen: in the row's choice and in the detail. A chart
+  that is automated already, with such a line still in the values, offers
+  in the detail to remove it. The review says for each image handed over
+  that it will come from the chart, and that the version is the chart's to
+  decide and is not known here. A tag written as part of one `image:`
+  string is not offered: the way says it has to be taken out by hand.
 - **UI-13** When there is no sign-in the page says so next to the user's name
   on every view, `LAN mode` (AUTH-10) or `auth disabled` (AUTH-9), with what
   that means, and offers no sign-out.

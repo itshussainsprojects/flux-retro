@@ -73,6 +73,10 @@ type Edit struct {
 	// Untrack removes every annotation in the P/ vocabulary from the manifest.
 	Untrack bool
 	Tag     *TagChange
+	// Unpin names containers of a Deployment a HelmRelease renders whose tag
+	// is to be taken out of the values, so that the chart decides it
+	// (GIT-18).
+	Unpin []string
 	// LiveImages, when set, makes adding a marker conditional on Git
 	// producing exactly the live image for that container (CTL-4).
 	LiveImages map[string]string
@@ -221,6 +225,9 @@ func (w *Writer) plan(tree *Tree, t Target, e Edit) []Problem {
 	if e.Tag != nil {
 		want(e.Tag.Container)
 	}
+	for _, c := range e.Unpin {
+		want(c)
+	}
 
 	res, lerr := locate.Find(tree.FS(), t.Source, wl)
 	if lerr != nil {
@@ -307,6 +314,29 @@ func (w *Writer) plan(tree *Tree, t Target, e Edit) []Problem {
 				return yamledit.SetScalar(b, site.Doc, site.Path, value)
 			})
 		}
+	}
+
+	// GIT-18: the tag's line goes, and with it whatever marker it carries.
+	for _, c := range e.Unpin {
+		site, ok := res.Sites[c]
+		if !ok {
+			le := res.Errors[c]
+			if le != nil && le.Reason != locate.ReasonValuesImageNotFound && le.Reason != locate.ReasonValuesTagUnset {
+				problems = append(problems, Problem{Container: c, Reason: le.Reason, Message: le.Message})
+			}
+			continue // the values set no tag: the chart decides it already
+		}
+		if t.Release == nil || !site.TagOnly || len(site.Path) == 0 {
+			problems = append(problems, Problem{
+				Container: c, Reason: locate.ReasonValuesTagNotSeparate,
+				Message: fmt.Sprintf("%s holds the tag of %s as part of one string, so there is no line of its own to take out; remove it by hand", site.File, site.Image),
+			})
+			continue
+		}
+		mapping := site.Path[:len(site.Path)-1]
+		edit(c, site.File, func(b []byte) ([]byte, error) {
+			return yamledit.RemoveMapEntry(b, site.Doc, mapping, "tag")
+		})
 	}
 
 	annPath := yamledit.Keys("metadata", "annotations")

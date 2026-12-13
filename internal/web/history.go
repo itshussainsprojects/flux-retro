@@ -111,6 +111,7 @@ var subjectActions = []struct{ prefix, action string }{
 	{"update images", "automation"},
 	{"stop automating ", "deautomate"},
 	{"automate ", "automate"},
+	{"let ", "unpin"},
 	{"untrack ", "untrack"},
 	{"track ", "track"},
 	{"unlock ", "unlock"},

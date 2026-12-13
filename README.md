@@ -85,6 +85,12 @@ followed, or an image released more often than its chart. Once the chart is
 automated or follows a range, flux-retro does not turn image tag automation
 on for that release, and automating the chart ends it in the same commit.
 
+A tag in the release's values outranks the chart's own image, so choosing
+the chart also offers, ticked, to take that tag out of the values in the
+same commit. The image then comes with the chart, and its own policy and
+scanning end with the tag. flux-retro does not read charts, so the review
+says the image will come from the chart and cannot say which version.
+
 Every change a person asks for in the UI is a Git commit, authored by that
 person, never a patch to the cluster. That is the difference between this and a
 dashboard that edits live objects, which Flux would revert on its next sync.
@@ -217,7 +223,8 @@ clicked.
   for any other tag, and the workload's own history.
 - A HelmRelease has one **Automate**, which asks which way: its chart's
   version, recommended and chosen already, or the image tag in its values.
-  The detail shows the way in use and offers the move to the chart.
+  The detail shows the way in use and offers the move to the chart. Either
+  place offers to take a tag that pins the image out of the values.
 - Every change is shown before it is made. The dialog names the repository,
   branch and author, then shows the dry run: the exact lines the commit will
   add and remove. Nothing is pushed until you confirm that.
@@ -324,7 +331,8 @@ release: sign-in with Pocket ID in 0.2.0.
   `ghcr.io/fluxcd`. A bootstrapped Flux is not upgraded.
 - Public images and charts, or ones the workload's own pull secret opens.
   No workload identity.
-- `GitRepository` sources tracking a branch only. No pull requests: commits
+- `GitRepository` sources tracking a branch only, written as `ref.branch`
+  or as `ref.name: refs/heads/…`. No pull requests: commits
   go straight to the tracked branch, so a branch that takes pull requests
   only cannot be written to.
 - It edits lines that exist. Where the Flux row suggests manifests to add,
@@ -348,7 +356,7 @@ release: sign-in with Pocket ID in 0.2.0.
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 189 numbered requirements, each cited by at least one test.
+of truth: 192 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests

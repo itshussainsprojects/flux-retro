@@ -997,7 +997,7 @@ const rendered = (over = {}, chartOver = {}) =>
     tracked: false,
     source: { ...workload().source, helmRelease: "default/podinfo-release" },
     chart: { namespace: "default", name: "podinfo-chart", ...chartOver },
-    containers: [{ name: "app", image: "ghcr.io/stefanprodan/podinfo", tag: "6.5.0", selected: false, status: "untracked" }],
+    containers: [{ name: "app", image: "ghcr.io/stefanprodan/podinfo", tag: "6.5.0", selected: false, status: "untracked", pin: "tag" }],
     ...over,
   });
 const tracked = (c) => ({ ...c, selected: true, policy: "semver:*", latest: "6.7.1", candidates: ["6.7.1"], status: "update-available" });
@@ -1085,10 +1085,10 @@ test("UI-22 one Automate, and one choice: the chart, recommended, before the ima
   assert.match(choice.lines[1], /upgraded one way/);
   assert.match(choice.ways[0].text, /one line in Git moves the whole release/);
   assert.match(choice.ways[1].text, /chart cannot be followed/);
-  // The values name the image: the chart's way says they keep deciding it.
-  assert.equal(choice.ways[0].caveats.length, 1);
-  assert.match(choice.ways[0].caveats[0], /set the tag of stefanprodan\/podinfo to 6\.5\.0/);
-  assert.match(choice.ways[0].caveats[0], /until the line is taken out of the values/);
+  // The values set the image's tag: the chart's way says what that means,
+  // and offers to take it out (UI-24).
+  assert.match(choice.ways[0].unpin.kept, /outranks the chart's own/);
+  assert.equal(choice.ways[1].unpin, undefined, "the image tag's way has nothing to take out");
   // Each way is carried by its own workload.
   assert.equal(workloadKey(choice.ways[0].w), "default/chart:podinfo-chart");
   assert.equal(workloadKey(choice.ways[1].w), "default/podinfo-app");
@@ -1101,8 +1101,9 @@ test("UI-22 a way that cannot be chosen says why, and the other is chosen", () =
   let [byChart, byImage] = releaseWays(own);
   assert.ok(byChart.enabled);
   assert.ok(!byImage.enabled);
-  assert.match(byImage.reason, /values of the HelmRelease do not name this image/);
+  assert.match(byImage.reason, /values of the HelmRelease set no tag for this image/);
   assert.equal(byChart.caveats.length, 0, "nothing in the values holds the image back");
+  assert.equal(byChart.unpin, null, "and there is nothing to take out of them");
   assert.equal(releaseChoice(own, me).chosen, "chart");
 
   // No chart that flux-retro follows: only the image tag.
@@ -1179,7 +1180,7 @@ test("UI-23 an image the chart alone decides has nothing to release by hand", ()
   const own = rendered({ containers: [{ name: "app", image: "ghcr.io/acme/search", tag: "2.3.1", selected: false, status: "untracked", chartDefault: true }] });
   const cell = updateCell(own, own.containers[0]);
   assert.deepEqual([cell.kind, cell.label], ["text", "With the chart"]);
-  assert.match(cell.title, /values of the HelmRelease do not name this image/);
+  assert.match(cell.title, /values of the HelmRelease set no tag for this image/);
   assert.ok(!controls(own).automate.enabled);
 });
 
@@ -1205,4 +1206,85 @@ test("UI-23 an image tag automation that is on can be stopped, and the detail of
   assert.deepEqual(ways.map((w) => w.action && w.action.label), ["Stop automating", "Stop automating"]);
   assert.ok(ways[1].action.enabled);
   assert.equal(releaseAutomateCell(both).way, "chart");
+});
+
+test("UI-24 choosing the chart offers to take the image's tag out of the values, in the same commit", () => {
+  const rel = rows([relChart(), rendered()])[0];
+  const [byChart] = releaseWays(rel);
+  assert.equal(byChart.caveats.length, 0, "the offer says it; there is no second warning");
+  assert.deepEqual(byChart.unpin.images, [{ workload: "default/podinfo-app", container: "app", image: "ghcr.io/stefanprodan/podinfo", tag: "6.5.0" }]);
+  assert.match(byChart.unpin.label, /^Take the tag of stefanprodan\/podinfo \(6\.5\.0\) out of the values, so the image comes with the chart$/);
+  assert.match(byChart.unpin.kept, /Left in, that line outranks the chart's own, and new chart versions will not change this image/);
+  assert.match(byChart.unpin.unknown, /does not read charts/);
+  assert.equal(byChart.unpin.also, "", "an image that is not tracked has no policy to end");
+  // A tracked image's policy has nothing left to follow, and the offer says so.
+  const followed = releaseWays(rows([relChart(), rendered({ tracked: true, containers: [{ ...tracked(rendered().containers[0]) }] })])[0])[0];
+  assert.match(followed.unpin.also, /image's own policy and scanning end in the same commit/);
+
+  // Taken, the request says so; left, it is the request it always was.
+  assert.deepEqual(automationRequest(byChart.w, true, undefined, { unpin: true }).body, { automated: true, unpin: true });
+  assert.deepEqual(automationRequest(byChart.w, true, undefined, { unpin: false }).body, { automated: true });
+  assert.deepEqual(automationRequest(byChart.w, false, undefined, { unpin: true }).body, { automated: false }, "it goes with automating only");
+
+  // Asked in the detail as well, where the chart's way is chosen by a button.
+  const way = releaseDetail(rel).ways[0];
+  assert.equal(way.action.label, "Automate the chart");
+  assert.match(way.unpin.offer, /offers to take the tag of stefanprodan\/podinfo \(6\.5\.0\) out of the values in the same commit/);
+  assert.equal(way.more, null, "nothing is automated yet, so there is no second button");
+
+  // Two images of one release are named together.
+  const two = rows([
+    relChart(),
+    rendered(),
+    rendered({ name: "podinfo-proxy", containers: [{ name: "proxy", image: "ghcr.io/acme/proxy", tag: "1.0.0", selected: false, status: "untracked", pin: "tag" }] }),
+  ])[0];
+  const u = releaseWays(two)[0].unpin;
+  assert.match(u.label, /^Take the tags of stefanprodan\/podinfo \(6\.5\.0\) and acme\/proxy \(1\.0\.0\) out of the values, so the images come with the chart$/);
+  assert.match(u.kept, /those lines outrank/);
+});
+
+test("UI-24 a tag that cannot be taken out here is said, with why", () => {
+  const pinned = (pin, over = {}) =>
+    releaseWays(rows([relChart(), rendered({ containers: [{ name: "app", image: "ghcr.io/stefanprodan/podinfo", tag: "6.5.0", selected: false, status: "untracked", pin }], ...over })])[0])[0];
+  let byChart = pinned("image");
+  assert.equal(byChart.unpin, null);
+  assert.match(byChart.caveats[0], /set the tag of stefanprodan\/podinfo to 6\.5\.0/);
+  assert.match(byChart.caveats[0], /one string with the image's name, so it has to be taken out by hand/);
+  byChart = pinned("other");
+  assert.equal(byChart.unpin, null);
+  assert.match(byChart.caveats[0], /has to be taken out by hand/);
+  byChart = pinned("tag", { locked: true, tracked: true });
+  assert.equal(byChart.unpin, null);
+  assert.match(byChart.caveats[0], /locked, and a lock holds its image/);
+  // A chart that follows a range is not flux-retro's to change at all.
+  const ranged = releaseWays(rows([relChart({ follows: "6.x" }), rendered({}, { follows: "6.x" })])[0])[0];
+  assert.equal(ranged.unpin, null);
+});
+
+test("UI-24 a chart that is automated already offers to remove a tag still in the values", () => {
+  const rel = rows([relChart({ tracked: true, automated: true }), rendered({}, { automated: true })])[0];
+  const way = releaseDetail(rel).ways[0];
+  assert.equal(way.action.label, "Stop automating");
+  assert.deepEqual([way.more.label, way.more.action, way.more.enabled], ["Let the chart decide the image", "unpin", true]);
+  assert.match(way.unpin.still, /values still set the tag of stefanprodan\/podinfo \(6\.5\.0\)\. That line outranks the chart's own/);
+  const text = confirmation("unpin", way.w, me, { unpin: way.unpin });
+  assert.equal(text.title, "Let chart default/podinfo-chart decide the image?");
+  assert.match(text.lines[0], /github\.com\/acme\/fleet \(branch main\) as Jane Doe/);
+  assert.match(text.lines[1], /takes the tag of stefanprodan\/podinfo \(6\.5\.0\) out of the values of the HelmRelease/);
+  assert.match(text.lines[2], /does not read charts/);
+  assert.equal(text.confirm, "Commit and remove");
+  // Once nothing is left in the values, there is nothing to offer.
+  const done = rows([relChart({ tracked: true, automated: true }), rendered({ containers: [{ name: "app", image: "ghcr.io/stefanprodan/podinfo", tag: "6.5.0", selected: false, status: "untracked", chartDefault: true }] }, { automated: true })])[0];
+  assert.equal(releaseDetail(done).ways[0].more, null);
+});
+
+test("UI-24 the review says the image will come from the chart, and that its version is not known here", () => {
+  const [line] = rolloutLines([{ workload: "default/podinfo-app", container: "app", image: "ghcr.io/stefanprodan/podinfo", from: "6.5.0", by: "chart" }]);
+  assert.equal(line.who, "default/podinfo-app (app)");
+  assert.equal(line.change, "6.5.0 → the chart's own");
+  assert.match(line.note, /takes this tag out of the values/);
+  assert.match(line.note, /does not read charts, so it cannot say/);
+  assert.ok(!line.warn);
+  assert.match(pendingLabel({ action: "unpin", commit: "0123456789abcdef" }), /^Handing the image to the chart · 0123456/);
+  assert.equal(historyRows([{ commit: "0123456789abcdef", time: "2026-01-01T00:00:00Z", action: "unpin", workloads: [], changes: [] }])[0].what, "Image left to the chart");
 });

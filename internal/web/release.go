@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
@@ -16,6 +17,7 @@ import (
 	"github.com/kingdonb/flux-retro/internal/auth"
 	"github.com/kingdonb/flux-retro/internal/flux"
 	"github.com/kingdonb/flux-retro/internal/gitops"
+	"github.com/kingdonb/flux-retro/internal/imageref"
 	"github.com/kingdonb/flux-retro/internal/locate"
 )
 
@@ -82,7 +84,8 @@ func (inv *Inventory) describeRelease(ctx context.Context, w *Workload, images m
 	}
 	for i := range w.Containers {
 		c := &w.Containers[i]
-		c.ChartDefault = !locate.ValuesName(values, images[c.Name])
+		c.Pin = locate.ValuesPin(values, images[c.Name])
+		c.ChartDefault = c.Pin == ""
 	}
 	return nil
 }
@@ -109,11 +112,13 @@ func (s *Server) chartLed(ctx context.Context, sub *subject) *apiError {
 		sub.src.HelmRelease, chart.Namespace, chart.Name, how)
 }
 
-// leadReleases adds, to a change that automates a chart, the end of image
-// tag automation in the HelmReleases that install it (WEB-21): a release is
-// upgraded one way. Where a release cannot join the commit, the plan says
-// that its image tag is still automated.
-func (s *Server) leadReleases(ctx context.Context, u auth.User, sub *subject, ch *change) {
+// leadReleases makes a chart the one way the HelmReleases installing it are
+// upgraded, as part of a change to that chart. It ends their image tag
+// automation (WEB-21), and with unpin it takes the image tags out of their
+// values, so that the chart's own image applies, and stops tracking a
+// release that has no tag left to follow (WEB-22). Where a release cannot
+// join the commit, the plan says what stays as it is.
+func (s *Server) leadReleases(ctx context.Context, u auth.User, sub *subject, ch *change, unpin bool) {
 	apis := s.apis(ctx)
 	if !apis.Helm {
 		return
@@ -122,8 +127,9 @@ func (s *Server) leadReleases(ctx context.Context, u auth.User, sub *subject, ch
 	if err := s.Reader.List(ctx, &releases); err != nil {
 		return
 	}
+	already := wasAutomated(s.Annotations, sub.wanted)
 	chart := client.ObjectKeyFromObject(sub.w.Object)
-	var stopped []string
+	var stopped, handed []string
 	for _, release := range flux.ChartUsers(releases.Items)[chart] {
 		var hr *helmv2.HelmRelease
 		for i := range releases.Items {
@@ -131,48 +137,145 @@ func (s *Server) leadReleases(ctx context.Context, u auth.User, sub *subject, ch
 				hr = &releases.Items[i]
 			}
 		}
-		if hr == nil || !wasAutomated(s.Annotations, hr.Annotations) {
+		if hr == nil {
+			continue
+		}
+		automated := wasAutomated(s.Annotations, hr.Annotations)
+		if !automated && !unpin {
 			continue
 		}
 		still := func(format string, args ...any) {
 			ch.notes = append(ch.notes, fmt.Sprintf("The image tag of HelmRelease %s stays automated: ", release)+
 				fmt.Sprintf(format, args...)+" A release should be upgraded one way; stop the image tag automation there.")
 		}
-		// The annotations are the HelmRelease's, so one Deployment it
-		// renders is enough to carry the change; the controller takes any
-		// other marker of the release away once the annotation is off.
+		kept := func(image, format string, args ...any) {
+			ch.notes = append(ch.notes, fmt.Sprintf("The values of HelmRelease %s keep deciding the tag of %s: ", release, image)+
+				fmt.Sprintf(format, args...)+" New versions of the chart will not change this image until that tag is taken out.")
+		}
 		var rendered appsv1.DeploymentList
 		if err := s.Reader.List(ctx, &rendered, client.MatchingLabels{
 			flux.HelmNameLabel: release.Name, flux.HelmNamespaceLabel: release.Namespace,
 		}); err != nil || len(rendered.Items) == 0 {
-			still("flux-retro finds no Deployment that it renders.")
+			if automated {
+				still("flux-retro finds no Deployment that it renders.")
+			}
 			continue
 		}
 		sort.Slice(rendered.Items, func(i, j int) bool { return rendered.Items[i].Name < rendered.Items[j].Name })
-		dep, e := s.lookup(ctx, u, flux.KindDeployment, client.ObjectKeyFromObject(&rendered.Items[0]))
-		if e != nil {
-			still("%s.", e.Message)
-			continue
+		var values []byte
+		if hr.Spec.Values != nil {
+			values = hr.Spec.Values.Raw
 		}
-		if dep.src.RepoRef() != sub.src.RepoRef() {
-			still("it is declared in another repository or branch, so it is not part of this commit.")
-			continue
+		// What each Deployment of the release has to hand over, and whether
+		// anything in the values keeps deciding a tag afterwards.
+		locked := isLocked(s.Annotations, hr.Annotations)
+		parts := make([]struct{ pins, pinned []string }, len(rendered.Items))
+		anyPins, keptAny := false, false
+		if unpin {
+			for i := range rendered.Items {
+				d := flux.ForDeployment(&rendered.Items[i])
+				for _, c := range append(append([]string{}, d.Regular...), d.Init...) {
+					image := imageref.Parse(d.Images[c]).Name
+					switch pin := locate.ValuesPin(values, d.Images[c]); {
+					case pin == locate.PinTag && locked:
+						kept(image, "the release is locked, and a lock holds its image where it is.")
+						keptAny = true
+					case pin == locate.PinTag:
+						parts[i].pins, parts[i].pinned = append(parts[i].pins, c), append(parts[i].pinned, image)
+						anyPins = true
+					case pin == locate.PinImage:
+						kept(image, "it is written as one string with the image's name, and flux-retro removes a tag only where it has a line of its own.")
+						keptAny = true
+					case pin == locate.PinOther:
+						kept(image, "a digest or a variable sets it, which flux-retro does not edit.")
+						keptAny = true
+					}
+				}
+			}
 		}
-		ann := s.Annotations.Render(false, nil)
-		_, selected, err := s.after(dep, ann)
-		if err != nil {
-			still("%v.", err)
-			continue
+		// With every tag handed over, no line is left for a policy of the
+		// release to follow: it is untracked in the same commit (WEB-22).
+		letGo := anyPins && !keptAny && len(s.Annotations.RenderUntrack(hr.Annotations).Remove) > 0
+
+		for i := range rendered.Items {
+			pins, pinned := parts[i].pins, parts[i].pinned
+			// The annotations are the HelmRelease's, so one Deployment it
+			// renders is enough to carry their change; the controller takes
+			// any other marker of the release away once the annotation is off.
+			untrack := letGo && i == 0
+			stop := automated && i == 0 && !untrack
+			if !stop && !untrack && len(pins) == 0 {
+				continue
+			}
+			refused := func(format string, args ...any) {
+				if (stop || untrack) && automated {
+					still(format, args...)
+				}
+				for _, image := range pinned {
+					kept(image, format, args...)
+				}
+			}
+			dep, e := s.lookup(ctx, u, flux.KindDeployment, client.ObjectKeyFromObject(&rendered.Items[i]))
+			if e != nil {
+				refused("%s.", e.Message)
+				continue
+			}
+			if dep.src.RepoRef() != sub.src.RepoRef() {
+				refused("it is declared in another repository or branch, so it is not part of this commit.")
+				continue
+			}
+			edit := gitops.Edit{LiveImages: map[string]string{}}
+			switch {
+			case untrack:
+				edit.Untrack = true
+				s.markers(&edit, dep, append(append([]string{}, dep.names.regular...), dep.names.init...), false)
+			case stop:
+				ann := s.Annotations.Render(false, nil)
+				if _, selected, err := s.after(dep, ann); err != nil {
+					still("%v.", err)
+					stop = false
+				} else {
+					edit.Annotations = &ann
+					s.markers(&edit, dep, selected, false)
+					stopped = append(stopped, release.String())
+				}
+			}
+			if len(pins) > 0 {
+				edit.Unpin = pins
+				if len(handed) == 0 || handed[len(handed)-1] != release.String() {
+					handed = append(handed, release.String())
+				}
+			}
+			if !stop && !untrack && len(pins) == 0 {
+				continue
+			}
+			ch.items = append(ch.items, changeItem{sub: dep, edit: edit, done: func(w Workload) bool {
+				if (untrack && w.Tracked) || (stop && (!w.Tracked || w.Automated)) {
+					return false
+				}
+				for _, c := range w.Containers {
+					if c.Pin != "" && slices.Contains(pins, c.Name) {
+						return false
+					}
+				}
+				return true
+			}})
 		}
-		edit := gitops.Edit{Annotations: &ann, LiveImages: map[string]string{}}
-		s.markers(&edit, dep, selected, false)
-		ch.items = append(ch.items, changeItem{sub: dep, edit: edit,
-			done: func(w Workload) bool { return w.Tracked && !w.Automated }})
-		stopped = append(stopped, release.String())
 	}
-	if len(stopped) == 1 {
-		ch.subject += ", not the image tag of " + stopped[0]
-	} else if len(stopped) > 1 {
-		ch.subject += fmt.Sprintf(", not the image tags of %d releases", len(stopped))
+	of := func(list []string, one, many string) string {
+		if len(list) == 1 {
+			return one + " " + list[0]
+		}
+		return fmt.Sprintf("%s %d releases", many, len(list))
+	}
+	switch {
+	case len(handed) > 0 && already:
+		// The chart was automated before: the commit is about the image alone.
+		ch.subject = "let " + sub.w.Label() + " decide " + of(handed, "the image of", "the images of")
+		ch.action = "unpin"
+	case len(handed) > 0:
+		ch.subject += " and let it decide " + of(handed, "the image of", "the images of")
+	case len(stopped) > 0:
+		ch.subject += ", not " + of(stopped, "the image tag of", "the image tags of")
 	}
 }

@@ -20,6 +20,10 @@ const (
 	// ByAutomation: the commit leaves a marker, and Flux writes the tag its
 	// policy selects, with no further confirmation.
 	ByAutomation = "automation"
+	// ByChart: the commit takes the tag out of a HelmRelease's values, and
+	// the chart's own then applies. Which one that is, the chart decides:
+	// flux-retro does not read charts (WEB-22).
+	ByChart = "chart"
 )
 
 // Rollout is what one container will run as a result of a planned change
@@ -57,6 +61,10 @@ func (s *Server) rollout(ctx context.Context, ch change) []Rollout {
 			r.To = t.Tag
 			r.Older = older(r.To, r.From)
 			out = append(out, r)
+		}
+
+		for _, c := range it.edit.Unpin {
+			out = append(out, entry(c, ByChart))
 		}
 
 		var intent *annotations.Intent

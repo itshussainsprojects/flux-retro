@@ -299,9 +299,10 @@ on the cluster:
   policy, `semver:^6.0.0`: two things to follow, each with its own policy.
 - The cluster's own Flux is one row, read as the paired case, with its
   seven controllers inside it and the operator's version beside it. It and
-  the cluster's ten other charts are shown and cannot be changed, since
-  their lines are on a branch that takes pull requests only. One of those
-  charts already follows a range, and reads so.
+  the cluster's ten other charts are shown and cannot be changed. (The
+  reason given here at the time, a branch that takes pull requests only,
+  was not what stopped it: see "Found on the cluster with rc.5".) One of
+  those charts already follows a range, and reads so.
 
 What follows is what the candidate does.
 
@@ -372,6 +373,34 @@ tested on the branch and walked through in the demo:
   annotations Git holds: the fixture has both ways on, written before this,
   and will show as led by its chart with the image tag's automation there to
   stop.
+
+Found on the cluster with rc.5 and fixed in the candidate `0.1.0-rc.6`:
+
+- *Choosing the chart left the image where it was.* The fixture's values
+  pin the image's tag, and a tag in the values outranks the chart's own, so
+  the recommended way moved the chart and not the image, and said only that
+  the line had to be taken out by hand. Choosing the chart now offers,
+  ticked, to take the tag out in the same commit. The review lists the
+  image as coming from the chart, with no version: flux-retro does not read
+  charts. A chart that is automated already, with a tag still in the
+  values, offers "Let the chart decide the image" in the detail.
+- *The image kept a policy with nothing to follow.* Once every tag of a
+  release is handed to its chart, the same commit removes flux-retro's
+  annotations from the HelmRelease, so the image's policy and its scanning
+  end too.
+- *A branch written as a reference name was not read as a branch.* The
+  cluster's own GitRepository has `ref.name: refs/heads/main`, which is
+  what the Flux Operator's sync writes, and flux-retro accepted only
+  `ref.branch`. Every row applied from it said "does not track a plain
+  branch", and that, not branch protection, is why the cluster's own
+  charts and its Flux could not be changed. The reference is now read the
+  way Flux resolves it. Tags, ranges, commits and names outside
+  `refs/heads/` are still refused, and the message says what is tracked.
+  What that should change on the cluster, not yet seen there: those rows
+  offer their controls, and a commit is tried. That GitRepository fetches
+  over HTTPS with no credentials and `main` is protected, so the Git host
+  is expected to refuse the push. Pushing to a review branch, below, is
+  what makes those rows usable.
 
 ### Needed by both
 

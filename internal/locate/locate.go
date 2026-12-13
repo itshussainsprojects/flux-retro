@@ -36,7 +36,10 @@ const (
 	ReasonAmbiguousValues     = "AmbiguousValues"
 	ReasonValuesImageNotFound = "ValuesImageNotFound"
 	ReasonValuesTagUnset      = "ValuesTagUnset"
-	ReasonPostRendered        = "PostRendered"
+	// ReasonValuesTagNotSeparate: the tag is part of one `image:` string, so
+	// there is no line to take out of the values (GIT-18).
+	ReasonValuesTagNotSeparate = "ValuesTagNotSeparate"
+	ReasonPostRendered         = "PostRendered"
 
 	// An object with one version line of its own (LOC-17, LOC-18).
 	ReasonFollowsRange = "FollowsRange"

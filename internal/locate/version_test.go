@@ -209,27 +209,31 @@ spec:
 	})
 }
 
-// Spec: LOC-13 WEB-19 — whether a HelmRelease's values name an image at all
-// is asked of the values as the cluster holds them, in JSON.
-func TestValuesName(t *testing.T) {
+// Spec: LOC-13 WEB-19 — how a HelmRelease's values decide an image's tag is
+// asked of the values as the cluster holds them, in JSON.
+func TestValuesPin(t *testing.T) {
 	const running = "ghcr.io/stefanprodan/podinfo:6.5.0"
 	for name, c := range map[string]struct {
 		values string
-		want   bool
+		want   string
 	}{
-		"repository and tag":    {`{"image":{"repository":"ghcr.io/stefanprodan/podinfo","tag":"6.5.0"}}`, true},
-		"one string":            {`{"app":{"image":"ghcr.io/stefanprodan/podinfo:6.5.0"}}`, true},
-		"in YAML":               {"image:\n  repository: ghcr.io/stefanprodan/podinfo\n  tag: 6.5.0\n", true},
-		"another image":         {`{"image":{"repository":"ghcr.io/acme/api","tag":"6.5.0"}}`, false},
-		"nothing about images":  {`{"replicaCount":2}`, false},
-		"no values":             {``, false},
-		"not a document at all": {`{`, false},
+		"repository and tag":    {`{"image":{"repository":"ghcr.io/stefanprodan/podinfo","tag":"6.5.0"}}`, PinTag},
+		"one string":            {`{"app":{"image":"ghcr.io/stefanprodan/podinfo:6.5.0"}}`, PinImage},
+		"in YAML":               {"image:\n  repository: ghcr.io/stefanprodan/podinfo\n  tag: 6.5.0\n", PinTag},
+		"repository alone":      {`{"image":{"repository":"ghcr.io/stefanprodan/podinfo"}}`, ""},
+		"an empty tag":          {`{"image":{"repository":"ghcr.io/stefanprodan/podinfo","tag":""}}`, ""},
+		"a digest beside it":    {`{"image":{"repository":"ghcr.io/stefanprodan/podinfo","tag":"6.5.0","digest":"sha256:abc"}}`, PinOther},
+		"a variable":            {`{"image":{"repository":"ghcr.io/stefanprodan/podinfo","tag":"${TAG}"}}`, PinOther},
+		"another image":         {`{"image":{"repository":"ghcr.io/acme/api","tag":"6.5.0"}}`, ""},
+		"nothing about images":  {`{"replicaCount":2}`, ""},
+		"no values":             {``, ""},
+		"not a document at all": {`{`, ""},
 	} {
-		if got := ValuesName([]byte(c.values), running); got != c.want {
-			t.Errorf("%s: ValuesName = %v, want %v", name, got, c.want)
+		if got := ValuesPin([]byte(c.values), running); got != c.want {
+			t.Errorf("%s: ValuesPin = %q, want %q", name, got, c.want)
 		}
 	}
-	if ValuesName([]byte(`{"image":{"repository":"x","tag":"1"}}`), "") {
-		t.Error("a container that runs no image is named by nothing")
+	if ValuesPin([]byte(`{"image":{"repository":"x","tag":"1"}}`), "") != "" {
+		t.Error("a container that runs no image is pinned by nothing")
 	}
 }

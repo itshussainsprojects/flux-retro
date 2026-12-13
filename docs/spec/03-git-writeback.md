@@ -201,6 +201,15 @@ Built from the three layers; each is one commit.
   manifest document. Locking removes the workload's markers in the same
   commit; unlocking an automated workload sets them again, under the guard of
   CTL-4.
+- **GIT-18** *Hand an image to its chart* (UI): for a container of a
+  Deployment that a HelmRelease renders, remove the `tag` entry of its
+  tag-only site in the values (LOC-13), marker and all, in the same commit
+  as the rest of the operation. The `repository` beside it stays. Where the
+  values name the image without a tag (`ValuesTagUnset`) or do not name it
+  (`ValuesImageNotFound`) there is nothing to remove and nothing is refused.
+  A site that is one `image: name:tag` string has no line of its own for
+  the tag and is refused with `ValuesTagNotSeparate`; any other reason the
+  site cannot be found refuses as in GIT-12.
 
 ## Reading
 

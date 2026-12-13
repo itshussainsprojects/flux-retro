@@ -219,7 +219,7 @@ export function filterWorkloads(workloads, { text = "", kind = "all" } = {}) {
 // at the table, so they are one row, and one of the two upgrades it.
 
 const CHART_DEFAULT =
-  "The values of the HelmRelease do not name this image: the chart decides it, and it comes with the chart's version.";
+  "The values of the HelmRelease set no tag for this image: the chart decides it, and it comes with the chart's version.";
 
 // chartLed says, for a Deployment a HelmRelease renders, that the release
 // is upgraded through its chart already, and how (WEB-19). "" when it is
@@ -333,6 +333,8 @@ export function releaseWays(r) {
       "Flux follows new versions of the chart and upgrades the release to each. " +
       "A chart version brings the image it was released with, so one line in Git moves the whole release.",
     caveats: [],
+    // unpin is the offer to take image tags out of the values (UI-24).
+    unpin: null,
   };
   if (!chart) {
     byChart.reason = "This release does not take its chart from an OCIRepository that flux-retro follows, so there is no chart version in Git to automate.";
@@ -344,11 +346,41 @@ export function releaseWays(r) {
     byChart.reason = ctl.enabled ? "" : ctl.reason;
   }
   if (chart && !chart.follows) {
-    for (const { c } of pinned) {
+    // A tag in a line of its own can go in the same commit (UI-24). Any
+    // other is said, with why it has to be taken out by hand.
+    const removable = pinned.filter(({ w, c }) => c.pin === "tag" && !w.locked);
+    for (const { w, c } of pinned.filter((x) => !removable.includes(x))) {
+      const why =
+        c.pin === "tag"
+          ? "The release is locked, and a lock holds its image where it is."
+          : c.pin === "image"
+            ? "It is written as one string with the image's name, so it has to be taken out by hand."
+            : "It has to be taken out by hand.";
       byChart.caveats.push(
         `The values of this HelmRelease set the tag of ${imageShort(c.image)}${c.tag ? " to " + c.tag : ""}. ` +
-          "That line outranks the chart's own, so new chart versions will not change this image until the line is taken out of the values.",
+          `That outranks the chart's own, so new chart versions will not change this image until it is taken out of the values. ${why}`,
       );
+    }
+    if (removable.length > 0) {
+      const names = removable.map(({ c }) => `${imageShort(c.image)}${c.tag ? ` (${c.tag})` : ""}`);
+      const one = removable.length === 1;
+      byChart.unpin = {
+        images: removable.map(({ w, c }) => ({ workload: `${w.namespace}/${w.name}`, container: c.name, image: c.image, tag: c.tag })),
+        label: `Take the ${one ? "tag" : "tags"} of ${names.join(" and ")} out of the values, so the ${one ? "image comes" : "images come"} with the chart`,
+        still:
+          `The values still set the ${one ? "tag" : "tags"} of ${names.join(" and ")}. ` +
+          `${one ? "That line outranks" : "Those lines outrank"} the chart's own, so new chart versions do not change ${one ? "this image" : "these images"}.`,
+        offer: `Choosing this way offers to take the ${one ? "tag" : "tags"} of ${names.join(" and ")} out of the values in the same commit.`,
+        kept:
+          `Left in, ${one ? "that line outranks" : "those lines outrank"} the chart's own, ` +
+          `and new chart versions will not change ${one ? "this image" : "these images"}.`,
+        unknown: "Which version the chart brings is the chart's to decide. flux-retro does not read charts, so the review cannot name it.",
+        // With every tag handed over, the release is untracked too (WEB-22).
+        also:
+          removable.length === pinned.length && r.images.some((w) => w.tracked)
+            ? `The ${one ? "image's" : "images'"} own policy and scanning end in the same commit: no tag is left for them to follow.`
+            : "",
+      };
     }
     if (imageOn && !chart.automated) byChart.caveats.push("The image tag is automated now. The same commit ends that: a release is upgraded one way.");
   }
@@ -443,8 +475,11 @@ export function releaseDetail(r, history = []) {
     if (w.w && w.on && !w.w.follows) action = { label: "Stop automating", action: "deautomate", ...controls(w.w).automate };
     else if (w.enabled && w.way === "chart") action = { label: r.images.some((i) => i.automated) ? "Move to the chart" : "Automate the chart", action: "automate", enabled: true, reason: "" };
     else if (w.enabled) action = { label: "Automate the image tag", action: "automate", enabled: true, reason: "" };
+    // A chart that is automated already, with a tag still in the values,
+    // offers to take it out (UI-24).
+    const more = w.way === "chart" && w.unpin && w.w && w.w.automated ? { label: "Let the chart decide the image", ...controls(w.w).automate, action: "unpin" } : null;
     const state = w.w && w.w.follows ? `Flux follows ${w.w.follows}` : w.on ? "On" : "";
-    return { ...w, action, state };
+    return { ...w, action, more, state };
   });
   return {
     id: workloadId(r),
@@ -630,6 +665,7 @@ export function pendingLabel(p) {
   const verbs = {
     automate: "Automating",
     deautomate: "Stopping automation",
+    unpin: "Handing the image to the chart",
     track: "Starting to track",
     untrack: "Untracking",
     update: "Updating",
@@ -671,6 +707,22 @@ export function confirmation(action, w, me, detail = {}) {
       const pair = detail.pair;
       if (pair) lines.push(pair);
       return { title: `Automate ${target}?`, lines, confirm: "Commit and automate" };
+    }
+    case "unpin": {
+      const u = detail.unpin || { images: [] };
+      const one = u.images.length <= 1;
+      const what = u.images.map((i) => `${imageShort(i.image)}${i.tag ? ` (${i.tag})` : ""}`).join(" and ");
+      return {
+        title: `Let ${target} decide the ${one ? "image" : "images"}?`,
+        lines: [
+          commit,
+          `The commit takes the ${one ? "tag" : "tags"} of ${what} out of the values of the HelmRelease. ` +
+            `The ${one ? "image then comes" : "images then come"} with the chart's version, and ${one ? "moves" : "move"} when Flux upgrades the chart.`,
+          u.also || "",
+          u.unknown || "",
+        ].filter(Boolean),
+        confirm: "Commit and remove",
+      };
     }
     case "deautomate":
       return {
@@ -764,10 +816,12 @@ export function currentPolicy(w) {
 // automationRequest builds the request for automating, tracking and policy
 // edits (UI-6). The policy is sent only when the user changed it, so toggling
 // never rewrites a policy by accident.
-export function automationRequest(w, automated, policyInput) {
+export function automationRequest(w, automated, policyInput, { unpin = false } = {}) {
   const body = { automated };
   const edited = (policyInput ?? "").trim();
   if (edited && edited !== currentPolicy(w)) body.policy = edited;
+  // With a chart: also take the image tags out of its releases' values (WEB-22).
+  if (unpin && automated) body.unpin = true;
   return { method: "PUT", path: workloadPath(w, "automation"), body };
 }
 
@@ -843,6 +897,16 @@ export function rolloutLines(rollout) {
     const who = `${r.workload} (${r.container})`;
     const from = r.from || "(untagged)";
     const back = r.older ? " This is older than what runs now." : "";
+    if (r.by === "chart") {
+      return {
+        who,
+        change: `${from} → the chart's own`,
+        note:
+          "The commit takes this tag out of the values, and the image then comes with the chart's version. " +
+          "Which tag that is, the chart decides: flux-retro does not read charts, so it cannot say.",
+        warn: false,
+      };
+    }
     if (r.by !== "automation") {
       return { who, change: `${from} → ${r.to}`, note: "Rolls out with this commit." + back, warn: !!r.older };
     }
@@ -1057,6 +1121,7 @@ const ACTION_LABELS = {
   update: "Release",
   automate: "Automated",
   deautomate: "Automation stopped",
+  unpin: "Image left to the chart",
   track: "Tracked",
   untrack: "Untracked",
   lock: "Locked",

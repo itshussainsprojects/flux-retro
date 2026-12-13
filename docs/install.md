@@ -499,7 +499,9 @@ A row can be changed when all of this is true:
 - a Flux `Kustomization` applies it, or the `HelmRelease` that renders it
   (Flux labels what it applies with `kustomize.toolkit.fluxcd.io/name` and
   `/namespace`);
-- that Kustomization's source is a `GitRepository` tracking a branch;
+- that Kustomization's source is a `GitRepository` tracking a branch,
+  written as `ref.branch: main` or as `ref.name: refs/heads/main` (the form
+  the Flux Operator's sync writes);
 - its version is one line in Git: an image tag in a manifest, a kustomize
   overlay, a strategic-merge patch file, an `images:` entry or the inline
   values of a `HelmRelease`; `spec.ref.tag` of the `OCIRepository`; or
@@ -512,8 +514,13 @@ it is upgraded one way. **Automate** on the row asks which:
 
 - **The chart version**, recommended. Flux follows new versions of the chart
   and upgrades the release to each. A chart version brings the image it was
-  released with. If the values of the HelmRelease name an image tag, that
-  tag outranks the chart's own until it is taken out of the values.
+  released with. If the values of the HelmRelease set an image's tag, that
+  tag outranks the chart's own for as long as it is there. Choosing the
+  chart therefore offers, ticked, to take it out in the same commit; the
+  image's own policy and scanning end with it. The review cannot say which
+  image version the chart brings, because flux-retro does not read charts.
+  A tag written as part of one `image: name:tag` string, or set by a digest
+  or a variable, has to be taken out by hand, and the choice says so.
 - **The image tag.** Flux follows new tags of the image and writes each into
   the values of the HelmRelease, and the chart stays where Git pins it. This
   fits a chart that cannot be followed (a `HelmRepository`, say), or an
@@ -525,6 +532,8 @@ refuses the request. Automating a chart ends the image tag automation of the
 releases that install it, in the same commit. Annotations you write in Git
 yourself are still carried out as they stand, so both ways can be on if you
 put them there; the row then shows both and offers to stop the image tag.
+A chart that is automated with a tag still in the values offers **Let the
+chart decide the image** in the detail, which removes it.
 
 A line that follows a range (`ref.semver`, or `version: "2.x"` in a
 `FluxInstance`) is listed as following it. Flux upgrades it without a commit,
@@ -652,6 +661,7 @@ Deployment (`kubectl describe deploy <name>`).
 | Deploy only shows a banner about setup | The image controllers are missing, so nothing is managed yet. See [Add Flux's image controllers](#add-fluxs-image-controllers). |
 | A workload says it is not applied by a Flux Kustomization | It was created by hand or by another tool, so there is no Git file to edit. |
 | A workload shows `ValuesImageNotFound` | The tag comes from the chart's default or from `valuesFrom`. Write the image's `repository` and the running `tag` into `spec.values` of the HelmRelease. |
+| A workload says its GitRepository tracks something that is not a branch | Its `spec.ref` resolves to a tag, a semver range, a commit, or a name outside `refs/heads/`. There is no branch to commit to. |
 | Automating an image tag is refused with `ChartAutomated` | The HelmRelease's chart is automated or follows a range, and a release is upgraded one way. Stop automating the chart first if the image tag is the one you want. |
 | A workload says it is rendered by a Helm release that is not a HelmRelease | It was installed with `helm install`. There is no object in Git whose line could change. |
 | A Flux version is shown as needing a newer operator | The Flux Operator that runs does not install that version. Upgrade the operator's chart first. |

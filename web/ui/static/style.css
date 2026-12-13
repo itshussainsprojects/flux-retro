@@ -383,10 +383,18 @@ ul.notices li pre { margin-top: 0.5rem; }
 .way-head .badge { background: var(--accent); color: var(--accent-ink); font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; padding: 0.1rem 0.45rem; border-radius: 3px; }
 .way-head .mark { font-size: 0.76rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
 .ways { margin-top: 0.9rem; }
-.ways label.way { display: flex; gap: 0.7rem; align-items: flex-start; cursor: pointer; }
-.ways label.way.off { cursor: default; }
-.ways label.way input { margin-top: 0.25rem; }
-.ways label.way:has(input:checked) { background: var(--info-bg); border-color: var(--accent); }
+.ways .way { display: flex; gap: 0.7rem; align-items: flex-start; }
+.ways .way > div { flex: 1; min-width: 0; }
+.ways .way label { cursor: pointer; display: block; }
+.ways .way.off label { cursor: default; }
+.ways .way > input { margin-top: 0.25rem; }
+.ways .way:has(> input[type="radio"]:checked) { background: var(--info-bg); border-color: var(--accent); }
+.unpin { margin-top: 0.6rem; padding-top: 0.6rem; border-top: 1px solid var(--line); font-size: 0.92rem; }
+.unpin label { display: flex; gap: 0.5rem; align-items: flex-start; color: var(--ink); font-weight: 600; cursor: pointer; }
+.unpin label input { margin-top: 0.2rem; }
+.unpin p { margin: 0.35rem 0 0; }
+.unpin .caveat { background: var(--warn-bg); color: var(--warn-ink); padding: 0.4rem 0.6rem; border-radius: 3px; }
+.way .hint, .unpin .hint { color: var(--muted); font-size: 0.85rem; }
 .plan .plan-note { background: var(--warn-bg); color: var(--warn-ink); padding: 0.4rem 0.6rem; border-radius: 3px; margin: 0 0 0.8rem; }
 
 .container { border: 1px solid var(--line); border-radius: 3px; margin-bottom: 0.9rem; }

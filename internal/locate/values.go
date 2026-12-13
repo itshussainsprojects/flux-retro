@@ -95,22 +95,45 @@ func (w *walker) valuesSite(c candidate, container, running string) (Site, *Erro
 	return Site{File: c.file, Doc: c.doc, Path: m.path, TagOnly: m.tagOnly, Image: live.Name, Tag: m.tag}, nil
 }
 
-// ValuesName reports whether a HelmRelease's values name the image a
-// container runs, the way valuesSite looks for it (LOC-13). values is the
-// document as the cluster holds it, JSON or YAML. When they do not, the
-// chart's own values decide the image.
-func ValuesName(values []byte, running string) bool {
+// How a HelmRelease's values decide the tag of an image (ValuesPin).
+const (
+	// PinTag: a `tag` of its own beside the `repository`. The line can be
+	// taken out, and the chart's own tag then applies.
+	PinTag = "tag"
+	// PinImage: part of one `image: name:tag` string.
+	PinImage = "image"
+	// PinOther: a digest or a variable decides it (LOC-15).
+	PinOther = "other"
+)
+
+// ValuesPin reports how a HelmRelease's values decide the tag of the image
+// a container runs, found the way valuesSite finds it (LOC-13). values is
+// the document as the cluster holds it, JSON or YAML. It is "" when the
+// values set no tag for the image: the chart's own values decide it then.
+func ValuesPin(values []byte, running string) string {
 	live := imageref.Parse(running)
 	if live.Name == "" || len(values) == 0 {
-		return false
+		return ""
 	}
 	var doc yaml.Node
 	if err := yaml.Unmarshal(values, &doc); err != nil || len(doc.Content) == 0 {
-		return false
+		return ""
 	}
 	search := &valuesSearch{live: live}
 	search.walk(doc.Content[0], yamledit.Keys("spec", "values"), "spec.values", 0)
-	return len(search.found) > 0
+	pin := ""
+	for _, m := range search.found {
+		switch {
+		case m.digest || strings.Contains(m.value, "${"):
+			return PinOther
+		case m.value == "":
+		case !m.tagOnly:
+			pin = PinImage
+		case pin == "":
+			pin = PinTag
+		}
+	}
+	return pin
 }
 
 func orLatest(tag string) string {
