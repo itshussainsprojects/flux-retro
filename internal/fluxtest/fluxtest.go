@@ -1,0 +1,143 @@
+// Package fluxtest builds the cluster side of a Flux setup for tests: a
+// scheme, and a GitRepository + Kustomization + Deployment wired together the
+// way Flux would leave them.
+package fluxtest
+
+import (
+	"context"
+	"testing"
+
+	autov1 "github.com/fluxcd/image-automation-controller/api/v1"
+	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
+	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	"github.com/fluxcd/pkg/apis/meta"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
+
+	"github.com/kingdonb/flux-retro/internal/flux"
+)
+
+// Names used by the fixtures.
+var (
+	GitRepositoryKey = types.NamespacedName{Namespace: "flux-system", Name: "fleet"}
+	KustomizationKey = types.NamespacedName{Namespace: "flux-system", Name: "apps"}
+)
+
+// Scheme returns a scheme with core, apps and the Flux APIs flux-retro uses.
+func Scheme() *runtime.Scheme {
+	s := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		clientgoscheme.AddToScheme, sourcev1.AddToScheme, kustomizev1.AddToScheme,
+		imagev1.AddToScheme, autov1.AddToScheme,
+	} {
+		if err := add(s); err != nil {
+			panic(err)
+		}
+	}
+	return s
+}
+
+// Revision renders a commit SHA the way source-controller reports it.
+func Revision(sha string) string { return "main@sha1:" + sha }
+
+// GitRepository returns a GitRepository tracking main at url, with an
+// artifact at sha.
+func GitRepository(url, sha string) *sourcev1.GitRepository {
+	return &sourcev1.GitRepository{
+		ObjectMeta: metav1.ObjectMeta{Namespace: GitRepositoryKey.Namespace, Name: GitRepositoryKey.Name},
+		Spec: sourcev1.GitRepositorySpec{
+			URL:       url,
+			Reference: &sourcev1.GitRepositoryRef{Branch: "main"},
+		},
+		Status: sourcev1.GitRepositoryStatus{Artifact: &meta.Artifact{Revision: Revision(sha)}},
+	}
+}
+
+// Kustomization returns a Kustomization applying path from the fixture
+// GitRepository, having applied sha.
+func Kustomization(path, sha string) *kustomizev1.Kustomization {
+	return &kustomizev1.Kustomization{
+		ObjectMeta: metav1.ObjectMeta{Namespace: KustomizationKey.Namespace, Name: KustomizationKey.Name},
+		Spec: kustomizev1.KustomizationSpec{
+			Path:      path,
+			SourceRef: kustomizev1.CrossNamespaceSourceReference{Kind: "GitRepository", Name: GitRepositoryKey.Name},
+		},
+		Status: kustomizev1.KustomizationStatus{LastAppliedRevision: Revision(sha)},
+	}
+}
+
+// Deployment decodes a manifest and labels it as applied by the fixture
+// Kustomization.
+func Deployment(t testing.TB, manifest string) *appsv1.Deployment {
+	t.Helper()
+	var d appsv1.Deployment
+	if err := yaml.Unmarshal([]byte(manifest), &d); err != nil {
+		t.Fatalf("bad manifest: %v", err)
+	}
+	if d.Namespace == "" {
+		d.Namespace = "default"
+	}
+	if d.Labels == nil {
+		d.Labels = map[string]string{}
+	}
+	d.Labels[flux.KustomizeNameLabel] = KustomizationKey.Name
+	d.Labels[flux.KustomizeNamespaceLabel] = KustomizationKey.Namespace
+	d.UID = types.UID("uid-" + d.Name)
+	return &d
+}
+
+// Sync plays Flux's part after a commit: source-controller fetches sha,
+// kustomize-controller applies it, and the live Deployment takes the
+// annotations and pod spec of the manifest.
+func Sync(t testing.TB, c client.Client, sha string, manifests ...string) {
+	t.Helper()
+	ctx := context.Background()
+
+	var gr sourcev1.GitRepository
+	if err := c.Get(ctx, GitRepositoryKey, &gr); err != nil {
+		t.Fatal(err)
+	}
+	gr.Status.Artifact = &meta.Artifact{Revision: Revision(sha)}
+	if err := c.Update(ctx, &gr); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range manifests {
+		want := Deployment(t, m)
+		var live appsv1.Deployment
+		if err := c.Get(ctx, client.ObjectKeyFromObject(want), &live); err != nil {
+			t.Fatal(err)
+		}
+		live.Annotations = want.Annotations
+		live.Spec.Template.Spec = want.Spec.Template.Spec
+		if err := c.Update(ctx, &live); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ks kustomizev1.Kustomization
+	if err := c.Get(ctx, KustomizationKey, &ks); err != nil {
+		t.Fatal(err)
+	}
+	ks.Status.LastAppliedRevision = Revision(sha)
+	if err := c.Update(ctx, &ks); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Secret returns a secret in the GitRepository's namespace.
+func Secret(name string, data map[string]string) *corev1.Secret {
+	s := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: GitRepositoryKey.Namespace, Name: name},
+		Data:       map[string][]byte{},
+	}
+	for k, v := range data {
+		s.Data[k] = []byte(v)
+	}
+	return s
+}

@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "flux-retro-demo",
+      "runtimeExecutable": "go",
+      "runtimeArgs": ["run", "./hack/demo", "--addr", "127.0.0.1:9080", "--ui-dir", "web/ui/static"],
+      "port": 9080
+    }
+  ]
+}

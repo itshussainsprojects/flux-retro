@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>flux-retro</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <img src="/static/icon.svg" alt="" width="26" height="26">
+      <span class="wordmark">flux-retro</span>
+      <span class="tagline">image automation, the way you remember it</span>
+    </div>
+    <div class="who">
+      <span id="refreshed" class="muted" title="The list refreshes on its own"></span>
+      <span id="user" class="user"></span>
+      <button id="logout" class="link" type="button" hidden>Sign out</button>
+    </div>
+  </header>
+
+  <div class="toolbar">
+    <input id="filter" type="search" placeholder="Filter by namespace, workload, container or image" aria-label="Filter workloads" autocomplete="off" spellcheck="false">
+    <div id="kinds" class="chips" role="group" aria-label="Filter by status"></div>
+  </div>
+
+  <div id="banner" class="banner" role="alert" hidden></div>
+
+  <main id="list" aria-live="polite">
+    <p class="empty">Loading workloads…</p>
+  </main>
+
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <form id="dialog-form" method="dialog" novalidate>
+      <h2 id="dialog-title"></h2>
+      <div id="dialog-body"></div>
+      <div id="dialog-error" class="dialog-error" role="alert" hidden></div>
+      <div class="dialog-actions">
+        <button id="dialog-cancel" type="button" class="ghost">Cancel</button>
+        <button id="dialog-confirm" type="submit" class="primary"></button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
+  <noscript><p class="empty">flux-retro needs JavaScript. The API is at <code>/api/v1/workloads</code>.</p></noscript>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

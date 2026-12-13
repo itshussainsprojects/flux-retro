@@ -1,0 +1,40 @@
+flux-retro {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
+
+{{- if .Values.insecureNoAuth }}
+
+!! AUTHENTICATION IS DISABLED (insecureNoAuth=true) !!
+Every request acts as the development user with full access. The web listener
+is bound to 127.0.0.1 inside the pod, so the Service and any Ingress cannot
+reach it. The UI is reachable only through a port-forward:
+
+  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "flux-retro.fullname" . }} 9080:9080
+
+then open http://localhost:9080
+{{- else }}
+
+Sign in through {{ .Values.oidc.issuerURL }}.
+{{- if .Values.ingress.enabled }}
+{{- range .Values.ingress.hosts }}
+  UI: http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}
+{{- end }}
+{{- else }}
+No Ingress is enabled. To reach the UI:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "flux-retro.fullname" . }} 9080:{{ .Values.service.port }}
+
+The OIDC redirect URL is {{ .Values.oidc.redirectURL }} and must match how you reach the UI.
+{{- end }}
+
+Who may see and change workloads is decided by Kubernetes RBAC for the signed-in
+identity ({{ .Values.oidc.usernameClaim }} / {{ .Values.oidc.groupsClaim }} claims):
+  view:   list deployments.apps in the namespace
+  change: patch the deployments.apps object
+For example:
+  kubectl create rolebinding retro-edit -n <namespace> --clusterrole=edit --user=<{{ .Values.oidc.usernamePrefix }}{{ .Values.oidc.usernameClaim }}>
+{{- end }}
+
+Git credentials are read from Secrets in: {{ join ", " .Values.gitSecretNamespaces | default "(none — write-back will fail)" }}
+The Flux deploy key or token of each GitRepository needs write access.
+
+To automate a Deployment, annotate it in Git:
+  {{ .Values.annotationPrefix }}/automated: "true"

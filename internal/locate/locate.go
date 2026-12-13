@@ -1,0 +1,562 @@
+// Package locate finds where in a Git tree a container's image tag is decided
+// (docs/spec/03-git-writeback.md, LOC-*).
+//
+// It walks the same graph kustomize-controller builds from a Flux
+// Kustomization's spec.path — kustomization files, their resources, patches
+// and image overrides — rather than searching the repository for a name.
+package locate
+
+import (
+	"fmt"
+	"io/fs"
+	"path"
+	"regexp"
+	"sort"
+	"strings"
+
+	yaml "go.yaml.in/yaml/v3"
+
+	"github.com/kingdonb/flux-retro/internal/imageref"
+	"github.com/kingdonb/flux-retro/internal/yamledit"
+)
+
+// Reasons carried by *Error.
+const (
+	ReasonManifestNotFound    = "ManifestNotFound"
+	ReasonAmbiguousManifest   = "AmbiguousManifest"
+	ReasonContainerNotFound   = "ContainerNotFound"
+	ReasonImageOverridden     = "ImageOverridden"
+	ReasonUnsupportedPatch    = "UnsupportedPatch"
+	ReasonKustomizationImages = "KustomizationImages"
+	ReasonSubstituted         = "Substituted"
+	ReasonDigestPinned        = "DigestPinned"
+	ReasonInvalidPath         = "InvalidPath"
+)
+
+const maxDepth = 32
+
+// Error is a refusal with a machine-readable reason.
+type Error struct {
+	Reason  string
+	Message string
+}
+
+func (e *Error) Error() string { return e.Reason + ": " + e.Message }
+
+func errf(reason, format string, args ...any) *Error {
+	return &Error{Reason: reason, Message: fmt.Sprintf(format, args...)}
+}
+
+// Source is what the locator needs from the Flux Kustomization (DSC-7).
+type Source struct {
+	Path             string
+	TargetNamespace  string
+	NamePrefix       string
+	NameSuffix       string
+	OverriddenImages []string // image names in the Kustomization's spec.images
+}
+
+// Workload identifies the live object to find.
+type Workload struct {
+	Namespace  string
+	Name       string
+	Containers []string
+}
+
+// Site is the place that decides a container's tag.
+type Site struct {
+	File    string // slash-separated, relative to the repository root
+	Doc     int
+	Path    yamledit.Path
+	TagOnly bool   // a kustomize newTag rather than a full image reference
+	Image   string // image name Git produces (LOC-10)
+	Tag     string // tag Git produces
+}
+
+// Result is the located workload.
+type Result struct {
+	File        string // manifest declaring the workload
+	Doc         int
+	Annotations map[string]string
+	Sites       map[string]Site   // by container
+	Errors      map[string]*Error // by container
+}
+
+// Find locates a workload's manifest and, per container, its tag site.
+func Find(fsys fs.FS, src Source, w Workload) (*Result, *Error) {
+	start := path.Clean(strings.TrimPrefix(path.Clean("/"+strings.TrimSpace(src.Path)), "/"))
+	// A path with ".." that climbs above the root is not silently clamped.
+	if raw := path.Clean(strings.TrimSpace(src.Path)); raw == ".." || strings.HasPrefix(raw, "../") {
+		return nil, errf(ReasonInvalidPath, "path %q escapes the repository", src.Path)
+	}
+	if start == "" {
+		start = "."
+	}
+	if info, err := fs.Stat(fsys, start); err != nil || !info.IsDir() {
+		return nil, errf(ReasonInvalidPath, "path %q is not a directory in the repository", src.Path)
+	}
+
+	wk := &walker{fsys: fsys, onPath: map[string]bool{}}
+	wk.dir(start, 0, true)
+
+	var matches []candidate
+	for _, c := range wk.found {
+		name, ns := c.name, c.namespace
+		for _, f := range c.chain {
+			name = f.k.NamePrefix + name + f.k.NameSuffix
+			if f.k.Namespace != "" {
+				ns = f.k.Namespace
+			}
+		}
+		name = src.NamePrefix + name + src.NameSuffix
+		if src.TargetNamespace != "" {
+			ns = src.TargetNamespace
+		}
+		if name == w.Name && (ns == "" || ns == w.Namespace) {
+			matches = append(matches, c)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return nil, errf(ReasonManifestNotFound, "no Deployment %s/%s is declared under %q", w.Namespace, w.Name, src.Path)
+	case 1:
+	default:
+		var files []string
+		for _, m := range matches {
+			files = append(files, m.file)
+		}
+		sort.Strings(files)
+		return nil, errf(ReasonAmbiguousManifest, "Deployment %s/%s is declared more than once: %s",
+			w.Namespace, w.Name, strings.Join(files, ", "))
+	}
+
+	c := matches[0]
+	res := &Result{
+		File: c.file, Doc: c.doc,
+		Annotations: map[string]string{},
+		Sites:       map[string]Site{},
+		Errors:      map[string]*Error{},
+	}
+	if ann := yamledit.MapGet(yamledit.MapGet(c.root, "metadata"), "annotations"); ann != nil && ann.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(ann.Content); i += 2 {
+			res.Annotations[ann.Content[i].Value] = ann.Content[i+1].Value
+		}
+	}
+	overridden := map[string]bool{}
+	for _, n := range src.OverriddenImages {
+		overridden[n] = true
+	}
+	for _, name := range w.Containers {
+		site, err := wk.site(c, name, overridden)
+		if err != nil {
+			res.Errors[name] = err
+		} else {
+			res.Sites[name] = site
+		}
+	}
+	return res, nil
+}
+
+// --- kustomization model -----------------------------------------------
+
+type kustomization struct {
+	Resources             []string `yaml:"resources"`
+	Bases                 []string `yaml:"bases"`
+	Components            []string `yaml:"components"`
+	Namespace             string   `yaml:"namespace"`
+	NamePrefix            string   `yaml:"namePrefix"`
+	NameSuffix            string   `yaml:"nameSuffix"`
+	Images                []kimage `yaml:"images"`
+	Patches               []kpatch `yaml:"patches"`
+	PatchesStrategicMerge []string `yaml:"patchesStrategicMerge"`
+	PatchesJSON6902       []kpatch `yaml:"patchesJson6902"`
+}
+
+type kimage struct {
+	Name    string `yaml:"name"`
+	NewName string `yaml:"newName"`
+	NewTag  string `yaml:"newTag"`
+	Digest  string `yaml:"digest"`
+}
+
+type kpatch struct {
+	Path   string   `yaml:"path"`
+	Patch  string   `yaml:"patch"`
+	Target *ktarget `yaml:"target"`
+}
+
+type ktarget struct {
+	Kind               string `yaml:"kind"`
+	Name               string `yaml:"name"`
+	LabelSelector      string `yaml:"labelSelector"`
+	AnnotationSelector string `yaml:"annotationSelector"`
+}
+
+var kustomizationFiles = []string{"kustomization.yaml", "kustomization.yml", "Kustomization"}
+
+type frame struct {
+	dir  string
+	file string
+	k    kustomization
+}
+
+type candidate struct {
+	file      string
+	doc       int
+	root      *yaml.Node
+	name      string
+	namespace string
+	chain     []*frame // innermost first
+}
+
+// --- walk --------------------------------------------------------------
+
+type walker struct {
+	fsys   fs.FS
+	stack  []*frame // outermost first
+	onPath map[string]bool
+	found  []candidate
+}
+
+func (w *walker) kustomizationFile(dir string) string {
+	for _, name := range kustomizationFiles {
+		p := path.Join(dir, name)
+		if info, err := fs.Stat(w.fsys, p); err == nil && !info.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+// dir walks a directory. plainOK allows the Flux behaviour of treating a
+// directory without a kustomization file as a pile of manifests (LOC-3).
+func (w *walker) dir(dir string, depth int, plainOK bool) {
+	if depth > maxDepth || w.onPath[dir] {
+		return
+	}
+	w.onPath[dir] = true
+	defer delete(w.onPath, dir)
+
+	if file := w.kustomizationFile(dir); file != "" {
+		w.kustomization(dir, file, depth)
+	} else if plainOK {
+		w.plain(dir, depth)
+	}
+}
+
+func (w *walker) kustomization(dir, file string, depth int) {
+	data, err := fs.ReadFile(w.fsys, file)
+	if err != nil {
+		return
+	}
+	f := &frame{dir: dir, file: file}
+	if yaml.Unmarshal(data, &f.k) != nil {
+		return
+	}
+	w.stack = append(w.stack, f)
+	defer func() { w.stack = w.stack[:len(w.stack)-1] }()
+
+	entries := append(append(append([]string{}, f.k.Resources...), f.k.Bases...), f.k.Components...)
+	for _, entry := range entries {
+		p, ok := localPath(dir, entry)
+		if !ok {
+			continue
+		}
+		info, err := fs.Stat(w.fsys, p)
+		switch {
+		case err != nil:
+		case info.IsDir():
+			w.dir(p, depth+1, false)
+		default:
+			w.manifest(p)
+		}
+	}
+}
+
+func (w *walker) plain(dir string, depth int) {
+	entries, err := fs.ReadDir(w.fsys, dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		p := path.Join(dir, name)
+		// Stat rather than trust the entry type: a symlink is resolved by the
+		// filesystem, which refuses links that leave the repository (LOC-11).
+		info, err := fs.Stat(w.fsys, p)
+		if err != nil {
+			continue
+		}
+		switch {
+		case info.IsDir():
+			if !strings.HasPrefix(name, ".") {
+				w.dir(p, depth+1, true)
+			}
+		case strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml"):
+			w.manifest(p)
+		}
+	}
+}
+
+func (w *walker) manifest(file string) {
+	data, err := fs.ReadFile(w.fsys, file)
+	if err != nil {
+		return
+	}
+	docs, err := yamledit.Parse(data)
+	if err != nil {
+		return
+	}
+	for i, doc := range docs {
+		root := yamledit.Root(doc)
+		if scalar(root, "kind") != "Deployment" || scalar(root, "apiVersion") != "apps/v1" {
+			continue
+		}
+		meta := yamledit.MapGet(root, "metadata")
+		chain := make([]*frame, len(w.stack))
+		for j, f := range w.stack {
+			chain[len(w.stack)-1-j] = f
+		}
+		w.found = append(w.found, candidate{
+			file: file, doc: i, root: root,
+			name: scalar(meta, "name"), namespace: scalar(meta, "namespace"),
+			chain: chain,
+		})
+	}
+}
+
+// localPath resolves a kustomization entry to a path inside the repository.
+func localPath(dir, entry string) (string, bool) {
+	entry = strings.TrimSpace(entry)
+	if entry == "" || strings.Contains(entry, "://") || strings.HasPrefix(entry, "git@") ||
+		strings.Contains(entry, "?ref=") || strings.HasPrefix(entry, "github.com/") || path.IsAbs(entry) {
+		return "", false
+	}
+	p := path.Clean(path.Join(dir, entry))
+	if p == ".." || strings.HasPrefix(p, "../") || !fs.ValidPath(p) {
+		return "", false
+	}
+	return p, true
+}
+
+func scalar(m *yaml.Node, key string) string {
+	if v := yamledit.MapGet(m, key); v != nil && v.Kind == yaml.ScalarNode {
+		return v.Value
+	}
+	return ""
+}
+
+// --- per-container site ------------------------------------------------
+
+var podSpec = yamledit.Keys("spec", "template", "spec")
+
+// containerImage finds a container's image scalar in a Deployment-shaped doc.
+func containerImage(root *yaml.Node, container string) (yamledit.Path, string, bool) {
+	spec := yamledit.MapGet(yamledit.MapGet(yamledit.MapGet(root, "spec"), "template"), "spec")
+	for _, list := range []string{"containers", "initContainers"} {
+		seq := yamledit.MapGet(spec, list)
+		if seq == nil || seq.Kind != yaml.SequenceNode {
+			continue
+		}
+		for _, el := range seq.Content {
+			if scalar(el, "name") != container {
+				continue
+			}
+			img := yamledit.MapGet(el, "image")
+			if img == nil || img.Kind != yaml.ScalarNode {
+				continue
+			}
+			p := append(append(yamledit.Path{}, podSpec...),
+				yamledit.Key(list), yamledit.Match("name", container), yamledit.Key("image"))
+			return p, img.Value, true
+		}
+	}
+	return nil, "", false
+}
+
+func (w *walker) site(c candidate, container string, overridden map[string]bool) (Site, *Error) {
+	p, value, ok := containerImage(c.root, container)
+	if !ok {
+		return Site{}, errf(ReasonContainerNotFound, "container %q has no image in %s", container, c.file)
+	}
+	site := Site{File: c.file, Doc: c.doc, Path: p}
+	ref := imageref.Parse(value)
+
+	names := map[string]bool{c.name: true}
+	cur := c.name
+	for _, f := range c.chain {
+		// Patches run before the image transformer inside one kustomization.
+		for _, pt := range f.patches() {
+			moved, err := w.applyPatch(f, pt, names, container)
+			if err != nil {
+				return Site{}, err
+			}
+			if moved != nil {
+				site, value = moved.site, moved.value
+				ref = imageref.Parse(value)
+			}
+		}
+		for i, img := range f.k.Images {
+			if img.Name != ref.Name {
+				continue
+			}
+			if img.Digest != "" {
+				return Site{}, errf(ReasonImageOverridden, "%s pins %s by digest", f.file, img.Name)
+			}
+			if img.NewName != "" {
+				ref.Name = img.NewName
+			}
+			switch {
+			case img.NewTag != "":
+				site = Site{
+					File: f.file, Doc: 0, TagOnly: true,
+					Path: yamledit.Path{yamledit.Key("images"), yamledit.Index(i), yamledit.Key("newTag")},
+				}
+				ref.Tag, value = img.NewTag, img.NewTag
+			case img.NewName != "" && !site.TagOnly:
+				return Site{}, errf(ReasonImageOverridden,
+					"%s renames %s to %s without setting newTag, so a marker on the manifest would undo the rename",
+					f.file, img.Name, img.NewName)
+			}
+		}
+		cur = f.k.NamePrefix + cur + f.k.NameSuffix
+		names[cur] = true
+	}
+
+	switch {
+	case overridden[ref.Name]:
+		return Site{}, errf(ReasonKustomizationImages, "image %s is overridden by the Flux Kustomization's spec.images", ref.Name)
+	case strings.Contains(value, "${"):
+		return Site{}, errf(ReasonSubstituted, "image %q uses variable substitution", value)
+	case ref.Digest != "":
+		return Site{}, errf(ReasonDigestPinned, "image %q is pinned by digest", value)
+	}
+	site.Image, site.Tag = ref.Name, ref.Tag
+	return site, nil
+}
+
+type patchSource struct {
+	file   string // "" for inline
+	inline string
+	target *ktarget
+	json   bool // declared as JSON6902
+}
+
+func (f *frame) patches() []patchSource {
+	var out []patchSource
+	for _, s := range f.k.PatchesStrategicMerge {
+		if strings.Contains(s, "\n") || strings.Contains(s, ": ") {
+			out = append(out, patchSource{inline: s})
+		} else {
+			out = append(out, patchSource{file: s})
+		}
+	}
+	for _, p := range f.k.PatchesJSON6902 {
+		out = append(out, patchSource{file: p.Path, inline: p.Patch, target: p.Target, json: true})
+	}
+	for _, p := range f.k.Patches {
+		out = append(out, patchSource{file: p.Path, inline: p.Patch, target: p.Target})
+	}
+	return out
+}
+
+type moved struct {
+	site  Site
+	value string
+}
+
+var jsonImagePath = regexp.MustCompile(`^/spec/template/spec/(containers|initContainers)(/[^/]+(/image)?)?$`)
+
+// applyPatch reports whether a patch sets the container's image. A file-based
+// strategic-merge patch moves the site (LOC-7); anything else that touches
+// the image is refused (LOC-9).
+func (w *walker) applyPatch(f *frame, pt patchSource, names map[string]bool, container string) (*moved, *Error) {
+	var data []byte
+	file := ""
+	if pt.file != "" {
+		p, ok := localPath(f.dir, pt.file)
+		if !ok {
+			return nil, nil
+		}
+		b, err := fs.ReadFile(w.fsys, p)
+		if err != nil {
+			return nil, nil
+		}
+		data, file = b, p
+	} else {
+		data = []byte(pt.inline)
+	}
+	docs, err := yamledit.Parse(data)
+	if err != nil {
+		return nil, nil
+	}
+	where := file
+	if where == "" {
+		where = "an inline patch in " + f.file
+	}
+
+	var result *moved
+	for i, doc := range docs {
+		root := yamledit.Root(doc)
+		if root == nil {
+			continue
+		}
+		if root.Kind == yaml.SequenceNode { // JSON6902 operations
+			if !targetMatches(pt.target, names, false) {
+				continue
+			}
+			for _, op := range root.Content {
+				if jsonImagePath.MatchString(scalar(op, "path")) {
+					return nil, errf(ReasonUnsupportedPatch, "%s sets container images with a JSON patch", where)
+				}
+			}
+			continue
+		}
+		if pt.json || root.Kind != yaml.MappingNode {
+			continue
+		}
+		// Strategic-merge patch.
+		if pt.target != nil {
+			if !targetMatches(pt.target, names, true) {
+				continue
+			}
+		} else if scalar(root, "kind") != "Deployment" || !names[scalar(yamledit.MapGet(root, "metadata"), "name")] {
+			continue
+		}
+		p, value, ok := containerImage(root, container)
+		if !ok {
+			continue
+		}
+		if file == "" {
+			return nil, errf(ReasonUnsupportedPatch, "%s sets the image of container %q", where, container)
+		}
+		result = &moved{site: Site{File: file, Doc: i, Path: p}, value: value}
+	}
+	return result, nil
+}
+
+// targetMatches evaluates a kustomize patch target against the workload.
+// Selectors that cannot be evaluated here count as a match, so that a patch
+// which might apply is never ignored.
+func targetMatches(t *ktarget, names map[string]bool, nilMatches bool) bool {
+	if t == nil {
+		return nilMatches
+	}
+	if t.Kind != "" && t.Kind != "Deployment" {
+		return false
+	}
+	if t.Name != "" {
+		re, err := regexp.Compile("^(?:" + t.Name + ")$")
+		if err != nil {
+			return true
+		}
+		matched := false
+		for n := range names {
+			matched = matched || re.MatchString(n)
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}

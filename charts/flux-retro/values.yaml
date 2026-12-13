@@ -1,0 +1,129 @@
+# Default values for flux-retro.
+# See docs/spec/06-deployment.md for the requirements this chart implements.
+
+image:
+  repository: ghcr.io/kingdonb/flux-retro
+  # -- Image tag. Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# -- Pull secrets for the flux-retro image itself.
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# -- Annotation prefix P of the annotation contract (P/automated, P/policy, ...).
+annotationPrefix: image-automation.fluxcd.io
+
+# -- Also read Flux v1 annotations (fluxcd.io/automated, fluxcd.io/tag.<container>).
+legacyAnnotations: false
+
+# -- "annotated" scans only workloads carrying P/automated. "all" also creates
+# an ImageRepository and default ImagePolicy for every other Deployment, so the
+# UI can show available updates for everything (mind registry rate limits).
+scanMode: annotated
+
+# -- Interval of generated ImageRepository objects.
+scanInterval: 5m
+
+# -- Interval of generated ImageUpdateAutomation objects.
+automationInterval: 5m
+
+# -- Namespaces to watch. Empty means all namespaces.
+watchNamespaces: []
+
+# -- Namespaces never watched.
+excludeNamespaces:
+  - kube-system
+  - kube-public
+  - kube-node-lease
+
+# -- Namespaces whose Secrets flux-retro may read (`get` only). These are the
+# namespaces holding the GitRepository credentials (spec.secretRef) used for
+# write-back. Secret access is never granted cluster-wide.
+gitSecretNamespaces:
+  - flux-system
+
+git:
+  # -- Committer of every commit, and author of commits made by the controller.
+  authorName: flux-retro
+  authorEmail: flux-retro@users.noreply.github.com
+
+oidc:
+  # -- OIDC issuer URL. Required unless insecureNoAuth is true.
+  issuerURL: ""
+  clientID: ""
+  # -- Client secret. Stored in the chart's Secret and passed to the process
+  # as the OIDC_CLIENT_SECRET environment variable, never as an argument.
+  clientSecret: ""
+  # -- Redirect URL registered with the provider: https://<host>/auth/callback
+  redirectURL: ""
+  scopes:
+    - openid
+    - profile
+    - email
+    - groups
+  # -- Claim used as the Kubernetes username (mirrors kube-apiserver flags).
+  usernameClaim: email
+  # -- Claim used as the Kubernetes groups.
+  groupsClaim: groups
+  usernamePrefix: ""
+  groupsPrefix: ""
+  # -- Name of an existing Secret to use instead of the chart's own. It must
+  # hold the key `oidc-client-secret` and may hold `session-key` (base64 of 32
+  # random bytes). When set, the chart creates no Secret.
+  existingSecret: ""
+
+session:
+  # -- Session encryption key: base64 of 32 random bytes
+  # (`openssl rand -base64 32`). When empty the chart generates one on install
+  # and keeps it across upgrades. Ignored when oidc.existingSecret is set.
+  key: ""
+  # -- Session lifetime.
+  ttl: 8h
+
+# -- Drop the Secure attribute from cookies. Only for plain-HTTP test setups.
+insecureCookies: false
+
+# -- Disable login entirely: every request acts as `devUser` with full access.
+# For local development only. The web listener is then bound to 127.0.0.1
+# inside the pod, so the UI is reachable only through `kubectl port-forward`.
+insecureNoAuth: false
+
+# -- Identity used when insecureNoAuth is true.
+devUser: ""
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: flux-retro.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: flux-retro-tls
+  #    hosts:
+  #      - flux-retro.example.com
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
+podLabels: {}
+
+# -- Extra command-line arguments appended verbatim.
+extraArgs: []

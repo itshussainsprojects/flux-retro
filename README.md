@@ -1,0 +1,230 @@
+# flux-retro
+
+**Flux v1-style image automation for Flux v2.** Annotate a Deployment, or tick a
+checkbox in a web UI, and the things Flux v2 makes you write by hand are
+produced for you: the `ImageRepository`, the `ImagePolicy`, the
+`ImageUpdateAutomation`, and the `# {"$imagepolicy": ...}` setter marker in
+Git.
+
+In Flux v1 this was one annotation:
+
+```yaml
+metadata:
+  annotations:
+    fluxcd.io/automated: "true"
+    fluxcd.io/tag.app: semver:~1.2
+```
+
+and in Weave Cloud it was one checkbox. flux-retro brings both back:
+
+```yaml
+metadata:
+  annotations:
+    image-automation.fluxcd.io/automated: "true"
+    image-automation.fluxcd.io/policy: semver:~1.2
+```
+
+![The flux-retro dashboard](docs/images/dashboard.jpg)
+
+## How it works
+
+flux-retro is one Go binary: a controller plus an embedded web UI. It does not
+scan registries and it does not bump tags. It configures Flux's own image
+controllers to do that, and it writes to Git so that Flux and it never fight
+over the cluster.
+
+```
+ you ── annotate in Git ──┐                    ┌─▶ ImageRepository ─┐
+                          ▼                    │   ImagePolicy      │ image-reflector
+ you ── tick a checkbox ─▶ flux-retro ─────────┤   ImageUpdate-     │ scans the registry
+        (UI, OIDC login)    │                  │   Automation       ┘
+                            │ commit + push    └─────────────────────┐
+                            ▼                                        ▼
+                        Git repository  ◀── tag bump at the marker ── image-automation
+                            │
+                            └──▶ Flux applies it to the cluster
+```
+
+1. It watches `apps/v1` Deployments for the annotations below.
+2. It follows the `kustomize.toolkit.fluxcd.io/name` and `/namespace` labels
+   from the Deployment to its Flux `Kustomization`, and from there to the
+   `GitRepository`: URL, branch, path and credentials.
+3. For a tracked workload it creates an `ImageRepository` and an `ImagePolicy`
+   per container, in the workload's namespace.
+4. For an automated workload it also commits the setter marker onto the exact
+   line that decides the image tag, then creates an `ImageUpdateAutomation`.
+5. Removing the annotation removes all of it again, including the marker.
+
+Every change a person asks for in the UI is a Git commit, authored by that
+person, never a patch to the cluster. That is the difference between this and a
+dashboard that edits live objects, which Flux would revert on its next sync.
+
+## Try it without a cluster
+
+```bash
+make demo
+```
+
+Then open <http://127.0.0.1:9080>. The demo runs the real web server, the real
+controller and the real Git writer against an in-memory API server and a Git
+repository in a temporary directory, with small stand-ins for the Flux
+controllers. Click around; `git log` in the repository path it prints shows what
+each click committed.
+
+## Install
+
+flux-retro needs Flux v2 with the image controllers
+(`flux install --components-extra=image-reflector-controller,image-automation-controller`)
+and a `GitRepository` whose credentials can push.
+
+```bash
+helm install flux-retro ./charts/flux-retro \
+  --namespace flux-retro --create-namespace \
+  --set oidc.issuerURL=https://dex.example.com \
+  --set oidc.clientID=flux-retro \
+  --set oidc.clientSecret="$CLIENT_SECRET" \
+  --set oidc.redirectURL=https://flux-retro.example.com/auth/callback \
+  --set ingress.enabled=true \
+  --set 'ingress.hosts[0].host=flux-retro.example.com'
+```
+
+There is no published image yet: build one with `make docker-build IMG=...`,
+push it somewhere your cluster can pull from, and set `image.repository` and
+`image.tag`.
+
+To look at it without setting up OIDC, `--set insecureNoAuth=true` disables
+login. The listener is then bound to loopback inside the pod, so the only way
+in is `kubectl port-forward`:
+
+```bash
+kubectl -n flux-retro port-forward deploy/flux-retro 9080:9080
+```
+
+## The annotation contract
+
+`P` is `image-automation.fluxcd.io` unless you change `annotationPrefix`.
+
+| Annotation | Meaning |
+| --- | --- |
+| `P/automated: "true"` | Scan the image **and** let Flux push new tags to Git. |
+| `P/automated: "false"` | Scan the image and show what is available. Change nothing. |
+| `P/policy: <expr>` | Which tag is "latest". Default `semver:*`. |
+| `P/policy.<container>` | The same, for one container. |
+| `P/containers: a,b` | Only these containers. Default: every regular container. |
+| `P/filter`, `P/extract` | A tag filter and extraction pattern, as in `ImagePolicy.spec.filterTags`. |
+
+Policy expressions: `semver:^1.2.0`, `semver:*`, `glob:main-*`,
+`regexp:^v\d+$`, `numerical:asc`, `alphabetical:desc`.
+
+With `legacyAnnotations: true`, the Flux v1 annotations `fluxcd.io/automated`
+and `fluxcd.io/tag.<container>` are read as well.
+
+A value flux-retro does not understand is reported as an error on that
+workload. It is never treated as "untracked", so a typo cannot tear automation
+down.
+
+## The dashboard
+
+- Every Deployment you may see, grouped by namespace, one row per container:
+  the running tag, the latest tag by policy, and a status.
+- **Automate**: a checkbox. Ticking it commits the annotation and the setter
+  marker in one commit. The confirmation names the repository and branch.
+- **Update to …**: a one-click update to the latest tag, or to any tag you
+  pick. It commits the new tag; it is disabled while automation is on, because
+  automation would immediately replace it.
+- A change shows as pending, with its commit SHA, until Flux has applied it.
+- A control that cannot work is disabled and says why: the workload is not
+  applied by a Flux Kustomization, it comes from a HelmRelease, or you may not
+  patch it.
+
+## Who may do what
+
+Login is OpenID Connect (authorization code with PKCE). The session lives in an
+encrypted, HTTP-only cookie; nothing is stored server-side.
+
+flux-retro has no permission model of its own. It asks Kubernetes: you see a
+namespace's workloads if you may `list deployments` there, and you may change a
+workload if you may `patch` that Deployment. The OIDC claims become the
+Kubernetes username and groups, using the same flag names as kube-apiserver
+(`oidc.usernameClaim`, `oidc.groupsClaim`, and the prefixes), so the RBAC you
+already have applies.
+
+Commits made through the UI carry your name and email as the Git author; the
+committer is always flux-retro's own identity.
+
+## What flux-retro may do
+
+- Read Deployments, Kustomizations and GitRepositories cluster-wide.
+- Manage `ImageRepository`, `ImagePolicy` and `ImageUpdateAutomation` objects.
+- Read Secrets (`get` only) in the namespaces listed in `gitSecretNamespaces`
+  (default `flux-system`): the Git credentials the `GitRepository` already
+  uses. It has no cluster-wide Secret access and no Git credentials of its own.
+- Create SubjectAccessReviews, to ask Kubernetes about the signed-in user.
+
+It does not write Deployments. The pod runs as non-root with a read-only root
+filesystem; clones live in an `emptyDir`.
+
+## When it will not write
+
+flux-retro edits one line of someone else's YAML, so it is strict about being
+sure which line. It refuses, with a reason shown in the UI and as an Event,
+when:
+
+- the manifest cannot be found, or two documents claim the same workload;
+- the image is set by something it will not edit: an inline or JSON patch, a
+  digest pin, a `${substitution}`, or a `spec.images` override on the Flux
+  Kustomization;
+- the image in the cluster differs from the image in Git (`ImageMismatch`);
+- Flux has not applied the latest commit yet (`WaitingForSync`); it waits.
+
+It does follow kustomize overlays, strategic-merge patch files and
+`images:` entries in `kustomization.yaml`, and puts the marker where the tag is
+actually decided. Edits are line-level and re-parsed before commit: a change
+that would alter anything but the intended scalar is abandoned.
+
+## Limitations
+
+- `apps/v1` Deployments only. StatefulSets, DaemonSets and CronJobs are not
+  handled yet.
+- Workloads rendered by a `HelmRelease` are shown but cannot be changed: their
+  tags live in chart values.
+- `GitRepository` sources tracking a branch only. No OCI sources, no pull
+  requests: commits go straight to the tracked branch.
+- Git over HTTPS (basic or bearer) and SSH. No commit signing, no GitHub App or
+  cloud-provider authentication.
+- Generated `ImageUpdateAutomation` objects reference the `GitRepository`
+  across namespaces, which does not work if Flux runs with
+  `--no-cross-namespace-refs`.
+- The tag picker offers what Flux reports (the policy's latest and the ten
+  most recent tags of the last scan), plus free text. It does not list a
+  registry.
+- One replica. Status and pending changes are in memory; a restart recomputes
+  them.
+- The default annotation prefix lives under `fluxcd.io`, as the original brief
+  asked, but this is not a Flux project. Set `annotationPrefix` to a domain you
+  own if that matters to you.
+
+## Development
+
+This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
+of truth: 119 numbered requirements, each cited by at least one test.
+
+```bash
+make check        # gofmt, vet, spec traceability, all tests
+make demo         # the UI against a pretend cluster
+make e2e          # real Flux in a throwaway kind cluster
+```
+
+| Path | What |
+| --- | --- |
+| `cmd/manager` | The binary: flags, manager, web server |
+| `internal/annotations` | The annotation contract |
+| `internal/locate` | Finding the line that decides an image, through kustomize |
+| `internal/yamledit` | Surgical YAML edits that keep comments and formatting |
+| `internal/gitops` | Clones, commits, pushes; the write-back operations |
+| `internal/flux` | Source discovery and the generated Flux objects |
+| `internal/controller` | The reconciler and its safety guards |
+| `internal/auth`, `internal/authz` | OIDC sessions; RBAC via SubjectAccessReview |
+| `internal/web`, `web/ui` | HTTP API and the embedded page (no build step) |
+| `charts/flux-retro` | Helm chart |
+| `hack/demo`, `hack/e2e` | The demo harness and the end-to-end script |

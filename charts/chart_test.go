@@ -1,0 +1,518 @@
+// Package charts_test renders the Helm chart and checks it against
+// docs/spec/06-deployment.md (DEP-*).
+package charts_test
+
+import (
+	"bytes"
+	"os/exec"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+
+	"sigs.k8s.io/yaml"
+)
+
+type object = map[string]any
+
+const (
+	release   = "retro"
+	namespace = "retro-system"
+	fullname  = "retro-flux-retro"
+)
+
+var oidc = []string{
+	"--set", "oidc.issuerURL=https://idp.example.com",
+	"--set", "oidc.clientID=flux-retro",
+	"--set", "oidc.redirectURL=https://retro.example.com/auth/callback",
+	"--set", "oidc.clientSecret=s3cr3t-client-value",
+	"--set", "session.key=c2Vzc2lvbi1rZXktdmFsdWUtMzItYnl0ZXMtbG9uZyE=",
+}
+
+// helmTemplate renders the chart. A rendering failure is returned as text.
+func helmTemplate(t *testing.T, args ...string) (objs []object, stderr string, err error) {
+	t.Helper()
+	if _, lookErr := exec.LookPath("helm"); lookErr != nil {
+		t.Skip("helm is not on PATH")
+	}
+	cmd := exec.Command("helm", append([]string{"template", release, "flux-retro", "--namespace", namespace}, args...)...)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		return nil, errb.String(), err
+	}
+	for _, doc := range strings.Split("\n"+out.String(), "\n---") {
+		var o object
+		if uerr := yaml.Unmarshal([]byte(doc), &o); uerr != nil {
+			t.Fatalf("rendered document is not valid YAML: %v\n%s", uerr, doc)
+		}
+		if len(o) > 0 {
+			objs = append(objs, o)
+		}
+	}
+	return objs, errb.String(), nil
+}
+
+func render(t *testing.T, args ...string) []object {
+	t.Helper()
+	objs, stderr, err := helmTemplate(t, args...)
+	if err != nil {
+		t.Fatalf("helm template failed: %v\n%s", err, stderr)
+	}
+	return objs
+}
+
+// dig walks nested maps; a missing step yields nil.
+func dig(v any, path ...string) any {
+	for _, p := range path {
+		m, ok := v.(map[string]any)
+		if !ok {
+			return nil
+		}
+		v = m[p]
+	}
+	return v
+}
+
+func str(v any, path ...string) string {
+	s, _ := dig(v, path...).(string)
+	return s
+}
+
+func list(v any, path ...string) []any {
+	l, _ := dig(v, path...).([]any)
+	return l
+}
+
+func strs(v any, path ...string) []string {
+	var out []string
+	for _, e := range list(v, path...) {
+		s, _ := e.(string)
+		out = append(out, s)
+	}
+	return out
+}
+
+func ofKind(objs []object, kind string) []object {
+	var out []object
+	for _, o := range objs {
+		if o["kind"] == kind {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+func one(t *testing.T, objs []object, kind string) object {
+	t.Helper()
+	found := ofKind(objs, kind)
+	if len(found) != 1 {
+		t.Fatalf("want exactly one %s, got %d", kind, len(found))
+	}
+	return found[0]
+}
+
+func container(t *testing.T, objs []object) (pod, c any) {
+	t.Helper()
+	pod = dig(one(t, objs, "Deployment"), "spec", "template", "spec")
+	cs := list(pod, "containers")
+	if len(cs) != 1 {
+		t.Fatalf("want one container, got %d", len(cs))
+	}
+	return pod, cs[0]
+}
+
+func hasArg(args []string, want string) bool {
+	for _, a := range args {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
+func hasArgPrefix(args []string, prefix string) bool {
+	for _, a := range args {
+		if strings.HasPrefix(a, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// rules flattens RBAC rules to "group/resource" -> sorted verbs.
+func rules(o object) map[string][]string {
+	out := map[string][]string{}
+	for _, r := range list(o, "rules") {
+		for _, g := range strs(r, "apiGroups") {
+			for _, res := range strs(r, "resources") {
+				verbs := append(out[g+"/"+res], strs(r, "verbs")...)
+				sort.Strings(verbs)
+				out[g+"/"+res] = verbs
+			}
+		}
+	}
+	return out
+}
+
+func TestChart(t *testing.T) {
+	objs := render(t, oidc...)
+
+	t.Run("DEP-1 pod security", func(t *testing.T) {
+		pod, c := container(t, objs)
+		sc := dig(c, "securityContext")
+		if dig(sc, "readOnlyRootFilesystem") != true {
+			t.Error("readOnlyRootFilesystem is not true")
+		}
+		if dig(sc, "allowPrivilegeEscalation") != false {
+			t.Error("allowPrivilegeEscalation is not false")
+		}
+		if dig(sc, "privileged") == true {
+			t.Error("container is privileged")
+		}
+		if !reflect.DeepEqual(strs(sc, "capabilities", "drop"), []string{"ALL"}) {
+			t.Errorf("capabilities.drop = %v", strs(sc, "capabilities", "drop"))
+		}
+		if add := list(sc, "capabilities", "add"); len(add) != 0 {
+			t.Errorf("capabilities.add = %v", add)
+		}
+		if dig(sc, "runAsNonRoot") != true || dig(pod, "securityContext", "runAsNonRoot") != true {
+			t.Error("runAsNonRoot is not true on both pod and container")
+		}
+		if uid, _ := dig(pod, "securityContext", "runAsUser").(float64); uid == 0 {
+			t.Error("pod runs as uid 0 or sets no uid")
+		}
+		if str(sc, "seccompProfile", "type") != "RuntimeDefault" || str(pod, "securityContext", "seccompProfile", "type") != "RuntimeDefault" {
+			t.Error("seccomp profile is not RuntimeDefault")
+		}
+
+		// The only volumes are emptyDirs, mounted at /work and /tmp.
+		volumes := map[string]bool{}
+		for _, v := range list(pod, "volumes") {
+			if _, ok := dig(v, "emptyDir").(map[string]any); !ok || len(v.(map[string]any)) != 2 {
+				t.Errorf("volume %v is not a plain emptyDir", v)
+			}
+			volumes[str(v, "name")] = true
+		}
+		var mounts []string
+		for _, m := range list(c, "volumeMounts") {
+			if !volumes[str(m, "name")] {
+				t.Errorf("mount %v has no emptyDir volume", m)
+			}
+			mounts = append(mounts, str(m, "mountPath"))
+		}
+		sort.Strings(mounts)
+		if !reflect.DeepEqual(mounts, []string{"/tmp", "/work"}) {
+			t.Errorf("writable mounts = %v, want /tmp and /work", mounts)
+		}
+		if !hasArg(strs(c, "args"), "--work-dir=/work") {
+			t.Error("--work-dir does not point at the emptyDir")
+		}
+	})
+
+	t.Run("DEP-2 cluster-wide RBAC is exactly the allowed set", func(t *testing.T) {
+		all := []string{"create", "delete", "get", "list", "patch", "update", "watch"}
+		want := map[string][]string{
+			"apps/deployments":                               {"get", "list", "watch"},
+			"kustomize.toolkit.fluxcd.io/kustomizations":     {"get", "list", "watch"},
+			"source.toolkit.fluxcd.io/gitrepositories":       {"get", "list", "patch", "watch"},
+			"image.toolkit.fluxcd.io/imagerepositories":      all,
+			"image.toolkit.fluxcd.io/imagepolicies":          all,
+			"image.toolkit.fluxcd.io/imageupdateautomations": all,
+			"authorization.k8s.io/subjectaccessreviews":      {"create"},
+			"/events":              {"create", "patch"},
+			"events.k8s.io/events": {"create", "patch"},
+		}
+		cr := one(t, objs, "ClusterRole")
+		if got := rules(cr); !reflect.DeepEqual(got, want) {
+			t.Errorf("ClusterRole rules:\n got %v\nwant %v", got, want)
+		}
+		crb := one(t, objs, "ClusterRoleBinding")
+		if str(crb, "roleRef", "kind") != "ClusterRole" || str(crb, "roleRef", "name") != str(cr, "metadata", "name") {
+			t.Errorf("ClusterRoleBinding roleRef = %v", crb["roleRef"])
+		}
+		subjects := list(crb, "subjects")
+		if len(subjects) != 1 || str(subjects[0], "kind") != "ServiceAccount" ||
+			str(subjects[0], "name") != fullname || str(subjects[0], "namespace") != namespace {
+			t.Errorf("ClusterRoleBinding subjects = %v", subjects)
+		}
+		pod, _ := container(t, objs)
+		if str(pod, "serviceAccountName") != fullname || str(one(t, objs, "ServiceAccount"), "metadata", "name") != fullname {
+			t.Error("the Deployment does not run as the chart's ServiceAccount")
+		}
+	})
+
+	t.Run("DEP-3 secrets are readable only through namespaced Roles", func(t *testing.T) {
+		for key, verbs := range rules(one(t, objs, "ClusterRole")) {
+			if strings.HasSuffix(key, "/secrets") || strings.HasSuffix(key, "/*") || strings.HasPrefix(key, "*/") {
+				t.Errorf("ClusterRole grants %s %v", key, verbs)
+			}
+		}
+		check := func(objs []object, namespaces ...string) {
+			t.Helper()
+			roles, bindings := ofKind(objs, "Role"), ofKind(objs, "RoleBinding")
+			if len(roles) != len(namespaces) || len(bindings) != len(namespaces) {
+				t.Fatalf("want %d Role/RoleBinding pairs, got %d/%d", len(namespaces), len(roles), len(bindings))
+			}
+			for i, ns := range namespaces {
+				role, rb := roles[i], bindings[i]
+				if str(role, "metadata", "namespace") != ns || str(rb, "metadata", "namespace") != ns {
+					t.Errorf("pair %d is in %q/%q, want %q", i, str(role, "metadata", "namespace"), str(rb, "metadata", "namespace"), ns)
+				}
+				if got := rules(role); !reflect.DeepEqual(got, map[string][]string{"/secrets": {"get"}}) {
+					t.Errorf("Role in %s grants %v, want only get on secrets", ns, got)
+				}
+				if str(rb, "roleRef", "kind") != "Role" || str(rb, "roleRef", "name") != str(role, "metadata", "name") {
+					t.Errorf("RoleBinding in %s roleRef = %v", ns, rb["roleRef"])
+				}
+				subjects := list(rb, "subjects")
+				if len(subjects) != 1 || str(subjects[0], "name") != fullname || str(subjects[0], "namespace") != namespace {
+					t.Errorf("RoleBinding in %s subjects = %v", ns, subjects)
+				}
+			}
+		}
+		check(objs, "flux-system")
+		check(render(t, append(oidc, "--set", "gitSecretNamespaces={flux-system,tenant-a}")...), "flux-system", "tenant-a")
+		check(render(t, append(oidc, "--set", "gitSecretNamespaces=null")...))
+	})
+
+	t.Run("DEP-4 secrets come from a Secret as environment variables", func(t *testing.T) {
+		const clientSecret = "s3cr3t-client-value"
+		const sessionKey = "c2Vzc2lvbi1rZXktdmFsdWUtMzItYnl0ZXMtbG9uZyE="
+
+		secret := one(t, objs, "Secret")
+		if str(secret, "metadata", "name") != fullname {
+			t.Errorf("Secret name = %s", str(secret, "metadata", "name"))
+		}
+		// data values are base64; sigs.k8s.io/yaml leaves them as strings.
+		if str(secret, "data", "oidc-client-secret") != "czNjcjN0LWNsaWVudC12YWx1ZQ==" {
+			t.Errorf("oidc-client-secret = %q", str(secret, "data", "oidc-client-secret"))
+		}
+		if str(secret, "data", "session-key") != "YzJWemMybHZiaTFyWlhrdGRtRnNkV1V0TXpJdFlubDBaWE10Ykc5dVp5RT0=" {
+			t.Errorf("session-key = %q", str(secret, "data", "session-key"))
+		}
+
+		checkEnv := func(objs []object, secretName string) {
+			t.Helper()
+			_, c := container(t, objs)
+			refs := map[string]string{}
+			for _, e := range list(c, "env") {
+				if _, literal := e.(map[string]any)["value"]; literal {
+					t.Errorf("env %s has a literal value", str(e, "name"))
+				}
+				refs[str(e, "name")] = str(e, "valueFrom", "secretKeyRef", "name") + "/" + str(e, "valueFrom", "secretKeyRef", "key")
+			}
+			if refs["OIDC_CLIENT_SECRET"] != secretName+"/oidc-client-secret" {
+				t.Errorf("OIDC_CLIENT_SECRET comes from %q", refs["OIDC_CLIENT_SECRET"])
+			}
+			if refs["SESSION_KEY"] != secretName+"/session-key" {
+				t.Errorf("SESSION_KEY comes from %q", refs["SESSION_KEY"])
+			}
+			for _, a := range strs(c, "args") {
+				if strings.Contains(a, clientSecret) || strings.Contains(a, sessionKey) ||
+					strings.Contains(a, "client-secret") || strings.Contains(a, "session-key") {
+					t.Errorf("argument %q carries a secret", a)
+				}
+			}
+			// Nothing else in the Deployment leaks the values either.
+			raw, _ := yaml.Marshal(one(t, objs, "Deployment"))
+			if bytes.Contains(raw, []byte(clientSecret)) || bytes.Contains(raw, []byte(sessionKey)) {
+				t.Error("the Deployment manifest contains a secret value")
+			}
+		}
+		checkEnv(objs, fullname)
+
+		t.Run("existingSecret suppresses the chart's Secret", func(t *testing.T) {
+			ext := render(t, append(oidc, "--set", "oidc.existingSecret=my-oidc")...)
+			if n := len(ofKind(ext, "Secret")); n != 0 {
+				t.Errorf("rendered %d Secrets with existingSecret set", n)
+			}
+			checkEnv(ext, "my-oidc")
+		})
+
+		t.Run("a session key is generated when none is given", func(t *testing.T) {
+			gen := render(t, "--set", "oidc.issuerURL=https://idp.example.com", "--set", "oidc.clientID=x",
+				"--set", "oidc.redirectURL=https://x/auth/callback")
+			if len(str(one(t, gen, "Secret"), "data", "session-key")) < 44 {
+				t.Errorf("generated session-key = %q", str(one(t, gen, "Secret"), "data", "session-key"))
+			}
+		})
+	})
+
+	t.Run("DEP-5 service, ingress and probes", func(t *testing.T) {
+		_, c := container(t, objs)
+		ports := map[string]float64{}
+		for _, p := range list(c, "ports") {
+			ports[str(p, "name")], _ = dig(p, "containerPort").(float64)
+		}
+		if !reflect.DeepEqual(ports, map[string]float64{"http": 9080, "health": 8081, "metrics": 8080}) {
+			t.Errorf("container ports = %v", ports)
+		}
+		args := strs(c, "args")
+		for _, want := range []string{"--web-bind-address=:9080", "--health-probe-bind-address=:8081", "--metrics-bind-address=:8080"} {
+			if !hasArg(args, want) {
+				t.Errorf("missing argument %s", want)
+			}
+		}
+		for probe, path := range map[string]string{"livenessProbe": "/healthz", "readinessProbe": "/readyz"} {
+			if str(c, probe, "httpGet", "path") != path || str(c, probe, "httpGet", "port") != "health" {
+				t.Errorf("%s = %v", probe, dig(c, probe))
+			}
+		}
+
+		svc := one(t, objs, "Service")
+		svcPorts := list(svc, "spec", "ports")
+		if len(svcPorts) != 1 || str(svcPorts[0], "targetPort") != "http" {
+			t.Errorf("Service ports = %v", svcPorts)
+		}
+		podLabels, _ := dig(one(t, objs, "Deployment"), "spec", "template", "metadata", "labels").(map[string]any)
+		selector, _ := dig(svc, "spec", "selector").(map[string]any)
+		if len(selector) == 0 {
+			t.Fatal("Service has no selector")
+		}
+		for k, v := range selector {
+			if podLabels[k] != v {
+				t.Errorf("Service selector %s=%v does not match the pod labels %v", k, v, podLabels)
+			}
+		}
+
+		if n := len(ofKind(objs, "Ingress")); n != 0 {
+			t.Errorf("Ingress rendered by default (%d)", n)
+		}
+		ing := one(t, render(t, append(oidc,
+			"--set", "ingress.enabled=true",
+			"--set", "ingress.className=nginx",
+			"--set", "ingress.hosts[0].host=retro.example.com",
+			"--set", "ingress.tls[0].secretName=retro-tls",
+			"--set", "ingress.tls[0].hosts[0]=retro.example.com")...), "Ingress")
+		if str(ing, "spec", "ingressClassName") != "nginx" {
+			t.Errorf("ingressClassName = %q", str(ing, "spec", "ingressClassName"))
+		}
+		rules := list(ing, "spec", "rules")
+		if len(rules) != 1 || str(rules[0], "host") != "retro.example.com" {
+			t.Fatalf("Ingress rules = %v", rules)
+		}
+		paths := list(rules[0], "http", "paths")
+		if len(paths) != 1 || str(paths[0], "backend", "service", "name") != str(svc, "metadata", "name") ||
+			str(paths[0], "backend", "service", "port", "name") != "http" {
+			t.Errorf("Ingress paths = %v", paths)
+		}
+		if str(list(ing, "spec", "tls")[0], "secretName") != "retro-tls" {
+			t.Errorf("Ingress tls = %v", dig(ing, "spec", "tls"))
+		}
+	})
+
+	t.Run("DEP-6 single replica, recreated", func(t *testing.T) {
+		d := one(t, objs, "Deployment")
+		if n, _ := dig(d, "spec", "replicas").(float64); n != 1 {
+			t.Errorf("replicas = %v", dig(d, "spec", "replicas"))
+		}
+		if str(d, "spec", "strategy", "type") != "Recreate" {
+			t.Errorf("strategy = %v", dig(d, "spec", "strategy"))
+		}
+		if dig(d, "spec", "strategy", "rollingUpdate") != nil {
+			t.Error("Recreate strategy carries rollingUpdate settings")
+		}
+		if n := len(ofKind(objs, "HorizontalPodAutoscaler")); n != 0 {
+			t.Error("chart renders an autoscaler")
+		}
+	})
+
+	t.Run("DEP-7 no accidental unauthenticated UI", func(t *testing.T) {
+		t.Run("rendering fails without OIDC", func(t *testing.T) {
+			for name, args := range map[string][]string{
+				"defaults":              nil,
+				"insecureNoAuth=false":  {"--set", "insecureNoAuth=false"},
+				"client but no issuer":  {"--set", "oidc.clientID=x", "--set", "oidc.redirectURL=https://x/auth/callback"},
+				"devUser is not enough": {"--set", "devUser=dev@example.com"},
+			} {
+				_, stderr, err := helmTemplate(t, args...)
+				if err == nil {
+					t.Errorf("%s: chart rendered without authentication", name)
+				} else if !strings.Contains(stderr, "oidc.issuerURL is required") || !strings.Contains(stderr, "insecureNoAuth") {
+					t.Errorf("%s: failure does not explain itself: %s", name, stderr)
+				}
+			}
+		})
+		t.Run("an incomplete OIDC configuration fails too", func(t *testing.T) {
+			_, stderr, err := helmTemplate(t, "--set", "oidc.issuerURL=https://idp.example.com")
+			if err == nil || !strings.Contains(stderr, "oidc.clientID") {
+				t.Errorf("err = %v, stderr = %s", err, stderr)
+			}
+		})
+		t.Run("insecureNoAuth binds the web listener to loopback", func(t *testing.T) {
+			noauth := render(t, "--set", "insecureNoAuth=true", "--set", "devUser=dev@example.com")
+			_, c := container(t, noauth)
+			args := strs(c, "args")
+			for _, want := range []string{"--insecure-no-auth", "--web-bind-address=127.0.0.1:9080", "--dev-user=dev@example.com"} {
+				if !hasArg(args, want) {
+					t.Errorf("missing argument %s in %v", want, args)
+				}
+			}
+			if hasArg(args, "--web-bind-address=:9080") || hasArgPrefix(args, "--oidc-") {
+				t.Errorf("no-auth args expose the listener or configure OIDC: %v", args)
+			}
+		})
+		t.Run("with OIDC the no-auth flag is absent", func(t *testing.T) {
+			_, c := container(t, objs)
+			args := strs(c, "args")
+			if hasArgPrefix(args, "--insecure-no-auth") || hasArgPrefix(args, "--dev-user") {
+				t.Errorf("args = %v", args)
+			}
+			for _, want := range []string{
+				"--oidc-issuer-url=https://idp.example.com", "--oidc-client-id=flux-retro",
+				"--oidc-redirect-url=https://retro.example.com/auth/callback",
+				"--oidc-scopes=openid,profile,email,groups",
+			} {
+				if !hasArg(args, want) {
+					t.Errorf("missing argument %s in %v", want, args)
+				}
+			}
+		})
+	})
+}
+
+// Every value maps to its flag, and optional flags appear only when set.
+func TestChartFlags(t *testing.T) {
+	_, c := container(t, render(t, oidc...))
+	defaults := strs(c, "args")
+	for _, absent := range []string{"--legacy-annotations", "--insecure-cookies", "--watch-namespaces", "--oidc-username-prefix", "--oidc-groups-prefix"} {
+		if hasArgPrefix(defaults, absent) {
+			t.Errorf("default render passes %s", absent)
+		}
+	}
+	for _, want := range []string{
+		"--annotation-prefix=image-automation.fluxcd.io", "--scan-mode=annotated", "--scan-interval=5m",
+		"--automation-interval=5m", "--exclude-namespaces=kube-system,kube-public,kube-node-lease",
+		"--session-ttl=8h", "--oidc-username-claim=email", "--oidc-groups-claim=groups",
+	} {
+		if !hasArg(defaults, want) {
+			t.Errorf("default render lacks %s: %v", want, defaults)
+		}
+	}
+
+	_, c = container(t, render(t, append(oidc,
+		"--set", "legacyAnnotations=true", "--set", "insecureCookies=true", "--set", "scanMode=all",
+		"--set", "scanInterval=1m", "--set", "automationInterval=2m", "--set", "annotationPrefix=retro.example.com",
+		"--set", "watchNamespaces={apps,web}", "--set", "excludeNamespaces={kube-system}",
+		"--set", "git.authorName=Retro Bot", "--set", "git.authorEmail=bot@example.com",
+		"--set", "oidc.usernamePrefix=oidc:", "--set", "oidc.groupsPrefix=oidc:", "--set", "oidc.usernameClaim=sub",
+		"--set", "oidc.groupsClaim=roles", "--set", "oidc.scopes={openid,email}", "--set", "session.ttl=1h",
+		"--set", "extraArgs={--zap-log-level=debug}")...))
+	args := strs(c, "args")
+	for _, want := range []string{
+		"--legacy-annotations", "--insecure-cookies", "--scan-mode=all", "--scan-interval=1m", "--automation-interval=2m",
+		"--annotation-prefix=retro.example.com", "--watch-namespaces=apps,web", "--exclude-namespaces=kube-system",
+		"--git-author-name=Retro Bot", "--git-author-email=bot@example.com", "--oidc-username-prefix=oidc:",
+		"--oidc-groups-prefix=oidc:", "--oidc-username-claim=sub", "--oidc-groups-claim=roles",
+		"--oidc-scopes=openid,email", "--session-ttl=1h", "--zap-log-level=debug",
+	} {
+		if !hasArg(args, want) {
+			t.Errorf("missing %s in %v", want, args)
+		}
+	}
+
+	if _, stderr, err := helmTemplate(t, append(oidc, "--set", "scanMode=everything")...); err == nil || !strings.Contains(stderr, "scanMode") {
+		t.Errorf("invalid scanMode accepted: %v %s", err, stderr)
+	}
+}

@@ -1,0 +1,277 @@
+// Package web serves the HTTP API and the embedded UI
+// (docs/spec/05-web.md).
+package web
+
+import (
+	"context"
+	"sort"
+	"strings"
+	"time"
+
+	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/kingdonb/flux-retro/internal/annotations"
+	"github.com/kingdonb/flux-retro/internal/flux"
+	"github.com/kingdonb/flux-retro/internal/imageref"
+	"github.com/kingdonb/flux-retro/internal/status"
+)
+
+// Container statuses (WEB-3).
+const (
+	StatusUntracked       = "untracked"
+	StatusScanning        = "scanning"
+	StatusError           = "error"
+	StatusUpToDate        = "up-to-date"
+	StatusUpdateAvailable = "update-available"
+	StatusAutomated       = "automated"
+)
+
+// Workload is one Deployment as the API presents it (WEB-2).
+type Workload struct {
+	Namespace  string          `json:"namespace"`
+	Name       string          `json:"name"`
+	Source     Source          `json:"source"`
+	Tracked    bool            `json:"tracked"`
+	Automated  bool            `json:"automated"`
+	InSync     bool            `json:"inSync"`
+	CanWrite   bool            `json:"canWrite"`
+	Invalid    string          `json:"invalid,omitempty"`
+	Reasons    []status.Reason `json:"reasons,omitempty"`
+	LastCommit string          `json:"lastCommit,omitempty"`
+	Pending    *Pending        `json:"pending,omitempty"`
+	Containers []Container     `json:"containers"`
+}
+
+// Source is where a workload is declared.
+type Source struct {
+	Writable      bool   `json:"writable"`
+	Reason        string `json:"reason,omitempty"`
+	Message       string `json:"message,omitempty"`
+	Kustomization string `json:"kustomization,omitempty"`
+	GitRepository string `json:"gitRepository,omitempty"`
+	URL           string `json:"url,omitempty"`
+	Branch        string `json:"branch,omitempty"`
+	Path          string `json:"path,omitempty"`
+}
+
+// Container is one container of a workload.
+type Container struct {
+	Name            string     `json:"name"`
+	Init            bool       `json:"init,omitempty"`
+	Image           string     `json:"image"`
+	Tag             string     `json:"tag"`
+	Digest          string     `json:"digest,omitempty"`
+	Selected        bool       `json:"selected"`
+	Policy          string     `json:"policy,omitempty"`
+	PolicyDefaulted bool       `json:"policyDefaulted,omitempty"`
+	Latest          string     `json:"latest,omitempty"`
+	Candidates      []string   `json:"candidates,omitempty"`
+	Status          string     `json:"status"`
+	Message         string     `json:"message,omitempty"`
+	LastScan        *time.Time `json:"lastScan,omitempty"`
+}
+
+// Pending is a change that was committed but is not live yet (WEB-9).
+type Pending struct {
+	Action string    `json:"action"`
+	Commit string    `json:"commit"`
+	Since  time.Time `json:"since"`
+}
+
+// Inventory builds Workload views from the cluster cache.
+type Inventory struct {
+	Reader      client.Reader
+	Annotations annotations.Config
+	Watches     func(namespace string) bool
+	Status      *status.Store
+}
+
+// List returns every Deployment in the watched namespaces that view allows.
+func (inv *Inventory) List(ctx context.Context, view func(namespace string) bool) ([]Workload, error) {
+	var deps appsv1.DeploymentList
+	if err := inv.Reader.List(ctx, &deps); err != nil {
+		return nil, err
+	}
+	var policies imagev1.ImagePolicyList
+	if err := inv.Reader.List(ctx, &policies, client.MatchingLabels(flux.ManagedLabels)); err != nil {
+		return nil, err
+	}
+	var repos imagev1.ImageRepositoryList
+	if err := inv.Reader.List(ctx, &repos, client.MatchingLabels(flux.ManagedLabels)); err != nil {
+		return nil, err
+	}
+	policyByKey := map[types.NamespacedName]*imagev1.ImagePolicy{}
+	for i := range policies.Items {
+		policyByKey[client.ObjectKeyFromObject(&policies.Items[i])] = &policies.Items[i]
+	}
+	repoByKey := map[types.NamespacedName]*imagev1.ImageRepository{}
+	for i := range repos.Items {
+		repoByKey[client.ObjectKeyFromObject(&repos.Items[i])] = &repos.Items[i]
+	}
+
+	visible := map[string]bool{}
+	var out []Workload
+	for i := range deps.Items {
+		d := &deps.Items[i]
+		if inv.Watches != nil && !inv.Watches(d.Namespace) {
+			continue
+		}
+		ok, asked := visible[d.Namespace]
+		if !asked {
+			ok = view(d.Namespace)
+			visible[d.Namespace] = ok
+		}
+		if !ok {
+			continue
+		}
+		w, err := inv.build(ctx, d, policyByKey, repoByKey)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Namespace != out[j].Namespace {
+			return out[i].Namespace < out[j].Namespace
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out, nil
+}
+
+func (inv *Inventory) build(ctx context.Context, d *appsv1.Deployment,
+	policies map[types.NamespacedName]*imagev1.ImagePolicy, repos map[types.NamespacedName]*imagev1.ImageRepository) (Workload, error) {
+
+	src, err := flux.Discover(ctx, inv.Reader, d)
+	if err != nil {
+		return Workload{}, err
+	}
+	w := Workload{
+		Namespace: d.Namespace, Name: d.Name, InSync: src.InSync,
+		Source: Source{
+			Writable: src.Writable(), Reason: src.Reason, Message: src.Message,
+			URL: src.URL, Branch: src.Branch, Path: src.Locate.Path,
+		},
+	}
+	if src.Kustomization.Name != "" {
+		w.Source.Kustomization = src.Kustomization.String()
+	}
+	if src.GitRepository.Name != "" {
+		w.Source.GitRepository = src.GitRepository.String()
+	}
+	if inv.Status != nil {
+		st := inv.Status.Get(client.ObjectKeyFromObject(d))
+		w.Reasons, w.LastCommit = st.Reasons, st.LastCommit
+	}
+
+	var regular, init []string
+	for _, c := range d.Spec.Template.Spec.Containers {
+		regular = append(regular, c.Name)
+	}
+	for _, c := range d.Spec.Template.Spec.InitContainers {
+		init = append(init, c.Name)
+	}
+	selected := map[string]bool{}
+	intent, err := inv.Annotations.Parse(d.Annotations)
+	if err == nil {
+		var names []string
+		if names, err = intent.Select(regular, init); err == nil && intent.Tracked {
+			for _, n := range names {
+				selected[n] = true
+			}
+		}
+	}
+	if err != nil {
+		w.Invalid = err.Error()
+	} else {
+		w.Tracked, w.Automated = intent.Tracked, intent.Automated
+	}
+
+	add := func(name, image string, isInit bool) {
+		ref := imageref.Parse(image)
+		c := Container{
+			Name: name, Init: isInit, Image: ref.Name, Tag: ref.Tag, Digest: ref.Digest,
+			Selected: selected[name], Status: StatusUntracked,
+		}
+		if w.Invalid == "" && w.Tracked {
+			c.Policy, c.PolicyDefaulted = intent.PolicyExpr(name)
+		}
+		pol := policies[types.NamespacedName{Namespace: d.Namespace, Name: flux.ImagePolicyName(d.Name, name)}]
+		switch {
+		case pol != nil:
+			repo := repos[types.NamespacedName{Namespace: d.Namespace, Name: pol.Spec.ImageRepositoryRef.Name}]
+			describe(&c, pol, repo, w.Automated && c.Selected)
+		case c.Selected:
+			c.Status = StatusScanning // the controller has not created the policy yet
+		}
+		w.Containers = append(w.Containers, c)
+	}
+	for _, c := range d.Spec.Template.Spec.Containers {
+		add(c.Name, c.Image, false)
+	}
+	for _, c := range d.Spec.Template.Spec.InitContainers {
+		add(c.Name, c.Image, true)
+	}
+	return w, nil
+}
+
+// describe fills in what Flux reports for a container (WEB-3).
+func describe(c *Container, pol *imagev1.ImagePolicy, repo *imagev1.ImageRepository, automated bool) {
+	if pol.Status.LatestRef != nil {
+		c.Latest = pol.Status.LatestRef.Tag
+	}
+	if c.Latest != "" {
+		c.Candidates = append(c.Candidates, c.Latest)
+	}
+	if repo != nil && repo.Status.LastScanResult != nil {
+		t := repo.Status.LastScanResult.ScanTime.Time
+		if !t.IsZero() {
+			c.LastScan = &t
+		}
+		for _, tag := range repo.Status.LastScanResult.LatestTags {
+			if tag != c.Latest {
+				c.Candidates = append(c.Candidates, tag)
+			}
+		}
+	}
+
+	// A failing repository explains a failing policy better than the policy.
+	if repo != nil {
+		if msg, failed := failure(repo.Status.Conditions); failed {
+			c.Status, c.Message = StatusError, msg
+			return
+		}
+	}
+	if msg, failed := failure(pol.Status.Conditions); failed {
+		c.Status, c.Message = StatusError, msg
+		return
+	}
+	switch {
+	case c.Latest == "":
+		c.Status = StatusScanning
+	case automated:
+		c.Status = StatusAutomated
+	case c.Latest == c.Tag:
+		c.Status = StatusUpToDate
+	default:
+		c.Status = StatusUpdateAvailable
+	}
+}
+
+// failure reports a Ready=False condition that is a real failure rather than
+// work in progress.
+func failure(conditions []metav1.Condition) (string, bool) {
+	ready := apimeta.FindStatusCondition(conditions, "Ready")
+	if ready == nil || ready.Status != metav1.ConditionFalse {
+		return "", false
+	}
+	if strings.Contains(ready.Reason, "Progress") || ready.Reason == "DependencyNotReady" {
+		return "", false
+	}
+	return ready.Message, true
+}
