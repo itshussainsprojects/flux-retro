@@ -422,7 +422,13 @@ function automateControl(w) {
   if (cell.kind === "none") return "";
   if (cell.kind === "on") return icon("auto", { label: cell.label });
   // A range in Git: automation that is already there (UI-19).
-  if (cell.kind === "follows") return h("span", { class: "follows", title: cell.title }, icon("auto"), cell.label);
+  if (cell.kind === "follows")
+    return h(
+      "span",
+      { class: "follows", title: cell.title, "aria-label": cell.label },
+      h("span", { class: "words" }, icon("auto"), cell.words),
+      h("span", { class: "range mono" }, cell.range),
+    );
   return h(
     "button",
     { type: "button", class: "btn", disabled: !cell.enabled, title: cell.title, onclick: () => askAction(cell.action, w) },

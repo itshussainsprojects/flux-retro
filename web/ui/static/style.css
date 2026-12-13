@@ -360,7 +360,12 @@ ul.notices li.error { background: var(--bad-bg); color: var(--bad); }
 ul.notices li.info { background: var(--info-bg); color: var(--ink-2); }
 ul.notices li.warn { background: var(--warn-bg); color: var(--warn-ink); }
 ul.notices li pre { margin-top: 0.5rem; }
-.follows { display: inline-flex; align-items: center; gap: 0.3rem; color: var(--ink-2); font-size: 0.88rem; white-space: nowrap; }
+/* Two lines: the words, then the range. A range has no fixed length
+   ("69.x", ">=1.2.0 <2.0.0"), so it wraps inside the column and is never
+   cut off. */
+.follows { display: inline-flex; flex-direction: column; align-items: center; max-width: 100%; color: var(--ink-2); font-size: 0.88rem; line-height: 1.3; }
+.follows .words { display: inline-flex; align-items: center; gap: 0.3rem; white-space: nowrap; }
+.follows .range { white-space: normal; overflow-wrap: anywhere; }
 .plan .plan-note { background: var(--warn-bg); color: var(--warn-ink); padding: 0.4rem 0.6rem; border-radius: 3px; margin: 0 0 0.8rem; }
 
 .container { border: 1px solid var(--line); border-radius: 3px; margin-bottom: 0.9rem; }

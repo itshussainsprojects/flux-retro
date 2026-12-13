@@ -481,12 +481,25 @@ func TestPolicyUpdate(t *testing.T) {
 	pol.Spec.DigestReflectionPolicy = imagev1.ReflectNever
 	_ = e.c.Update(context.Background(), &pol)
 	repo := e.repos()[0]
-	repo.Spec.ExclusionList = []string{`^.*\.sig$`}
 	repo.Spec.Provider = "generic"
 	_ = e.c.Update(context.Background(), &repo)
 	e.reconcile()
 	if e.writes != 0 {
 		t.Fatalf("CTL-3 defaulted fields caused %d writes", e.writes)
+	}
+
+	// FLX-20: a repository made by an earlier flux-retro has only Flux's
+	// default exclusion. It gains the full list, in one write.
+	repo = e.repos()[0]
+	repo.Spec.ExclusionList = []string{`^.*\.sig$`}
+	_ = e.c.Update(context.Background(), &repo)
+	e.reconcile()
+	if got := e.repos()[0].Spec.ExclusionList; len(got) != len(flux.ScanExclusions) || e.writes != 1 {
+		t.Fatalf("FLX-20 exclusions = %q after %d writes", got, e.writes)
+	}
+	e.reconcile()
+	if e.writes != 0 {
+		t.Fatalf("FLX-20 the list is written once, not on every reconcile: %d more writes", e.writes)
 	}
 
 	e.push(map[string]string{file: manifest("podinfo", podinfoImage, tracked, P+`policy: "numerical:desc"`, P+`filter: "^[0-9]+$"`)})

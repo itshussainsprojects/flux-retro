@@ -851,6 +851,9 @@ test("UI-19 a range in Git is shown as automation that is already there", () => 
   const cell = automateCell(range);
   assert.equal(cell.kind, "follows");
   assert.equal(cell.label, "Flux follows 6.x");
+  // The range is its own part, so the row can show all of it.
+  assert.equal(cell.words, "Flux follows");
+  assert.equal(cell.range, "6.x");
   assert.match(cell.title, /automation in its simplest form/);
   assert.match(cell.title, /pin one version in Git and automate it here/);
   assert.equal(cell.action, undefined, "no Automate button is offered");

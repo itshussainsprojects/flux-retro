@@ -336,7 +336,7 @@ release: sign-in with Pocket ID in 0.2.0.
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 182 numbered requirements, each cited by at least one test.
+of truth: 183 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests

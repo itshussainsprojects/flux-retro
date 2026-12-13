@@ -393,6 +393,11 @@ func describe(c *Container, pol *imagev1.ImagePolicy, repo *imagev1.ImageReposit
 			c.LastScan = &t
 		}
 		for _, tag := range repo.Status.LastScanResult.LatestTags {
+			// A repository flux-retro did not make may still list what is
+			// attached to the image; that is nothing to release (FLX-20).
+			if !flux.IsVersionTag(tag) {
+				continue
+			}
 			if tag = style(tag); tag != c.Latest {
 				c.Candidates = append(c.Candidates, tag)
 			}

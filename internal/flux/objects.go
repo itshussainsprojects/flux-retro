@@ -113,7 +113,23 @@ func RegistryAuthFor(d *appsv1.Deployment) RegistryAuth {
 	return RegistryAuth{ServiceAccount: spec.ServiceAccountName}
 }
 
-// ImageRepository builds the scanner for an image name (FLX-1, FLX-3).
+// ScanExclusions are the tags a scan leaves out (FLX-20). The first is
+// Flux's own default, which a list of our own would otherwise replace. The
+// second is how a registry names what is attached to an image or a chart:
+// a signature, an attestation, an SBOM, each a tag made of the digest it
+// belongs to. None of them is a version anyone could run.
+var ScanExclusions = []string{`^.*\.sig$`, `^sha256-[a-f0-9]{64}(\..+)?$`}
+
+var attachment = regexp.MustCompile(ScanExclusions[1])
+
+// IsVersionTag reports whether a tag could be a version of the image, and
+// not something attached to one (FLX-20).
+func IsVersionTag(tag string) bool {
+	return !attachment.MatchString(tag) && !strings.HasSuffix(tag, ".sig")
+}
+
+// ImageRepository builds the scanner for an image name (FLX-1, FLX-3,
+// FLX-20).
 func (b Builder) ImageRepository(namespace, image string, auth RegistryAuth) *imagev1.ImageRepository {
 	r := &imagev1.ImageRepository{
 		ObjectMeta: metav1.ObjectMeta{
@@ -125,6 +141,7 @@ func (b Builder) ImageRepository(namespace, image string, auth RegistryAuth) *im
 			Image:              image,
 			Interval:           metav1.Duration{Duration: b.ScanInterval},
 			ServiceAccountName: auth.ServiceAccount,
+			ExclusionList:      append([]string(nil), ScanExclusions...),
 		},
 	}
 	if auth.SecretName != "" {

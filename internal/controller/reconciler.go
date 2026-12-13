@@ -354,6 +354,7 @@ func (r *Reconciler) applyObjects(ctx context.Context, p *pass) error {
 		upd.Spec.Interval = want.Spec.Interval
 		upd.Spec.SecretRef = want.Spec.SecretRef
 		upd.Spec.ServiceAccountName = want.Spec.ServiceAccountName
+		upd.Spec.ExclusionList = want.Spec.ExclusionList
 		if !equality.Semantic.DeepEqual(have.Spec, upd.Spec) {
 			if err := r.Client.Update(ctx, upd); err != nil {
 				return err

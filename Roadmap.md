@@ -284,8 +284,25 @@ on the test cluster and with the operator's own tools:
 
 **Where B and C stand.** Written and tested on the branch `helm-releases`,
 and run in the demo (`make demo`), which now has two charts, a Flux Operator
-release and a FluxInstance. Not yet in a candidate, and not yet run on a
-cluster.
+release and a FluxInstance. Published as the candidate `0.1.0-rc.3` and run
+on the cluster:
+
+- The chart of the Podinfo fixture, all from the dashboard's API. "Track
+  only" committed the annotation to the OCIRepository, and two minutes later
+  Flux had scanned the chart's 79 versions and the row read 7.0.0, up to
+  date. Setting it back to 6.17.0 was one commit, marked as a step back in
+  the review, and the release was on the older chart ten seconds later.
+  "Automate" put the marker on `ref.tag`; Flux's automation raised it to
+  7.0.0 and the release upgraded, a little over two minutes after the
+  click. The image of the same release stayed at 6.17.0 under its own
+  policy, `semver:^6.0.0`: two things to follow, each with its own policy.
+- The cluster's own Flux is one row, read as the paired case, with its
+  seven controllers inside it and the operator's version beside it. It and
+  the cluster's ten other charts are shown and cannot be changed, since
+  their lines are on a branch that takes pull requests only. One of those
+  charts already follows a range, and reads so.
+
+What follows is what the candidate does.
 
 - *Charts.* An OCIRepository that a HelmRelease installs from, or that is
   marked as a Helm chart, is a row. Track, automate, lock, set a version and
@@ -312,9 +329,9 @@ cluster.
 
 Not done:
 
-1. Trying it on the cluster. The Podinfo fixture can show a chart; the
-   cluster's own Flux lines are on a branch that takes pull requests only,
-   so they wait for the branch push below.
+1. Automating Flux itself on the cluster. Its lines are on a branch that
+   takes pull requests only, so that waits for the branch push below. The
+   limit a running operator sets has been seen in the demo only.
 2. Writing the suggested manifests to Git.
 3. The operator's Deployment is still a row beside its chart's row. Its
    image comes from the chart's default, so the row has nothing to automate
@@ -326,6 +343,15 @@ Not done:
    Another registry in the FluxInstance is shown and not automated.
 6. flux-retro looks for the OCIRepository and FluxInstance APIs when it
    starts. An operator installed afterwards is seen at the next restart.
+
+Found on the cluster with rc.3 and fixed after it:
+
+- A chart's registry holds tags that are not versions (`sha256-…`, which
+  name signatures and attestations), and they filled the list of versions
+  to choose from. The policy ignored them, so automation was not affected.
+  The scan now leaves them out, and so does the list.
+- "Flux follows 69.x" did not fit its column and lost its last letter. The
+  range is now on a line of its own and wraps, whatever its length.
 
 ### Needed by both
 

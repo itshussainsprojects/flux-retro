@@ -113,6 +113,12 @@ All generated objects live in the workload's namespace, carry the label
   otherwise an explicit `serviceAccountName` becomes `spec.serviceAccountName`.
   When several workloads share the repository, the one whose name sorts first
   decides.
+- **FLX-20** `spec.exclusionList` keeps Flux's default (`^.*\.sig$`) and
+  adds the tags a registry uses for what is attached to an image or chart:
+  `sha256-` and a full digest, with or without a suffix. They name
+  signatures, attestations and SBOMs, not versions, and would otherwise
+  fill the short list of recent tags Flux reports. An `ImageRepository`
+  flux-retro made earlier gains the list at the next reconcile.
 
 ### ImagePolicy
 

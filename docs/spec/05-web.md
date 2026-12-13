@@ -85,7 +85,8 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   message), `up-to-date`, `update-available`, or `automated` (automated and
   not locked). The latest tag
   is the policy's `status.latestRef.tag`; candidates are that tag plus the
-  repository's `status.lastScanResult.latestTags`, de-duplicated. `newest`
+  repository's `status.lastScanResult.latestTags`, de-duplicated and without
+  tags that are attached to an image and are not versions (FLX-20). `newest`
   is the tag of the container's second policy (FLX-17) when that is a later
   version than the latest tag, or when the policy selects nothing; it is
   then the first candidate. `needsCredentials` is set on an `error` whose
@@ -276,7 +277,7 @@ three views: Deploy, History and Setup.
 - **UI-19** A row that follows a range (WEB-17) shows "Flux follows
   <range>" where "Automate" would be, counts as automated in the summary
   and never as untracked or as an update to release, and offers nothing to
-  change. Its note says that this is automation already, in its simplest
+  change. The range is shown whole, whatever its length. Its note says that this is automation already, in its simplest
   form, and that pinning a version and automating it here is the way to a
   Git history of what ran when. No row suggests turning a pin into a range.
 - **UI-20** The Flux row's detail says how Flux is upgraded here (WEB-18):

@@ -281,7 +281,9 @@ export function updateCell(w, c) {
 export function automateCell(w) {
   // A range in Git is automation that is already there: no button, and no
   // suggestion that something is missing (UI-19).
-  if (w.follows) return { kind: "follows", label: `Flux follows ${w.follows}`, title: followsNote(w) };
+  // The range is kept apart from the words: a range can be any length, and
+  // the cell shows it on a line of its own so that none of it is cut off.
+  if (w.follows) return { kind: "follows", label: `Flux follows ${w.follows}`, words: "Flux follows", range: w.follows, title: followsNote(w) };
   if (w.automated) return { kind: "on", label: "Automated: Flux releases new tags that match the policy" };
   if (!w.source.writable) return { kind: "none" };
   const ctl = controls(w).automate;

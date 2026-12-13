@@ -2,6 +2,7 @@ package flux_test
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"testing"
 	"text/template"
@@ -392,6 +393,30 @@ func TestBuilders(t *testing.T) {
 		}
 		if r.Spec.SecretRef != nil || r.Spec.ServiceAccountName != "" {
 			t.Fatalf("unexpected auth: %+v", r.Spec)
+		}
+	})
+	t.Run("FLX-20 a scan leaves out what is attached to an image", func(t *testing.T) {
+		r := b.ImageRepository("default", "ghcr.io/acme/charts/app", flux.RegistryAuth{})
+		if len(r.Spec.ExclusionList) != 2 || r.Spec.ExclusionList[0] != `^.*\.sig$` {
+			t.Fatalf("exclusions = %q: Flux's default must stay in the list", r.Spec.ExclusionList)
+		}
+		digest := "sha256-ff3d3e14728f75476ed4d43c14f80d52d81d36bc16906843463d464c6146f0d8"
+		for tag, version := range map[string]bool{
+			"7.0.0": true, "v2.10.1": true, "main-1a2b3c4d-1700000000": true, "latest": true,
+			"sha256-abc": true, // too short to be a digest: someone's own tag
+			digest:       false, digest + ".sig": false, digest + ".att": false, digest + ".sbom": false,
+			"6.5.0.sig": false,
+		} {
+			if flux.IsVersionTag(tag) != version {
+				t.Errorf("IsVersionTag(%q) = %v, want %v", tag, !version, version)
+			}
+			excluded := false
+			for _, e := range r.Spec.ExclusionList {
+				excluded = excluded || regexp.MustCompile(e).MatchString(tag)
+			}
+			if excluded == version {
+				t.Errorf("the exclusion list and IsVersionTag disagree on %q", tag)
+			}
 		}
 	})
 	t.Run("FLX-4 registry credentials come from the workload", func(t *testing.T) {
