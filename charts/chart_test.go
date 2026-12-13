@@ -477,6 +477,76 @@ func TestChart(t *testing.T) {
 		})
 	})
 
+	t.Run("DEP-13 LAN mode", func(t *testing.T) {
+		route := []string{
+			"--set", "httpRoute.enabled=true",
+			"--set", "httpRoute.parentRefs[0].name=shared-gateway",
+			"--set", "httpRoute.hostnames[0]=retro.lan",
+		}
+		lan := render(t, append([]string{"--set", "lanMode.enabled=true"}, route...)...)
+		_, c := container(t, lan)
+		args := strs(c, "args")
+		for _, want := range []string{"--web-bind-address=:9080", "--lan-mode", "--lan-hosts=retro.lan"} {
+			if !hasArg(args, want) {
+				t.Errorf("missing argument %s in %v", want, args)
+			}
+		}
+		for _, prefix := range []string{"--insecure-no-auth", "--oidc-", "--lan-user", "--dev-user"} {
+			if hasArgPrefix(args, prefix) {
+				t.Errorf("argument %s… present in LAN mode: %v", prefix, args)
+			}
+		}
+		for _, e := range list(c, "env") {
+			if str(e, "name") == "OIDC_CLIENT_SECRET" {
+				t.Error("the OIDC client secret is passed in LAN mode")
+			}
+		}
+		// It is served through the Service, which is the point of it.
+		one(t, lan, "HTTPRoute")
+
+		t.Run("every host name it is reached by, once", func(t *testing.T) {
+			both := render(t, append([]string{
+				"--set", "lanMode.enabled=true",
+				"--set", "lanMode.user=home@lan",
+				"--set", "lanMode.hosts[0]=retro.lan",
+				"--set", "lanMode.hosts[1]=other.lan",
+				"--set", "ingress.enabled=true",
+				"--set", "ingress.hosts[0].host=ingress.lan",
+			}, route...)...)
+			_, c := container(t, both)
+			args := strs(c, "args")
+			if !hasArg(args, "--lan-hosts=retro.lan,ingress.lan,other.lan") || !hasArg(args, "--lan-user=home@lan") {
+				t.Errorf("args = %v", args)
+			}
+		})
+		t.Run("the host names of a route or ingress that is off do not count", func(t *testing.T) {
+			_, stderr, err := helmTemplate(t, "--set", "lanMode.enabled=true",
+				"--set", "httpRoute.hostnames[0]=retro.lan", "--set", "ingress.hosts[0].host=ingress.lan")
+			if err == nil || !strings.Contains(stderr, "needs a host name") {
+				t.Errorf("err = %v, stderr = %s", err, stderr)
+			}
+		})
+		t.Run("it is never combined with another way in, or with TLS", func(t *testing.T) {
+			for name, c := range map[string]struct {
+				args []string
+				want string
+			}{
+				"no host name": {[]string{"--set", "lanMode.enabled=true"}, "needs a host name"},
+				"no login":     {append([]string{"--set", "lanMode.enabled=true", "--set", "insecureNoAuth=true"}, "--set", "lanMode.hosts[0]=retro.lan"), "cannot be combined"},
+				"sign-in":      {append(append([]string{"--set", "lanMode.enabled=true"}, oidc...), route...), "cannot be combined"},
+				"ingress TLS": {[]string{"--set", "lanMode.enabled=true", "--set", "ingress.enabled=true",
+					"--set", "ingress.hosts[0].host=retro.lan", "--set", "ingress.tls[0].secretName=retro-tls"}, "plain HTTP only"},
+			} {
+				_, stderr, err := helmTemplate(t, c.args...)
+				if err == nil {
+					t.Errorf("%s: the chart rendered", name)
+				} else if !strings.Contains(stderr, c.want) {
+					t.Errorf("%s: failure does not explain itself: %s", name, stderr)
+				}
+			}
+		})
+	})
+
 	t.Run("DEP-6 single replica, recreated", func(t *testing.T) {
 		d := one(t, objs, "Deployment")
 		if n, _ := dig(d, "spec", "replicas").(float64); n != 1 {
@@ -504,7 +574,7 @@ func TestChart(t *testing.T) {
 				_, stderr, err := helmTemplate(t, args...)
 				if err == nil {
 					t.Errorf("%s: chart rendered without authentication", name)
-				} else if !strings.Contains(stderr, "oidc.issuerURL is required") || !strings.Contains(stderr, "insecureNoAuth") {
+				} else if !strings.Contains(stderr, "oidc.issuerURL is required") || !strings.Contains(stderr, "insecureNoAuth") || !strings.Contains(stderr, "lanMode.enabled") {
 					t.Errorf("%s: failure does not explain itself: %s", name, stderr)
 				}
 			}

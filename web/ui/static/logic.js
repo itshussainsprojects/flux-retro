@@ -561,6 +561,26 @@ export function withSetup(workloads, setup) {
   return workloads.map((w) => ({ ...w, blocked: "Finish setup first: Flux's image controllers are not installed" }));
 }
 
+// ---- sign-in ----
+
+// authBadge is what the page shows next to the user's name when there is no
+// sign-in (UI-13): which mode the server is in, and what that means. With
+// sign-in it shows nothing.
+export function authBadge(me) {
+  const mode = (me && me.authMode) || (me && me.authDisabled ? "none" : "oidc");
+  if (mode === "lan") {
+    return {
+      mode,
+      label: "LAN mode",
+      title: "Started with --lan-mode: there is no sign-in. Everyone who can reach this address is this user, with full access.",
+    };
+  }
+  if (mode === "none") {
+    return { mode, label: "auth disabled", title: "Started with --insecure-no-auth: everyone is this user" };
+  }
+  return null;
+}
+
 // ---- routing ----
 
 // parseRoute reads the location hash. An empty hash is the landing view,

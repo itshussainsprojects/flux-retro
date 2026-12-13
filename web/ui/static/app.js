@@ -1098,11 +1098,12 @@ async function start() {
     if (err.status !== 401) banner(err.message);
     return;
   }
+  const badge = L.authBadge(state.me);
   fill($("user"),
     state.me.name || state.me.username,
-    state.me.authDisabled ? h("span", { class: "dev", title: "Started with --insecure-no-auth: everyone is this user" }, "auth disabled") : "",
+    badge ? h("span", { class: "dev", title: badge.title }, badge.label) : "",
   );
-  $("logout").hidden = !!state.me.authDisabled;
+  $("logout").hidden = !!badge;
   state.route = L.parseRoute(location.hash, null);
   refresh();
 }

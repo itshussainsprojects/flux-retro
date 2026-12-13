@@ -10,6 +10,20 @@ reach it. The UI is reachable only through a port-forward:
   kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "flux-retro.fullname" . }} 9080:9080
 
 then open http://localhost:9080
+{{- else if .Values.lanMode.enabled }}
+
+!! LAN MODE: THERE IS NO SIGN-IN (lanMode.enabled=true) !!
+Everyone who can reach the UI acts as one user with full access, which
+includes committing to your Git repositories through flux-retro. Use it only
+on a network you trust, and never route it from outside.
+{{- range (splitList "," (include "flux-retro.lanHosts" .)) }}
+  UI: http://{{ . }}
+{{- end }}
+It answers only for {{ if contains "," (include "flux-retro.lanHosts" .) }}those names{{ else }}that name{{ end }}, and refuses requests that arrived over HTTPS.
+{{- if .Values.httpRoute.enabled }}
+The Gateway must admit routes from namespace {{ .Release.Namespace }}:
+  kubectl -n {{ .Release.Namespace }} get httproute {{ include "flux-retro.fullname" . }} -o jsonpath='{.status.parents[*].conditions[?(@.type=="Accepted")].status}'
+{{- end }}
 {{- else }}
 
 Sign in through {{ .Values.oidc.issuerURL }}.

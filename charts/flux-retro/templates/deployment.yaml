@@ -58,6 +58,15 @@ spec:
             {{- with .Values.devUser }}
             - {{ printf "--dev-user=%v" (.) | quote }}
             {{- end }}
+            {{- else if .Values.lanMode.enabled }}
+            # LAN mode: no sign-in, served through the Service, and only for
+            # these host names over plain HTTP (AUTH-10, DEP-13).
+            - --web-bind-address=:9080
+            - --lan-mode
+            - {{ printf "--lan-hosts=%v" (include "flux-retro.lanHosts" .) | quote }}
+            {{- with .Values.lanMode.user }}
+            - {{ printf "--lan-user=%v" (.) | quote }}
+            {{- end }}
             {{- else }}
             - --web-bind-address=:9080
             - {{ printf "--oidc-issuer-url=%v" (.Values.oidc.issuerURL) | quote }}
@@ -114,7 +123,7 @@ spec:
             {{- end }}
           env:
             # DEP-4: secrets arrive as environment variables, never as arguments.
-            {{- if not .Values.insecureNoAuth }}
+            {{- if not (or .Values.insecureNoAuth .Values.lanMode.enabled) }}
             - name: OIDC_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:

@@ -4,6 +4,7 @@ import { test } from "node:test";
 
 import {
   ago,
+  authBadge,
   automationRequest,
   confirmation,
   controls,
@@ -579,4 +580,17 @@ test("UI-7 UI-11 UI-12 views and the open workload live in the address", () => {
   assert.equal(routeTo("deploy", "shop/pod info"), "#/deploy/shop/pod%20info");
   assert.equal(routeTo("history"), "#/history");
   assert.deepEqual(parseRoute(routeTo("deploy", "a b/c")), { view: "deploy", workload: "a b/c" });
+});
+
+test("UI-13 with no sign-in the page says which mode it is in", () => {
+  assert.equal(authBadge({ authMode: "oidc", authDisabled: false }), null);
+  assert.equal(authBadge({ authDisabled: false }), null);
+  const lan = authBadge({ authMode: "lan", authDisabled: true });
+  assert.equal(lan.label, "LAN mode");
+  assert.match(lan.title, /no sign-in/);
+  assert.match(lan.title, /full access/);
+  const none = authBadge({ authMode: "none", authDisabled: true });
+  assert.equal(none.label, "auth disabled");
+  // An older server says only that auth is disabled.
+  assert.equal(authBadge({ authDisabled: true }).label, "auth disabled");
 });

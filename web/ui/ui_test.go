@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// Spec: UI-1 UI-2 UI-3 UI-4 UI-5 UI-6 UI-7 UI-8 UI-9 UI-10 UI-11 UI-12 — the page's decisions live in
+// Spec: UI-1 UI-2 UI-3 UI-4 UI-5 UI-6 UI-7 UI-8 UI-9 UI-10 UI-11 UI-12 UI-13 — the page's decisions live in
 // static/logic.js and are tested with Node's test runner.
 func TestLogic(t *testing.T) {
 	node, err := exec.LookPath("node")

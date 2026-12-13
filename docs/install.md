@@ -9,6 +9,9 @@ in, ticks a checkbox, and Flux starts updating an image. It has two halves:
 - [A real installation](#a-real-installation), with single sign-on, for a
   cluster other people use.
 
+There is a third way to run it, for a home lab or another network where
+everyone is trusted: [LAN mode](#lan-mode), which has no sign-in at all.
+
 ## What is installed
 
 One Deployment with one pod, a Service, a ServiceAccount and its RBAC, a
@@ -261,7 +264,8 @@ httpRoute:
   clear, so do this only on a network you trust.
 - **Not with `insecureNoAuth`.** Without login the listener is bound to
   loopback inside the pod, where no Gateway can reach it; the chart refuses
-  the combination.
+  the combination. [LAN mode](#lan-mode) is the way to serve flux-retro
+  through a Gateway without sign-in.
 
 [Settings](#settings) lists everything else.
 
@@ -332,6 +336,57 @@ kubectl -n flux-retro logs deploy/flux-retro
 
 Open `https://<your host>`. You are sent to your provider and back. If the
 page then lists no workloads, that is the next section.
+
+## LAN mode
+
+LAN mode has no sign-in. Everyone who can reach the address is one shared
+user with full access to everything flux-retro can do, which includes
+committing to your Git repositories. It is for a network where that is
+acceptable, such as a home lab behind a firewall, and for nothing else.
+
+```yaml
+# values.yaml
+lanMode:
+  enabled: true
+
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: shared-gateway
+      namespace: gateway-system
+      sectionName: web          # a plain-HTTP listener
+  hostnames:
+    - flux-retro.lan
+```
+
+An `ingress` without `tls` works the same way. Then create a DNS record, in
+your internal DNS only, that points the name at the Gateway's address.
+
+What it does to keep the damage of a mistake small:
+
+- **It is never the default.** The chart refuses to install without sign-in
+  unless you set `lanMode.enabled` or `insecureNoAuth` yourself, and refuses
+  both together, or either together with OIDC.
+- **It answers only for its own names**: the host names of the route and the
+  ingress, plus `lanMode.hosts`. A request for any other name, or for the
+  bare address, is refused. That is what stops a web page elsewhere from
+  reaching flux-retro through your browser by pointing a name of its own at
+  the address.
+- **It refuses HTTPS.** A request that reached it over HTTPS is turned away,
+  and the chart refuses `lanMode` with `ingress.tls`. An HTTPS address is one
+  people reach from farther away, and that calls for sign-in. When you put
+  TLS in front of flux-retro, configure OIDC at the same time.
+- **A change still needs a token the page holds**, so another site cannot
+  make your browser submit one.
+- **The page says so**: `LAN MODE` is shown next to the user name on every
+  view.
+
+What it does not do: tell people apart. Every commit made through the UI is
+authored by the one identity in `lanMode.user` (`lan@localhost` unless you
+set it), and Kubernetes RBAC is not consulted. Do not forward the address
+from your router or route it from a gateway that faces outside.
+
+`kubectl port-forward` keeps working in LAN mode.
 
 ## Give people access
 
@@ -451,6 +506,7 @@ Set these with `--set`, in a values file, or under `values:` in a HelmRelease.
 | `git.authorName`, `git.authorEmail` | `flux-retro`, a no-reply address | The committer of every commit, and the author of the ones no person asked for. |
 | `image.repository`, `image.tag`, `image.pullPolicy`, `imagePullSecrets` | the published image, at the chart's version | For a mirror or a private copy of the image. |
 | `resources`, `nodeSelector`, `tolerations`, `affinity`, `podAnnotations`, `podLabels` | modest requests | The usual pod settings. |
+| `lanMode.enabled`, `lanMode.user`, `lanMode.hosts` | off | No sign-in, served through the route or ingress, on a network you trust. See [LAN mode](#lan-mode). |
 | `insecureNoAuth`, `devUser` | `false` | No login; reachable by port-forward only. For a first look. |
 | `insecureCookies` | `false` | Send the session cookie over plain HTTP. For test setups without TLS. |
 | `extraArgs` | none | Extra command-line flags. |
@@ -519,7 +575,9 @@ Deployment (`kubectl describe deploy <name>`).
 | --- | --- |
 | `helm install` fails with "oidc.issuerURL is required" | An installation without login must be asked for. Configure `oidc.*`, or set `insecureNoAuth=true` for a first look. |
 | The pod is in `ImagePullBackOff` | The cluster cannot pull `ghcr.io/kingdonb/flux-retro:<version>`. Check that the node can reach `ghcr.io`, and that `image.tag`, if you set it, is a tag that exists. |
-| With `insecureNoAuth`, the Service or Ingress gives a connection error | Intended. In that mode only `kubectl port-forward` reaches the UI. |
+| With `insecureNoAuth`, the Service or Ingress gives a connection error | Intended. In that mode only `kubectl port-forward` reaches the UI. [LAN mode](#lan-mode) is the one served through the Service. |
+| In LAN mode: "does not answer for the host name" | You opened it by a name, or an address, that is not one of the route's or ingress's host names or `lanMode.hosts`. Use the name, or add it. |
+| In LAN mode: "served over plain HTTP only" | The request reached flux-retro over HTTPS. LAN mode refuses that on purpose; configure OIDC to serve it over HTTPS. |
 | The provider reports a redirect URL mismatch | `oidc.redirectURL` must be exactly a redirect URL registered for the client, and must be the address people open, ending in `/auth/callback`. |
 | The provider reports an invalid scope | It does not know one of `oidc.scopes`. Remove that one. |
 | Signing in fails, or asks again, on an `http://` address | Login cookies are only sent over HTTPS. Serve the UI over TLS, or set `insecureCookies=true` on a test setup. |

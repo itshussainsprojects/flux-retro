@@ -236,6 +236,11 @@ already have applies.
 Commits made through the UI carry your name and email as the Git author; the
 committer is always flux-retro's own identity.
 
+On a network where everyone is trusted, such as a home lab, flux-retro can
+run in [LAN mode](docs/install.md#lan-mode) instead: no sign-in, one shared
+user. It must be asked for, answers only for its own host names, and refuses
+HTTPS.
+
 ## What flux-retro may do
 
 - Read Deployments, Kustomizations and GitRepositories cluster-wide, and
@@ -269,6 +274,9 @@ that would alter anything but the intended scalar is abandoned.
 
 ## Limitations
 
+The [roadmap](Roadmap.md) says which of these are planned, and for which
+release: HelmReleases in 0.1.0, sign-in with Pocket ID in 0.2.0.
+
 - `apps/v1` Deployments only. StatefulSets, DaemonSets and CronJobs are not
   handled yet.
 - Workloads rendered by a `HelmRelease` are shown but cannot be changed: their
@@ -294,7 +302,7 @@ that would alter anything but the intended scalar is abandoned.
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 146 numbered requirements, each cited by at least one test.
+of truth: 149 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests

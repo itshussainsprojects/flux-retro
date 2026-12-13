@@ -31,6 +31,17 @@
 - **AUTH-9** `--insecure-no-auth` disables login for local development: every
   request is the `--dev-user` identity with full access. It is refused unless
   the web listener is bound to a loopback address.
+- **AUTH-10** `--lan-mode` is for a network that is trusted: there is no
+  sign-in, and every request is the `--lan-user` identity with full access.
+  Unlike AUTH-9 it may listen on any address. It is refused together with
+  `--insecure-no-auth` or an OIDC issuer, and without `--lan-hosts`, so there
+  is always exactly one way in. In this mode every request, for a page or for
+  the API, is refused unless its `Host` is one of `--lan-hosts` or a loopback
+  name, so that a page on another site cannot reach flux-retro by pointing a
+  name of its own at the address; and it is refused when it arrived over
+  HTTPS, as TLS on the listener or `X-Forwarded-Proto: https` says, because
+  an HTTPS address is one people reach from farther away, and that calls for
+  sign-in. A change still needs the CSRF token (AUTH-7).
 
 ## Authorization
 
@@ -50,7 +61,8 @@ model of its own.
 JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
 
 - **WEB-1** `GET /api/v1/me` returns the user's name, email, groups, CSRF
-  token and whether auth is disabled.
+  token, whether auth is disabled, and the mode: `oidc`, `lan` (AUTH-10) or
+  `none` (AUTH-9).
 - **WEB-2** `GET /api/v1/workloads` returns every visible Deployment in the
   watched namespaces with: namespace, name, source (managed, Kustomization,
   GitRepository, URL, branch, path, writable, reason), tracked, automated,
@@ -161,3 +173,6 @@ three views: Deploy, History and Setup.
   on when a step completes. While setup is incomplete Deploy shows a call to
   action naming that step; when the image controllers are missing, Setup is
   the landing view.
+- **UI-13** When there is no sign-in the page says so next to the user's name
+  on every view, `LAN mode` (AUTH-10) or `auth disabled` (AUTH-9), with what
+  that means, and offers no sign-out.

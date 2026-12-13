@@ -135,7 +135,25 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		http.ServeFileFS(w, r, s.UI, "index.html")
 	})
-	return securityHeaders(mux)
+	var h http.Handler = mux
+	// AUTH-10: an authenticator may refuse requests before anything is served.
+	if g, ok := s.Authn.(interface {
+		Guard(http.Handler) http.Handler
+	}); ok {
+		h = g.Guard(h)
+	}
+	return securityHeaders(h)
+}
+
+// authMode is "oidc", "lan" (AUTH-10) or "none" (AUTH-9).
+func (s *Server) authMode() string {
+	if m, ok := s.Authn.(interface{ Mode() string }); ok {
+		return m.Mode()
+	}
+	if s.Authn.Disabled() {
+		return "none"
+	}
+	return "oidc"
 }
 
 // securityHeaders implements WEB-10.
@@ -243,6 +261,7 @@ func (s *Server) me(r *http.Request, u auth.User) (int, any, *apiError) {
 		"groups":       u.Groups,
 		"csrfToken":    sessionFrom(r.Context()).CSRF,
 		"authDisabled": s.Authn.Disabled(),
+		"authMode":     s.authMode(),
 		"prefix":       s.Annotations.Key(""),
 	}, nil
 }
