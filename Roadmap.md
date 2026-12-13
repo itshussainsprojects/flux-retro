@@ -44,6 +44,11 @@ network, and fixes what the first real install showed.
   "Everything is in place". It now says how many Deployments it sees, why it
   can change none of them, and what to add. Spec: WEB-15.
 - **Releasing guide** (done) covers every release, not only the first.
+- **Flux's own commits are fetched at once** (done, found by the test below).
+  flux-retro asked Flux to fetch after its own commits, but not after the
+  commit Flux's automation pushes, so a tag bump waited out the source's
+  interval: 59 of the 73 seconds of the first automated update on the
+  cluster. It now asks then too. Spec: CTL-15.
 
 ### Before it is released
 
@@ -63,7 +68,8 @@ features run against real Flux outside a throwaway kind cluster.
 Not covered by this test: who may do what. LAN mode has one user with full
 access, so per-user access is only exercised by the unit tests until 0.2.0.
 
-Whatever these turn up is fixed in 0.0.2.
+Whatever these turn up is fixed in 0.0.2. The checks run against release
+candidates (`0.0.2-rc.N`), which the cluster pins by exact version.
 
 ### Known before the test starts
 

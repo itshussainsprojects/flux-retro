@@ -7,8 +7,9 @@ what is no longer wanted, and converges markers in Git.
 ## Triggers
 
 - **CTL-1** A namespace is reconciled when a Deployment in it changes, when a
-  managed image object in it changes, and when a Kustomization that a
-  Deployment in it traces back to changes status. GitRepository objects are
+  managed image object in it changes, when a managed `ImageUpdateAutomation`
+  in it reports a newly pushed commit (CTL-15), and when a Kustomization that
+  a Deployment in it traces back to changes status. GitRepository objects are
   not watched: a new artifact matters only once the Kustomization has applied
   it, and that is a Kustomization status change.
 - **CTL-2** Namespaces are filtered by `--watch-namespaces` (empty means all)
@@ -57,6 +58,13 @@ with annotations.
 - **CTL-11** After pushing a commit the controller requests a reconcile of the
   GitRepository by setting `reconcile.fluxcd.io/requestedAt`, so the change is
   picked up without waiting for the source interval.
+- **CTL-15** A commit pushed by Flux gets the same request. When a managed
+  `ImageUpdateAutomation` reports a `status.lastPushCommit` that its
+  GitRepository does not hold, the controller requests a reconcile of that
+  GitRepository, once per pushed commit. It does not ask when the
+  GitRepository's artifact is that commit or was fetched after
+  `status.lastPushTime`. An `ImageUpdateAutomation` flux-retro does not
+  manage is left alone.
 
 ## Locking
 
