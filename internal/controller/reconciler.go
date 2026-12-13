@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	autov1 "github.com/fluxcd/image-automation-controller/api/v1"
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -76,6 +78,11 @@ type Reconciler struct {
 	Writer    *gitops.Writer
 	Status    *status.Store
 	Events    EventSink
+
+	mu sync.Mutex
+	// fetched remembers, per ImageUpdateAutomation, the pushed commit that
+	// has been dealt with, so that a fetch is asked for once (CTL-15).
+	fetched map[types.NamespacedName]string
 }
 
 type workload struct {
@@ -130,6 +137,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if err := r.load(ctx, p); err != nil {
 		return reconcile.Result{}, err
 	}
+	r.followPushes(ctx, p)
 
 	var deps appsv1.DeploymentList
 	if err := r.Client.List(ctx, &deps, client.InNamespace(ns)); err != nil {
@@ -481,6 +489,54 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		}
 	}
 	return nil
+}
+
+// followPushes asks source-controller to fetch what Flux's automation has
+// pushed (CTL-15). flux-retro asks after its own commits (CTL-11); without
+// this, the commit that bumps a tag waits out the source interval. Failing to
+// ask costs only that wait, so it is logged and never fails the reconcile.
+func (r *Reconciler) followPushes(ctx context.Context, p *pass) {
+	for _, name := range sortedKeys(p.autos) {
+		auto := p.autos[name]
+		commit := auto.Status.LastPushCommit
+		if commit == "" || auto.Spec.SourceRef.Kind != sourcev1.GitRepositoryKind {
+			continue
+		}
+		key := client.ObjectKeyFromObject(auto)
+		r.mu.Lock()
+		done := r.fetched[key] == commit
+		r.mu.Unlock()
+		if done {
+			continue
+		}
+		repo := types.NamespacedName{Namespace: auto.Spec.SourceRef.Namespace, Name: auto.Spec.SourceRef.Name}
+		if repo.Namespace == "" {
+			repo.Namespace = auto.Namespace
+		}
+		var gr sourcev1.GitRepository
+		if err := r.Client.Get(ctx, repo, &gr); err != nil {
+			log.FromContext(ctx).Info("could not read the GitRepository an automation pushed to", "automation", key.String(), "error", err.Error())
+			continue
+		}
+		held := false
+		if art := gr.Status.Artifact; art != nil {
+			pushedAt := auto.Status.LastPushTime
+			held = flux.RevisionSHA(art.Revision) == commit || (pushedAt != nil && art.LastUpdateTime.After(pushedAt.Time))
+		}
+		if !held {
+			if err := flux.RequestReconcile(ctx, r.Client, repo); err != nil {
+				log.FromContext(ctx).Info("could not request a GitRepository reconcile", "error", err.Error())
+				continue
+			}
+			log.FromContext(ctx).Info("asked for a fetch of the commit Flux's automation pushed", "automation", key.String(), "commit", commit)
+		}
+		r.mu.Lock()
+		if r.fetched == nil {
+			r.fetched = map[types.NamespacedName]string{}
+		}
+		r.fetched[key] = commit
+		r.mu.Unlock()
+	}
 }
 
 // applyAutomations ensures an ImageUpdateAutomation per source with at least

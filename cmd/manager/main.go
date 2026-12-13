@@ -60,6 +60,9 @@ type options struct {
 	oidcScopes     string
 	insecureNoAuth bool
 	devUser        string
+	lanMode        bool
+	lanUser        string
+	lanHosts       string
 }
 
 func main() {
@@ -92,6 +95,9 @@ func main() {
 	flag.BoolVar(&o.oidc.InsecureCookies, "insecure-cookies", false, "Allow cookies over plain HTTP (local development).")
 	flag.BoolVar(&o.insecureNoAuth, "insecure-no-auth", false, "Disable login. Requires a loopback --web-bind-address.")
 	flag.StringVar(&o.devUser, "dev-user", "dev@localhost", "Identity used with --insecure-no-auth.")
+	flag.BoolVar(&o.lanMode, "lan-mode", false, "No sign-in, for a network you trust: everyone who can reach the UI is one user with full access. Plain HTTP only. Requires --lan-hosts.")
+	flag.StringVar(&o.lanUser, "lan-user", "lan@localhost", "Identity used with --lan-mode, and the author of commits made in the UI.")
+	flag.StringVar(&o.lanHosts, "lan-hosts", "", "Comma-separated host names the UI is reached by in --lan-mode. Requests for any other name are refused.")
 
 	zapOpts := zap.Options{}
 	zapOpts.BindFlags(flag.CommandLine)
@@ -104,19 +110,34 @@ func main() {
 	}
 }
 
+// checkAuth decides how people get in: sign-in (the default), no login on a
+// loopback listener (AUTH-9), or LAN mode (AUTH-10). Exactly one of them. It
+// returns the LAN-mode authenticator when that is the one.
+func checkAuth(o options) (*auth.LAN, error) {
+	switch {
+	case o.lanMode && o.insecureNoAuth:
+		return nil, errors.New("--lan-mode and --insecure-no-auth cannot be combined: choose one")
+	case o.lanMode && o.oidc.IssuerURL != "":
+		return nil, errors.New("--lan-mode and --oidc-issuer-url cannot be combined: LAN mode has no sign-in")
+	case o.lanMode:
+		return auth.NewLAN(o.lanUser, splitList(o.lanHosts))
+	case o.insecureNoAuth:
+		return nil, auth.CheckNoAuthBind(o.webAddr)
+	case o.oidc.IssuerURL == "":
+		return nil, errors.New("--oidc-issuer-url is required (or --lan-mode for a network you trust, or --insecure-no-auth for local development)")
+	}
+	return nil, nil
+}
+
 func run(o options) error {
 	log := ctrl.Log.WithName("setup")
 
 	if o.scanMode != "annotated" && o.scanMode != "all" {
 		return fmt.Errorf(`--scan-mode must be "annotated" or "all", not %q`, o.scanMode)
 	}
-	switch {
-	case o.insecureNoAuth:
-		if err := auth.CheckNoAuthBind(o.webAddr); err != nil {
-			return err
-		}
-	case o.oidc.IssuerURL == "":
-		return errors.New("--oidc-issuer-url is required (or --insecure-no-auth for local development)")
+	lan, err := checkAuth(o)
+	if err != nil {
+		return err
 	}
 	if err := prepareWorkDir(o.workDir); err != nil {
 		return err
@@ -215,11 +236,17 @@ func run(o options) error {
 		ControllerRunning: func() bool { return controllerRunning },
 		FluxInstances:     fluxInstances(mgr.GetAPIReader()),
 	}
-	if o.insecureNoAuth {
+	switch {
+	case lan != nil:
+		log.Info("LAN MODE: THERE IS NO SIGN-IN. Everyone who can reach "+strings.Join(lan.Hosts(), ", ")+" acts as "+o.lanUser+" with full access",
+			"hosts", lan.Hosts(), "user", o.lanUser)
+		server.Authn = lan
+		server.Authz = authz.AllowAll{}
+	case o.insecureNoAuth:
 		log.Info("AUTHENTICATION IS DISABLED: every request acts as " + o.devUser + " with full access")
 		server.Authn = auth.NewNoAuth(o.devUser)
 		server.Authz = authz.AllowAll{}
-	} else {
+	default:
 		server.Authz = &authz.RBAC{Review: authz.ClientReviewer(mgr.GetClient())}
 	}
 

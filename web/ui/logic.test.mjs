@@ -4,6 +4,7 @@ import { test } from "node:test";
 
 import {
   ago,
+  authBadge,
   automationRequest,
   confirmation,
   controls,
@@ -35,6 +36,7 @@ import {
   tagState,
   untrackRequest,
   updateCell,
+  canPick,
   updateRequest,
   validLockMessage,
   validTag,
@@ -192,7 +194,37 @@ test("UI-3 the update column offers what makes sense for the container", () => {
   const c = current();
   assert.deepEqual(updateCell(c, c.containers[0]), { kind: "text", label: "Up to date" });
   const u = workload({ tracked: false, containers: [{ name: "app", image: "x", tag: "1", status: "untracked" }] });
-  assert.equal(updateCell(u, u.containers[0]).kind, "link");
+  // "Set tag…" is a button, enabled where it can work.
+  assert.deepEqual(updateCell(u, u.containers[0]), { kind: "choose", label: "Set tag…", enabled: true, reason: "" });
+});
+
+test("UI-4 a row that can never be changed offers no control, a row the user may not change a disabled one", () => {
+  const container = { name: "app", image: "x", tag: "1", status: "untracked" };
+  const helm = workload({ tracked: false, containers: [container], source: { writable: false, reason: "HelmManaged" } });
+  const cell = updateCell(helm, helm.containers[0]);
+  assert.equal(cell.kind, "none");
+  assert.match(cell.reason, /HelmRelease/);
+  // Even with an update known, there is nothing to press.
+  const behind = workload({ source: { writable: false, reason: "Unmanaged" } });
+  assert.equal(updateCell(behind, behind.containers[0]).kind, "none");
+  // What is true of the tag is still said.
+  const fine = workload({ ...current(), source: { writable: false, reason: "HelmManaged" } });
+  assert.deepEqual(updateCell(fine, fine.containers[0]), { kind: "text", label: "Up to date" });
+
+  const readOnly = workload({ tracked: false, canWrite: false, containers: [container] });
+  const ro = updateCell(readOnly, readOnly.containers[0]);
+  assert.equal(ro.kind, "choose");
+  assert.equal(ro.enabled, false);
+  assert.ok(ro.reason);
+});
+
+test("UI-10 only a row with an update that can be released by hand gets a checkbox", () => {
+  assert.equal(canPick(workload()), true);
+  assert.equal(canPick(current()), false);
+  assert.equal(canPick(workload({ source: { writable: false, reason: "HelmManaged" } })), false);
+  assert.equal(canPick(workload({ canWrite: false })), false);
+  assert.equal(canPick(workload({ locked: true })), false);
+  assert.equal(canPick(workload({ automated: true })), false);
 });
 
 test("UI-3 update is unavailable for automated and for locked workloads, and says why", () => {
@@ -579,4 +611,17 @@ test("UI-7 UI-11 UI-12 views and the open workload live in the address", () => {
   assert.equal(routeTo("deploy", "shop/pod info"), "#/deploy/shop/pod%20info");
   assert.equal(routeTo("history"), "#/history");
   assert.deepEqual(parseRoute(routeTo("deploy", "a b/c")), { view: "deploy", workload: "a b/c" });
+});
+
+test("UI-13 with no sign-in the page says which mode it is in", () => {
+  assert.equal(authBadge({ authMode: "oidc", authDisabled: false }), null);
+  assert.equal(authBadge({ authDisabled: false }), null);
+  const lan = authBadge({ authMode: "lan", authDisabled: true });
+  assert.equal(lan.label, "LAN mode");
+  assert.match(lan.title, /no sign-in/);
+  assert.match(lan.title, /full access/);
+  const none = authBadge({ authMode: "none", authDisabled: true });
+  assert.equal(none.label, "auth disabled");
+  // An older server says only that auth is disabled.
+  assert.equal(authBadge({ authDisabled: true }).label, "auth disabled");
 });

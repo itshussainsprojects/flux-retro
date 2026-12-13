@@ -585,6 +585,49 @@ func TestSetup(t *testing.T) {
 		if s.Next != "git-write" || len(steps["git-write"].Sources) != 0 || !strings.Contains(steps["git-write"].Detail, "nothing to check") {
 			t.Fatalf("setup = %s: %+v", states(s), steps["git-write"])
 		}
+		if fixes := steps["git-write"].Fixes; len(fixes) != 1 || !strings.Contains(fixes[0].Intro, "plain manifests") {
+			t.Errorf("fixes = %+v", fixes)
+		}
+	})
+
+	t.Run("WEB-15 workloads, but none that can be changed: the step says why", func(t *testing.T) {
+		for name, labels := range map[string]map[string]string{
+			"engine": {flux.HelmNameLabel: "engine"},
+			"web":    {flux.HelmNameLabel: "web"},
+			"byhand": nil,
+		} {
+			d := fluxtest.Deployment(t, manifest(name, "charts", "busybox:1"))
+			d.Labels = labels
+			if err := e.c.Create(ctx, d); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s, steps := get("helen")
+		git := steps["git-write"]
+		if s.Next != "git-write" || git.State != StepTodo || len(git.Sources) != 0 || git.Waiting == "" {
+			t.Fatalf("setup = %s: %+v", states(s), git)
+		}
+		for _, want := range []string{
+			"sees 3 Deployments here and can change none of them",
+			"2 are rendered by a HelmRelease",
+			"1 is not applied by a Flux Kustomization",
+			"no repository to check",
+		} {
+			if !strings.Contains(git.Detail, want) {
+				t.Errorf("detail lacks %q: %s", want, git.Detail)
+			}
+		}
+		if strings.Contains(git.Detail, "nothing to check") {
+			t.Errorf("detail reads as if nothing were there: %s", git.Detail)
+		}
+		if len(git.Fixes) != 2 || !strings.Contains(git.Fixes[0].Intro, "plain manifests") || !strings.Contains(git.Fixes[1].Label, "HelmRelease") {
+			t.Errorf("fixes = %+v", git.Fixes)
+		}
+		// The step after it is not reached: it must not say that all is well.
+		last := steps["first-workload"]
+		if last.State != StepBlocked || strings.Contains(last.Detail, "in place") || len(last.Fixes) != 0 || last.Detail != aboutTracking {
+			t.Errorf("first-workload = %+v", last)
+		}
 	})
 }
 

@@ -78,17 +78,17 @@ image `X.Y.Z`.
 
    ```bash
    git fetch origin
-   git tag v0.0.1 origin/main
-   git push origin v0.0.1
+   git tag vX.Y.Z origin/main
+   git push origin vX.Y.Z
    ```
 
 4. CI runs the checks again, builds, and pushes the image
-   `ghcr.io/kingdonb/flux-retro:0.0.1`, then the chart
-   `oci://ghcr.io/kingdonb/flux-retro/chart` version `0.0.1`.
+   `ghcr.io/kingdonb/flux-retro:X.Y.Z`, then the chart
+   `oci://ghcr.io/kingdonb/flux-retro/chart` version `X.Y.Z`.
 5. Check it the way a user would:
 
    ```bash
-   helm show chart oci://ghcr.io/kingdonb/flux-retro/chart --version 0.0.1
+   helm show chart oci://ghcr.io/kingdonb/flux-retro/chart --version X.Y.Z
    ```
 
 CI refuses the tag, before building anything, when
@@ -98,7 +98,7 @@ CI refuses the tag, before building anything, when
 - the chart at that commit has a different `version` or `appVersion`.
 
 When that happens nothing was published, so the tag can be deleted
-(`git push origin :refs/tags/v0.0.1`), the chart fixed on `main`, and the tag
+(`git push origin :refs/tags/vX.Y.Z`), the chart fixed on `main`, and the tag
 made again. Once an image is published its tag is final: fix a bad release
 with a new version.
 
@@ -106,19 +106,31 @@ If the image is published and the chart job then fails, run the failed job
 again from the workflow run's page. Only that job runs, so the image is not
 touched.
 
+### Release candidates
+
+A release that has to be tried on a real cluster first gets a candidate:
+`vX.Y.Z-rc.N`. It is made the same way, with two differences.
+
+- It may be tagged on a pull request's branch, before anything merges: set
+  `version` and `appVersion` to `X.Y.Z-rc.N` on the branch, push, and tag
+  that commit. The next candidate is `rc.N+1`; a published one is final like
+  any other version.
+- Nobody gets it by accident. A semver range such as `>=0.0.1`, in Helm or
+  in a Flux `OCIRepository` or `ImagePolicy`, does not select a pre-release;
+  it has to be asked for by its exact version.
+
+Before the release itself, set the chart back to `X.Y.Z`.
+
 Between releases, the chart on `main` names the last release. To run `main`
 itself, set `image.tag` to a canary tag, or let Flux follow the canaries; the
 [README](../README.md#install) has the annotations.
 
-### The first release
+### The packages
 
-The chart already says `0.0.1`, so the first release is steps 3 and 4.
-
-The first pushes create two packages: `flux-retro`, the image, when `main`
-first builds, and `flux-retro/chart`, the chart, at the first release. Check
-once that each is public, as the installation guide assumes: pull it from a
-machine that is not logged in to `ghcr.io`, or look at the package's settings
-on GitHub and change its visibility there.
+There are two packages on GHCR: `flux-retro`, the image, and
+`flux-retro/chart`, the chart. Both are public, as the installation guide
+assumes, and both are linked to this repository, whose workflow is what may
+push to them.
 
 ## What a release does not include
 

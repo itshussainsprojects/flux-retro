@@ -163,8 +163,10 @@ func TestReleaseMatchesChart(t *testing.T) {
 	if version != appVersion {
 		t.Errorf("chart version %q and appVersion %q differ", version, appVersion)
 	}
-	if !regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`).MatchString(version) {
-		t.Errorf("chart version %q is not MAJOR.MINOR.PATCH", version)
+	// The same rule as image-tag.sh and chart.sh: a release candidate is a
+	// version too (docs/releasing.md, "Release candidates").
+	if !regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`).MatchString(version) {
+		t.Errorf("chart version %q is not MAJOR.MINOR.PATCH[-PRERELEASE]", version)
 	}
 	t.Run("the chart in this repository can be released as it is", func(t *testing.T) {
 		if got, err := tag(t, "refs/tags/v"+version, commit, "1"); err != nil || got != version {

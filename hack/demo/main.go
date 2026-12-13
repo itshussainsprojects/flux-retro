@@ -237,7 +237,16 @@ func main() {
 	uiDir := flag.String("ui-dir", "", "serve the UI from this directory instead of the embedded copy (edit and reload)")
 	setup := flag.String("setup", "ready", "pretend the cluster is at this stage of setup: "+strings.Join(stages, ", "))
 	advance := flag.Duration("setup-advance", 0, "move to the next setup stage this often, as if someone followed the guide (0: stay)")
+	lanHosts := flag.String("lan-hosts", "", "run in LAN mode (--lan-mode of the real binary), answering for these comma-separated host names")
 	flag.Parse()
+	var authn auth.Authenticator = auth.NewNoAuth(*user)
+	if *lanHosts != "" {
+		lan, err := auth.NewLAN(*user, strings.Split(*lanHosts, ","))
+		if err != nil {
+			log.Fatal(err)
+		}
+		authn = lan
+	}
 	if err := auth.CheckNoAuthBind(*addr); err != nil {
 		log.Fatal(err)
 	}
@@ -298,7 +307,7 @@ func main() {
 	server := &web.Server{
 		Reader: c, Client: c, APIReader: c,
 		Annotations: ann, Watches: cfg.Watches, Status: store, Writer: writer,
-		Authn: auth.NewNoAuth(*user), Authz: demoAuthz{},
+		Authn: authn, Authz: demoAuthz{},
 		UI: ui.FS(), Log: logger.WithName("web"),
 		// The cluster is an in-memory one that serves everything, so the
 		// stage decides what the server is told it serves.

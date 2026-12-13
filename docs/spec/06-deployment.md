@@ -21,8 +21,8 @@
 - **DEP-6** The workload runs a single replica with the `Recreate` strategy,
   because the status store and clone cache are per-process.
 - **DEP-7** With no OIDC issuer configured the chart refuses to render unless
-  `insecureNoAuth` is explicitly set, so an unauthenticated UI is never the
-  accidental default.
+  `insecureNoAuth` or `lanMode.enabled` (DEP-13) is explicitly set, so an
+  unauthenticated UI is never the accidental default.
 - **DEP-8** CI publishes the image to `ghcr.io/kingdonb/flux-retro` for
   `linux/amd64` and `linux/arm64`, and only after the checks pass. A commit
   on `main` is published as `main-<sha8>-<unix time>`, Flux's sortable-tag
@@ -51,3 +51,17 @@
   chart and installs it with Helm from a registry under that name, so a chart
   that cannot be installed is found before a release; only a release tag
   pushes it.
+- **DEP-12** With `httpRoute.enabled` the chart renders one Gateway API
+  `HTTPRoute` (`gateway.networking.k8s.io/v1`) that attaches the Service to a
+  Gateway that already exists: the given `parentRefs`, the given `hostnames`,
+  and every path to the Service's port. The chart creates no Gateway.
+  Rendering fails without a parent, without a host name (such a route would
+  answer for every name the Gateway serves, and for its bare address), or
+  together with `insecureNoAuth`, whose loopback listener no Gateway can
+  reach. No route is rendered by default.
+- **DEP-13** With `lanMode.enabled` the chart starts flux-retro in LAN mode
+  (AUTH-10) on the pod's address, behind the Service, answering for the host
+  names of the route and of the ingress, where enabled, and for
+  `lanMode.hosts`. The OIDC client secret is not passed. Rendering fails when
+  there is no host name to answer for, together with `insecureNoAuth` or an
+  OIDC issuer, and together with `ingress.tls`.

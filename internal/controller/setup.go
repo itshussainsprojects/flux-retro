@@ -11,6 +11,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlevent "sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -36,10 +37,23 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&appsv1.Deployment{}, sameNamespace, builder.WithPredicates(meaningful)).
 		Watches(&imagev1.ImagePolicy{}, sameNamespace, builder.WithPredicates(managed, meaningful)).
 		Watches(&imagev1.ImageRepository{}, sameNamespace, builder.WithPredicates(managed, meaningful)).
-		Watches(&autov1.ImageUpdateAutomation{}, sameNamespace, builder.WithPredicates(managed, meaningful)).
+		// For an automation one status change does matter: a push (CTL-15).
+		Watches(&autov1.ImageUpdateAutomation{}, sameNamespace,
+			builder.WithPredicates(managed, predicate.Or(meaningful, predicate.Funcs{UpdateFunc: automationPushed}))).
 		// A Kustomization's status is the sync signal, so no predicate here.
 		Watches(&kustomizev1.Kustomization{}, handler.EnqueueRequestsFromMapFunc(r.forKustomization)).
 		Complete(r)
+}
+
+// automationPushed reports an update in which an ImageUpdateAutomation's
+// status names a commit it had not pushed before.
+func automationPushed(e ctrlevent.UpdateEvent) bool {
+	was, ok := e.ObjectOld.(*autov1.ImageUpdateAutomation)
+	if !ok {
+		return false
+	}
+	is, ok := e.ObjectNew.(*autov1.ImageUpdateAutomation)
+	return ok && is.Status.LastPushCommit != "" && is.Status.LastPushCommit != was.Status.LastPushCommit
 }
 
 func (r *Reconciler) requestsFor(namespaces ...string) []reconcile.Request {

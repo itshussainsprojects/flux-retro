@@ -275,18 +275,16 @@ function setKind(kind) {
   render();
 }
 
-function releasable(w) {
-  return L.releaseCandidates([w]).length > 0;
-}
-
 function deployTable(shown) {
-  const pickable = shown.filter(releasable).map(L.workloadKey);
+  const pickable = shown.filter(L.canPick).map(L.workloadKey);
+  // With nothing to select there is no column: a gutter of dead checkboxes
+  // only raises the question of what they are for (UI-10).
+  const picking = pickable.length > 0;
   const allPicked = pickable.length > 0 && pickable.every((k) => state.selected.has(k));
   const pickAll = h("input", {
     type: "checkbox",
     "aria-label": "Select every workload with an update",
-    title: pickable.length ? "Select every workload with an update" : "No updates to select",
-    disabled: !pickable.length,
+    title: "Select every workload with an update",
     onchange: (e) => {
       for (const k of pickable) e.target.checked ? state.selected.add(k) : state.selected.delete(k);
       render();
@@ -301,9 +299,9 @@ function deployTable(shown) {
     h(
       "colgroup",
       {},
-      ...["c-check", "c-workload", "c-image", "c-tag", "c-tag", "c-policy", "c-flag", "c-flag", "c-update"].map((c) =>
-        h("col", { class: c }),
-      ),
+      ...[picking && "c-check", "c-workload", "c-image", "c-tag", "c-tag", "c-policy", "c-flag", "c-flag", "c-update"]
+        .filter(Boolean)
+        .map((c) => h("col", { class: c })),
     ),
     h(
       "thead",
@@ -311,8 +309,8 @@ function deployTable(shown) {
       h(
         "tr",
         {},
-        h("th", { class: "check" }, pickAll),
-        h("th", {}, "Workload"),
+        picking && h("th", { class: "check" }, pickAll),
+        h("th", { class: picking ? "" : "first" }, "Workload"),
         h("th", {}, "Image"),
         h("th", {}, "Current tag"),
         h("th", {}, "Latest tag"),
@@ -322,7 +320,7 @@ function deployTable(shown) {
         h("th", { class: "update" }, "Update"),
       ),
     ),
-    ...shown.map(workloadRows),
+    ...shown.map((w) => workloadRows(w, picking)),
   );
 }
 
@@ -342,28 +340,31 @@ function tagChip(tag, cls, title) {
   return h("span", { class: "tag " + cls, title: title || tag }, tag);
 }
 
-function workloadRows(w) {
+function workloadRows(w, picking) {
   const key = L.workloadKey(w);
   const id = L.workloadId(w);
   const span = w.containers.length || 1;
-  const canPick = releasable(w);
-  const pick = h("input", {
-    type: "checkbox",
-    "aria-label": `Select ${id.text}`,
-    title: canPick ? "Include in “Update selected”" : "Nothing here to update by hand",
-    disabled: !canPick,
-    onchange: (e) => {
-      e.target.checked ? state.selected.add(key) : state.selected.delete(key);
-      render();
-    },
-  });
-  pick.checked = state.selected.has(key);
+  // A checkbox only where it does something: a row with nothing to update
+  // by hand has an empty cell.
+  let pick = "";
+  if (L.canPick(w)) {
+    pick = h("input", {
+      type: "checkbox",
+      "aria-label": `Select ${id.text}`,
+      title: "Include in “Update selected”",
+      onchange: (e) => {
+        e.target.checked ? state.selected.add(key) : state.selected.delete(key);
+        render();
+      },
+    });
+    pick.checked = state.selected.has(key);
+  }
 
   const lead = [
-    h("td", { class: "check lead", rowspan: span }, pick),
+    picking && h("td", { class: "check lead", rowspan: span }, pick),
     h(
       "td",
-      { rowspan: span },
+      { rowspan: span, class: picking ? "" : "first" },
       h("a", { class: "wid", href: L.routeTo("deploy", key), title: id.text }, id.prefix, h("strong", {}, id.name)),
       subLine(w),
     ),
@@ -416,6 +417,7 @@ function workloadRows(w) {
 function updateControl(w, c) {
   const cell = L.updateCell(w, c);
   if (cell.kind === "text") return h("span", { class: "uptodate", title: cell.title }, cell.label);
+  if (cell.kind === "none") return "";
   if (cell.kind === "button") {
     return h(
       "button",
@@ -425,7 +427,7 @@ function updateControl(w, c) {
   }
   return h(
     "button",
-    { type: "button", class: "link", disabled: !cell.enabled, title: cell.enabled ? "Choose a tag to release" : cell.reason, onclick: () => askTag(w, c) },
+    { type: "button", class: "btn quiet", disabled: !cell.enabled, title: cell.enabled ? "Choose a tag to release" : cell.reason, onclick: () => askTag(w, c) },
     cell.label,
   );
 }
@@ -1019,11 +1021,13 @@ function askTag(w, c) {
     form: (body) => {
       const input = h("input", { id: "f-tag", type: "text", autocomplete: "off", spellcheck: "false", placeholder: c.tag || "tag" });
       const choices = L.tagChoices(c);
-      body.append(
-        field(`Tag for ${L.imageShort(c.image)}`, input, c.tag ? `Running now: ${c.tag}` : "No tag is set in Git yet."),
-        choices.length > 0 &&
+      body.append(field(`Tag for ${L.imageShort(c.image)}`, input, c.tag ? `Running now: ${c.tag}` : "No tag is set in Git yet."));
+      // Element.append prints a bare `false`, unlike h() and fill().
+      if (choices.length > 0) {
+        body.append(
           h("div", { class: "choices" }, ...choices.map((t) => h("button", { type: "button", class: "btn", onclick: () => ((input.value = t), input.focus()) }, t))),
-      );
+        );
+      }
       return () => {
         const tag = input.value.trim();
         if (!L.validTag(tag)) return { error: "That is not a valid image tag." };
@@ -1098,11 +1102,12 @@ async function start() {
     if (err.status !== 401) banner(err.message);
     return;
   }
+  const badge = L.authBadge(state.me);
   fill($("user"),
     state.me.name || state.me.username,
-    state.me.authDisabled ? h("span", { class: "dev", title: "Started with --insecure-no-auth: everyone is this user" }, "auth disabled") : "",
+    badge ? h("span", { class: "dev", title: badge.title }, badge.label) : "",
   );
-  $("logout").hidden = !!state.me.authDisabled;
+  $("logout").hidden = !!badge;
   state.route = L.parseRoute(location.hash, null);
   refresh();
 }

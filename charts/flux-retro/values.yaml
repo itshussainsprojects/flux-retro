@@ -94,6 +94,21 @@ insecureNoAuth: false
 # -- Identity used when insecureNoAuth is true.
 devUser: ""
 
+# -- LAN mode: no sign-in, for a network you trust. Everyone who can reach the
+# UI is one shared user with full access, which includes committing to your Git
+# repositories through flux-retro. Unlike insecureNoAuth it is served through
+# the Service, so through an httpRoute or an ingress. It answers only for the
+# host names of those, plus lanMode.hosts, and only over plain HTTP: a request
+# that arrived over HTTPS is refused, because an HTTPS address is one people
+# reach from farther away, and that calls for sign-in.
+lanMode:
+  enabled: false
+  # -- The identity everyone acts as, and the author of commits made in the UI.
+  # Defaults to lan@localhost.
+  user: ""
+  # -- More host names to answer for, besides those of httpRoute and ingress.
+  hosts: []
+
 service:
   type: ClusterIP
   port: 80
@@ -111,6 +126,26 @@ ingress:
   #  - secretName: flux-retro-tls
   #    hosts:
   #      - flux-retro.example.com
+
+# -- Gateway API: an HTTPRoute that attaches the Service to a Gateway you
+# already have. Use it instead of `ingress`, not with it. The chart creates no
+# Gateway; yours must admit routes from the namespace flux-retro is in. TLS is
+# the Gateway listener's business: behind a plain-HTTP listener, sign-in needs
+# insecureCookies as well.
+httpRoute:
+  enabled: false
+  # -- The Gateway, and the listener on it, to attach to. Required when enabled.
+  parentRefs: []
+  #  - name: my-gateway
+  #    namespace: gateway-system
+  #    sectionName: web
+  # -- Host names the route answers. Required when enabled: without one the
+  # route would answer for every name the Gateway serves, and for its bare
+  # address.
+  hostnames: []
+  #  - flux-retro.example.com
+  annotations: {}
+  labels: {}
 
 resources:
   requests:

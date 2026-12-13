@@ -140,6 +140,9 @@ func (n *NoAuth) Register(mux *http.ServeMux) {
 
 func (n *NoAuth) Disabled() bool { return true }
 
+// Mode names the kind of authentication for the UI.
+func (n *NoAuth) Mode() string { return "none" }
+
 // CheckNoAuthBind refuses --insecure-no-auth on anything but a loopback
 // listener (AUTH-9).
 func CheckNoAuthBind(addr string) error {

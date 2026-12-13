@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	autov1 "github.com/fluxcd/image-automation-controller/api/v1"
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	"github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -20,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	ctrlevent "sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/kingdonb/flux-retro/internal/annotations"
@@ -727,6 +730,125 @@ func TestTriggers(t *testing.T) {
 	}
 	if reqs := e.r.requestsFor("default", "default", "kube-system", ""); len(reqs) != 1 || reqs[0].Name != "default" {
 		t.Fatalf("requestsFor = %v", reqs)
+	}
+}
+
+// Spec: CTL-15 — what Flux's automation pushes is fetched without waiting
+// for the source interval.
+func TestFetchAfterAutomationPush(t *testing.T) {
+	const file = "apps/podinfo.yaml"
+	ctx := context.Background()
+	e := newEnv(t, map[string]string{file: manifest("podinfo", podinfoImage, automated)})
+	e.reconcile() // the marker is committed and the automation created
+	e.sync(file)
+
+	requestedAt := func() string {
+		t.Helper()
+		var gr sourcev1.GitRepository
+		if err := e.c.Get(ctx, fluxtest.GitRepositoryKey, &gr); err != nil {
+			t.Fatal(err)
+		}
+		return gr.Annotations["reconcile.fluxcd.io/requestedAt"]
+	}
+	// automationPushes plays image-automation-controller: a commit on the
+	// branch, reported in the automation's status.
+	automationPushes := func(tag string, at time.Time) string {
+		t.Helper()
+		e.remote.Push("flux-retro: update images", map[string]string{
+			file: regexp.MustCompile(`podinfo:[0-9.]+`).ReplaceAllString(e.remote.File(file), "podinfo:"+tag),
+		})
+		autos := e.automations()
+		if len(autos) != 1 {
+			t.Fatalf("automations = %d", len(autos))
+		}
+		autos[0].Status.LastPushCommit = e.remote.SHA()
+		autos[0].Status.LastPushTime = &metav1.Time{Time: at}
+		if err := e.c.Update(ctx, &autos[0]); err != nil {
+			t.Fatal(err)
+		}
+		return e.remote.SHA()
+	}
+
+	t.Run("a pushed commit the source does not hold is asked for, once", func(t *testing.T) {
+		before := requestedAt()
+		automationPushes("6.7.1", time.Now())
+		e.reconcile()
+		first := requestedAt()
+		if first == "" || first == before || e.writes != 1 {
+			t.Fatalf("requestedAt %q -> %q, %d writes", before, first, e.writes)
+		}
+		e.reconcile()
+		if got := requestedAt(); got != first || e.writes != 0 {
+			t.Fatalf("asked again: requestedAt %q -> %q, %d writes", first, got, e.writes)
+		}
+	})
+
+	t.Run("nothing is asked once the source holds it", func(t *testing.T) {
+		before := requestedAt()
+		e.sync(file)
+		e.reconcile()
+		if got := requestedAt(); got != before || e.writes != 0 {
+			t.Fatalf("requestedAt %q -> %q, %d writes", before, got, e.writes)
+		}
+	})
+
+	t.Run("nor when the source has fetched something newer since the push", func(t *testing.T) {
+		before := requestedAt()
+		pushed := time.Now().Add(-time.Hour)
+		automationPushes("6.7.2", pushed)
+		e.push(map[string]string{"apps/other.yaml": "# a later commit by someone else\n"})
+		var gr sourcev1.GitRepository
+		if err := e.c.Get(ctx, fluxtest.GitRepositoryKey, &gr); err != nil {
+			t.Fatal(err)
+		}
+		gr.Status.Artifact = &meta.Artifact{Revision: fluxtest.Revision(e.remote.SHA()), LastUpdateTime: metav1.Time{Time: pushed.Add(time.Minute)}}
+		if err := e.c.Update(ctx, &gr); err != nil {
+			t.Fatal(err)
+		}
+		e.reconcile()
+		if got := requestedAt(); got != before {
+			t.Fatalf("requestedAt %q -> %q", before, got)
+		}
+	})
+
+	t.Run("an automation flux-retro does not manage is left alone", func(t *testing.T) {
+		before := requestedAt()
+		foreign := &autov1.ImageUpdateAutomation{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "hand-written"},
+			Spec: autov1.ImageUpdateAutomationSpec{
+				SourceRef: autov1.CrossNamespaceSourceReference{Kind: "GitRepository", Name: fluxtest.GitRepositoryKey.Name, Namespace: fluxtest.GitRepositoryKey.Namespace},
+			},
+			Status: autov1.ImageUpdateAutomationStatus{LastPushCommit: strings.Repeat("ab", 20), LastPushTime: &metav1.Time{Time: time.Now().Add(time.Hour)}},
+		}
+		if err := e.c.Create(ctx, foreign); err != nil {
+			t.Fatal(err)
+		}
+		e.reconcile()
+		if got := requestedAt(); got != before {
+			t.Fatalf("requestedAt %q -> %q", before, got)
+		}
+	})
+}
+
+// Spec: CTL-1 CTL-15 — a status-only update of an automation wakes the
+// controller only when it reports a new push.
+func TestAutomationPushedTrigger(t *testing.T) {
+	auto := func(commit string) *autov1.ImageUpdateAutomation {
+		return &autov1.ImageUpdateAutomation{Status: autov1.ImageUpdateAutomationStatus{LastPushCommit: commit}}
+	}
+	for name, c := range map[string]struct {
+		was, is client.Object
+		want    bool
+	}{
+		"first push":                {auto(""), auto("aaa"), true},
+		"another push":              {auto("aaa"), auto("bbb"), true},
+		"a run that pushed nothing": {auto("aaa"), auto("aaa"), false},
+		"never pushed":              {auto(""), auto(""), false},
+		"not an automation":         {&appsv1.Deployment{}, &appsv1.Deployment{}, false},
+	} {
+		if got := automationPushed(ctrlevent.UpdateEvent{ObjectOld: c.was, ObjectNew: c.is}); got != c.want {
+			t.Errorf("%s: automationPushed = %v, want %v", name, got, c.want)
+		}
 	}
 }
 

@@ -178,11 +178,21 @@ export function updateCell(w, c) {
     if (c.latest && c.latest !== c.tag) return { kind: "text", label: "Updating…", title: `Flux is moving this to ${c.latest}` };
     return { kind: "text", label: c.latest ? "Up to date" : "Automated" };
   }
+  if (c.status === "up-to-date") return { kind: "text", label: "Up to date" };
+  // A workload with no writable source can never be changed from here. Its
+  // row says why once, under its name; a control that could only ever be
+  // disabled would say it again on every row (UI-4).
+  if (!w.source.writable) return { kind: "none", reason: ctl.reason };
   if (c.status === "update-available") {
     return { kind: "button", label: "Update", tag: c.latest, enabled: ctl.enabled, reason: ctl.reason };
   }
-  if (c.status === "up-to-date") return { kind: "text", label: "Up to date" };
-  return { kind: "link", label: "Set tag…", enabled: ctl.enabled, reason: ctl.reason };
+  return { kind: "choose", label: "Set tag…", enabled: ctl.enabled, reason: ctl.reason };
+}
+
+// canPick says whether a row gets a checkbox: only a workload with an update
+// that can be released by hand can be part of "Update selected" (UI-10).
+export function canPick(w) {
+  return releaseCandidates([w]).length > 0;
 }
 
 // tagChoices lists the tags offered by "update": Flux's candidates, without
@@ -559,6 +569,26 @@ export function setupView(setup) {
 export function withSetup(workloads, setup) {
   if (!setupView(setup).landing) return workloads;
   return workloads.map((w) => ({ ...w, blocked: "Finish setup first: Flux's image controllers are not installed" }));
+}
+
+// ---- sign-in ----
+
+// authBadge is what the page shows next to the user's name when there is no
+// sign-in (UI-13): which mode the server is in, and what that means. With
+// sign-in it shows nothing.
+export function authBadge(me) {
+  const mode = (me && me.authMode) || (me && me.authDisabled ? "none" : "oidc");
+  if (mode === "lan") {
+    return {
+      mode,
+      label: "LAN mode",
+      title: "Started with --lan-mode: there is no sign-in. Everyone who can reach this address is this user, with full access.",
+    };
+  }
+  if (mode === "none") {
+    return { mode, label: "auth disabled", title: "Started with --insecure-no-auth: everyone is this user" };
+  }
+  return null;
 }
 
 // ---- routing ----
