@@ -7,8 +7,8 @@ cluster; each section says what that check is.
 | Release | Theme | State |
 | --- | --- | --- |
 | [0.0.1](#001) | First release: Deployments from plain manifests | Released |
-| [0.0.2](#002) | Reachable on a home network: Gateway API, LAN mode | In progress |
-| [0.1.0](#010) | Automate HelmReleases | Planned, design below |
+| [0.0.2](#002) | Reachable on a home network: Gateway API, LAN mode | Released |
+| [0.1.0](#010) | Automate HelmReleases | In progress, design below |
 | [0.2.0](#020) | Sign-in with Pocket ID | Planned |
 
 The cluster these are checked on is a single-node k3s with Flux, Traefik as the
@@ -24,68 +24,61 @@ Helm chart. See the [README](README.md).
 
 ## 0.0.2
 
-The first release was installed and could only be reached through a
+Released. The first release was installed and could only be reached through a
 port-forward, with sign-in switched off. 0.0.2 makes it usable on a private
-network, and fixes what the first real install showed.
+network, and fixes what the first real install and the first real use showed.
 
-### In this release
-
-- **Gateway API route** (done). The chart can attach an `HTTPRoute` to a
-  Gateway you already run: `httpRoute.enabled`, `parentRefs`, `hostnames`.
-  Spec: DEP-12.
-- **LAN mode** (done). No sign-in and one shared user with full access, for a
+- **Gateway API route.** The chart can attach an `HTTPRoute` to a Gateway you
+  already run: `httpRoute.enabled`, `parentRefs`, `hostnames`. Spec: DEP-12.
+- **LAN mode.** No sign-in and one shared user with full access, for a
   network you trust and a route that is plain HTTP. It must be asked for
   (`lanMode.enabled`), answers only for its own host names, refuses requests
   that arrived over HTTPS, and cannot be combined with OIDC or
   `insecureNoAuth`. The UI shows a "LAN mode" badge. Spec: AUTH-10, DEP-13,
   UI-13. [Guide](docs/install.md#lan-mode).
-- **The setup guide no longer dead-ends** (done). On a cluster where every
-  workload comes from a HelmRelease, step 3 waited forever and step 4 said
-  "Everything is in place". It now says how many Deployments it sees, why it
-  can change none of them, and what to add. Spec: WEB-15.
-- **Releasing guide** (done) covers every release, not only the first.
-- **Flux's own commits are fetched at once** (done, found by the test below).
-  flux-retro asked Flux to fetch after its own commits, but not after the
-  commit Flux's automation pushes, so a tag bump waited out the source's
-  interval: 59 of the 73 seconds of the first automated update on the
-  cluster. It now asks then too. Spec: CTL-15.
+- **The setup guide no longer dead-ends.** On a cluster where every workload
+  comes from a HelmRelease, step 3 waited forever and step 4 said "Everything
+  is in place". It now says how many Deployments it sees, why it can change
+  none of them, and what to add. Spec: WEB-15.
+- **Flux's own commits are fetched at once.** flux-retro asked Flux to fetch
+  after its own commits, but not after the commit Flux's automation pushes,
+  so a tag bump waited out the source's interval. It now asks then too. On
+  the cluster an automated update went from 73 seconds to 12. Spec: CTL-15.
+- **No dead controls in the workload table.** A row gets a checkbox only when
+  it has an update to select, and the column goes when no row has one. A
+  workload that can never be changed offers no update control; it says why
+  under its name. "Set tag…" is a button. Spec: UI-4, UI-10.
+- **Releasing guide** covers every release, and release candidates.
 
-### Before it is released
+### How it was checked
 
-Checked on the cluster, with a Podinfo Deployment applied by its own Flux
-Kustomization from plain manifests. This is the first time the existing
-features run against real Flux outside a throwaway kind cluster.
+On the cluster, with release candidates `0.0.2-rc.1` and `rc.2` pinned by
+exact version, and a Podinfo Deployment applied by its own Flux Kustomization
+from plain manifests:
 
-1. The route serves the UI at its host name through the Gateway, and LAN mode
-   lets that name in and nothing else.
-2. The setup guide reaches four of four steps.
-3. Automate Podinfo: the `ImageRepository`, `ImagePolicy` and
-   `ImageUpdateAutomation` appear, the marker and annotations are committed,
-   and Flux bumps the tag when a new one is published.
-4. Lock, unlock, and release a chosen tag by hand, an older one included;
-   History shows each of them.
+- The route serves the UI at its host name through the Gateway. The bare
+  address and other names are refused, by the Gateway and by LAN mode itself.
+- Automating Podinfo from the dashboard: the `ImageRepository`, `ImagePolicy`
+  and `ImageUpdateAutomation` appear, the marker and annotations are
+  committed, and Flux raises the tag. Changing the policy, stopping
+  automation and untracking work, and History shows each of them applied.
 
-Not covered by this test: who may do what. LAN mode has one user with full
-access, so per-user access is only exercised by the unit tests until 0.2.0.
+Not checked on the cluster before the release: locking and unlocking, and
+releasing a chosen tag by hand. The changes to the workload table were looked
+at in a browser against the demo server only. Who may do what is not
+exercised at all in LAN mode, which has one user.
 
-Whatever these turn up is fixed in 0.0.2. The checks run against release
-candidates (`0.0.2-rc.N`), which the cluster pins by exact version.
+### What the test needed
 
-### Known before the test starts
-
-- flux-retro and the `ImageUpdateAutomation` it generates both push **straight
-  to the branch Flux deploys from**, with the `GitRepository`'s own
-  credentials. The cluster's `main` accepts only pull requests, and its
-  `GitRepository` is read-only (HTTPS, no secret). So Podinfo cannot live on
-  that branch through that source. The test needs a source flux-retro can
-  write to: a second `GitRepository` with a deploy key, tracking a branch the
-  rule does not cover (or a small repository of its own), and a Kustomization
-  that applies Podinfo from it.
-- The setup guide checks that credentials may push. Whether it notices a
-  branch rule that refuses the push anyway is not known; the test will show.
-- Unreleased code reaches the cluster as a canary image, which is built when
-  the pull request merges to `main`. The chart is then installed from a
-  checkout with `image.tag` set to that canary.
+flux-retro and the `ImageUpdateAutomation` it generates both push **straight
+to the branch Flux deploys from**, with the `GitRepository`'s own credentials.
+The cluster's `main` accepts only pull requests and its `GitRepository` is
+read-only. So Podinfo got its own source: a second `GitRepository` with a
+deploy key, tracking a branch the rule does not cover, and a Kustomization
+that applies Podinfo from it and may act only in Podinfo's namespace. flux-retro
+picks a repository by following a workload's Kustomization to its `sourceRef`,
+so that Kustomization is what decides. Writing to a protected branch is part
+of 0.1.0.
 
 ## 0.1.0
 

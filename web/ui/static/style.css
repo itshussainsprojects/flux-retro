@@ -163,6 +163,9 @@ button.primary { background: var(--accent); color: var(--accent-ink); font-weigh
 button.primary:hover:not(:disabled) { filter: brightness(1.08); }
 button.btn { background: var(--surface); color: var(--ink); border-color: var(--line); box-shadow: var(--shadow); padding: 0.3rem 0.9rem; }
 button.btn:hover:not(:disabled) { border-color: var(--line-strong); }
+/* The second choice in a row: a button, plainly, but quieter than "Update". */
+button.btn.quiet { background: none; box-shadow: none; color: var(--ink-2); border-color: var(--line-strong); }
+button.btn.quiet:hover:not(:disabled) { color: var(--ink); border-color: var(--ink-2); }
 button.btn[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 button.ghost { background: none; color: var(--ink-2); border-color: var(--line-strong); }
 button.link { background: none; border: 0; padding: 0; color: var(--link); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
@@ -273,6 +276,8 @@ th.flag, td.flag { text-align: center; padding-left: 0; padding-right: 0; color:
 th.update, td.update { text-align: right; padding-right: 1.1rem; }
 td { padding: 0.62rem 0.7rem; vertical-align: middle; border-bottom: 1px solid var(--line); overflow: hidden; text-overflow: ellipsis; }
 td.check, th.check { padding-left: 1rem; padding-right: 0; }
+/* Without the selection column the workload column starts the row. */
+td.first, th.first { padding-left: 1.1rem; }
 
 tbody.workload { cursor: pointer; }
 tbody.workload:hover td { background: var(--surface-2); }

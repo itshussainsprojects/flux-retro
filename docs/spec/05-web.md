@@ -148,8 +148,11 @@ three views: Deploy, History and Setup.
   and branch that will be committed to and the user it is committed as.
 - **UI-3** "Update" offers the candidate tags and a free-text tag, and calls
   WEB-6. It is unavailable for automated and for locked workloads.
-- **UI-4** Controls a user may not use, or that cannot work, are disabled and
-  say why (the discovery reason, "read-only", or the lock).
+- **UI-4** A control the user may not use, or that cannot work right now, is
+  disabled and says why ("read-only", the lock, automation). A workload that
+  can never be changed from here (no writable source) says why once, under
+  its name (the discovery reason), and its rows offer no update control at
+  all. "Set tag…" is a button, like "Update".
 - **UI-5** A pending change is shown on its row with the short commit SHA
   until it clears. The list refreshes on its own.
 - **UI-6** The policy of a tracked workload can be edited; saving calls WEB-4.
@@ -162,7 +165,9 @@ three views: Deploy, History and Setup.
 - **UI-9** Before anything is committed the dialog shows the dry-run plan
   (WEB-12): the files and lines that will change. The commit button appears
   only for a plan that changes something.
-- **UI-10** Rows can be selected. "Update all" offers every container with an
+- **UI-10** A row can be selected when it has an update that can be released
+  by hand; no other row has a checkbox, and when no row can be selected the
+  selection column is absent. "Update all" offers every container with an
   available update that the user may change, among the workloads the search
   and filter show — or only the selected ones — and releases them together
   with WEB-13.

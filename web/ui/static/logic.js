@@ -178,11 +178,21 @@ export function updateCell(w, c) {
     if (c.latest && c.latest !== c.tag) return { kind: "text", label: "Updating…", title: `Flux is moving this to ${c.latest}` };
     return { kind: "text", label: c.latest ? "Up to date" : "Automated" };
   }
+  if (c.status === "up-to-date") return { kind: "text", label: "Up to date" };
+  // A workload with no writable source can never be changed from here. Its
+  // row says why once, under its name; a control that could only ever be
+  // disabled would say it again on every row (UI-4).
+  if (!w.source.writable) return { kind: "none", reason: ctl.reason };
   if (c.status === "update-available") {
     return { kind: "button", label: "Update", tag: c.latest, enabled: ctl.enabled, reason: ctl.reason };
   }
-  if (c.status === "up-to-date") return { kind: "text", label: "Up to date" };
-  return { kind: "link", label: "Set tag…", enabled: ctl.enabled, reason: ctl.reason };
+  return { kind: "choose", label: "Set tag…", enabled: ctl.enabled, reason: ctl.reason };
+}
+
+// canPick says whether a row gets a checkbox: only a workload with an update
+// that can be released by hand can be part of "Update selected" (UI-10).
+export function canPick(w) {
+  return releaseCandidates([w]).length > 0;
 }
 
 // tagChoices lists the tags offered by "update": Flux's candidates, without
