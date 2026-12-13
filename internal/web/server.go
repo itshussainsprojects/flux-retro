@@ -426,6 +426,8 @@ type Plan struct {
 	Changed    bool              `json:"changed"`
 	Workloads  []string          `json:"workloads"`
 	Files      []gitops.FileDiff `json:"files"`
+	// Rollout is what the change will set running (WEB-16).
+	Rollout []Rollout `json:"rollout"`
 }
 
 func refusal(problems []gitops.Problem) *apiError {
@@ -469,6 +471,7 @@ func (s *Server) run(r *http.Request, u auth.User, changes ...change) (int, any,
 				Repository: gitops.Redact(src.URL), Branch: src.Branch,
 				Subject: "flux-retro: " + commit.Subject, Message: commit.Message(), Author: author,
 				Head: out.Head, Changed: out.Changed, Files: out.Files,
+				Rollout: s.rollout(ctx, ch),
 			}
 			if plan.Files == nil {
 				plan.Files = []gitops.FileDiff{}

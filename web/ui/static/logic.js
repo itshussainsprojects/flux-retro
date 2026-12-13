@@ -484,12 +484,50 @@ export function planView(res) {
       subject: p.subject,
       author: p.author && p.author.name ? `${p.author.name} <${p.author.email}>` : "",
       changed: !!p.changed,
+      rollout: rolloutLines(p.rollout),
       files: (p.files || []).map((f) => ({
         path: f.path,
         lines: (f.lines || []).map((l) => ({ op: l.op, line: l.line, text: l.text, cls: l.op === "+" ? "add" : "del" })),
       })),
     })),
   };
+}
+
+// rolloutLines says what a planned change will set running (UI-17, WEB-16):
+// the commit's own lines do not show the version Flux writes once a marker
+// is in place. Each line has the container, the change of version where
+// there is one, a note on how it comes about, and `warn` for a step back.
+export function rolloutLines(rollout) {
+  const list = rollout || [];
+  if (list.length === 0) {
+    return [{ who: "", change: "", note: "This commit changes no running version.", warn: false }];
+  }
+  return list.map((r) => {
+    const who = `${r.workload} (${r.container})`;
+    const from = r.from || "(untagged)";
+    const back = r.older ? " This is older than what runs now." : "";
+    if (r.by !== "automation") {
+      return { who, change: `${from} → ${r.to}`, note: "Rolls out with this commit." + back, warn: !!r.older };
+    }
+    const policy = r.policy || "its policy";
+    if (!r.to) {
+      return {
+        who,
+        change: `${from} → ?`,
+        note: `Flux will scan ${r.image} and roll out the newest version that ${policy} selects, without asking again. That version is not known yet.`,
+        warn: false,
+      };
+    }
+    if (r.to === r.from) {
+      return { who, change: "", note: `Stays at ${from}: it is already the newest version that ${policy} selects.`, warn: false };
+    }
+    return {
+      who,
+      change: `${from} → ${r.to}`,
+      note: `Flux's automation writes it right after this commit, under ${policy}, without asking again.` + back,
+      warn: !!r.older,
+    };
+  });
 }
 
 // ---- update all (UI-10) ----

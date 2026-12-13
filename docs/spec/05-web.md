@@ -121,6 +121,19 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   is validated as in WEB-6 and WEB-7 first; if any is refused the whole
   request is refused and nothing is committed. It answers `202` with the
   commits.
+- **WEB-16** The plan of WEB-12 also says what the change will set running,
+  as `rollout`: one entry for each container, with `workload`, `container`,
+  `image`, `from` (the tag running now), `to` (the tag that will run) and
+  `by`. A tag change gives `by: "commit"` and the tag asked for. A change
+  that leaves a container marked (automate, unlock an automated workload, a
+  new policy for an automated one) gives `by: "automation"`, `policy` (the
+  expression Flux will select with) and as `to` the version Flux will write
+  without asking again: the latest of an `ImagePolicy` the container already
+  has that selects with that same policy, its own or the one of FLX-17.
+  Where no such policy has reported a version since it last changed, `to` is
+  absent; flux-retro asks no registry. `older: true` marks a `to` that is an
+  earlier version than `from`. A change that sets nothing running (track
+  only, stop automating, lock, untrack) has an empty `rollout`.
 - **WEB-14** `GET /api/v1/history` returns flux-retro's commits — those whose
   subject starts with `flux-retro: ` — from the branches of the visible
   workloads' sources, newest first: SHA, time, author, action, the workloads
@@ -203,6 +216,14 @@ three views: Deploy, History and Setup.
   flux-retro sets up scanning for public images only and what to do instead,
   with a link to Flux's image update guide; "Automate" is disabled for it,
   with that reason.
+- **UI-17** With the plan (UI-9) the dialog says, before the lines of the
+  commit, what will roll out (WEB-16): for each container the version running
+  now and the version that will run, and whether the commit brings it or
+  Flux's automation does right after, under which policy. It says so when
+  nothing will roll out because the policy already selects what runs, when
+  the version is not known yet and Flux will choose it without asking again,
+  and when the version that will run is older than the one running. A plan
+  that sets nothing running says that too.
 - **UI-13** When there is no sign-in the page says so next to the user's name
   on every view, `LAN mode` (AUTH-10) or `auth disabled` (AUTH-9), with what
   that means, and offers no sign-out.

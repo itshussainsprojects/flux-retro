@@ -21,6 +21,7 @@ import {
   parseRoute,
   pendingLabel,
   planView,
+  rolloutLines,
   refreshDelay,
   releaseCandidates,
   releaseConfirmation,
@@ -521,6 +522,45 @@ test("UI-9 a plan shows the files and lines that will change", () => {
 test("UI-9 a plan that changes nothing offers nothing to commit", () => {
   assert.equal(planView({ dryRun: true, changed: false, plans: [{ repository: "x", branch: "main", files: [] }] }).changed, false);
   assert.deepEqual(planView(undefined), { changed: false, plans: [] });
+});
+
+test("UI-17 the plan says what will roll out, and how", () => {
+  const base = { workload: "podinfo/podinfo-chart", container: "podinfo", image: "ghcr.io/stefanprodan/podinfo", from: "6.14.0" };
+  const [commit] = rolloutLines([{ ...base, to: "6.15.0", by: "commit" }]);
+  assert.deepEqual(commit, { who: "podinfo/podinfo-chart (podinfo)", change: "6.14.0 → 6.15.0", note: "Rolls out with this commit.", warn: false });
+
+  const [flux] = rolloutLines([{ ...base, to: "6.17.0", by: "automation", policy: "semver:^6.0.0" }]);
+  assert.equal(flux.change, "6.14.0 → 6.17.0");
+  assert.match(flux.note, /Flux's automation writes it right after this commit, under semver:\^6\.0\.0, without asking again\./);
+  assert.equal(flux.warn, false);
+
+  const v = planView({ changed: true, plans: [{ repository: "x", branch: "main", changed: true, files: [], rollout: [{ ...base, to: "6.17.0", by: "automation", policy: "semver:^6.0.0" }] }] });
+  assert.deepEqual(v.plans[0].rollout, [flux]);
+});
+
+test("UI-17 it says when nothing rolls out, when the version is not known, and when it goes back", () => {
+  const base = { workload: "default/api", container: "app", image: "ghcr.io/org/api", from: "7.0.0", by: "automation", policy: "semver:^6.0.0" };
+
+  const [same] = rolloutLines([{ ...base, from: "6.17.0", to: "6.17.0" }]);
+  assert.equal(same.change, "");
+  assert.equal(same.note, "Stays at 6.17.0: it is already the newest version that semver:^6.0.0 selects.");
+
+  const [unknown] = rolloutLines([{ ...base }]);
+  assert.equal(unknown.change, "7.0.0 → ?");
+  assert.match(unknown.note, /Flux will scan ghcr\.io\/org\/api and roll out the newest version that semver:\^6\.0\.0 selects, without asking again\. That version is not known yet\./);
+
+  const [back] = rolloutLines([{ ...base, to: "6.17.0", older: true }]);
+  assert.equal(back.change, "7.0.0 → 6.17.0");
+  assert.equal(back.warn, true);
+  assert.match(back.note, /This is older than what runs now\.$/);
+  const [byHand] = rolloutLines([{ ...base, by: "commit", policy: undefined, to: "6.0.0", older: true }]);
+  assert.equal(byHand.note, "Rolls out with this commit. This is older than what runs now.");
+  assert.equal(byHand.warn, true);
+
+  for (const none of [[], undefined, null]) {
+    assert.deepEqual(rolloutLines(none), [{ who: "", change: "", note: "This commit changes no running version.", warn: false }]);
+  }
+  assert.equal(rolloutLines([{ ...base, from: "", by: "commit", to: "1.0.0" }])[0].change, "(untagged) → 1.0.0");
 });
 
 // ---- UI-10 ----

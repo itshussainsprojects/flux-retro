@@ -541,6 +541,14 @@ ul.updates li:last-child { border-bottom: 0; }
 .plan .file { border: 1px solid var(--line); border-radius: 3px; margin-bottom: 0.7rem; overflow: hidden; }
 .plan .path { background: var(--surface-2); padding: 0.35rem 0.7rem; font-family: var(--mono); font-size: 0.84rem; border-bottom: 1px solid var(--line); }
 .plan .diff { max-height: 16rem; overflow: auto; }
+.plan .rollout { border-left: 4px solid var(--accent); padding: 0.45rem 0.7rem; margin: 0.4rem 0 0.8rem; }
+.plan .rollout-title { font-weight: 600; margin-bottom: 0.25rem; }
+.plan .rollout-line { margin: 0.15rem 0; }
+.plan .rollout-line .who { font-weight: 600; margin-right: 0.5rem; }
+.plan .rollout-line .change { font-family: var(--mono); font-size: 0.92rem; margin-right: 0.5rem; white-space: nowrap; }
+.plan .rollout-line .note { color: var(--muted, inherit); }
+.plan .rollout-line.warn { background: var(--warn-bg); color: var(--warn-ink); padding: 0.2rem 0.4rem; border-radius: 3px; }
+.plan .rollout-line.warn .note { color: inherit; }
 .plan .line { display: flex; font-family: var(--mono); font-size: 0.84rem; line-height: 1.55; white-space: pre; }
 .plan .line .no { flex: none; width: 3.4rem; text-align: right; padding-right: 0.6rem; color: var(--muted); user-select: none; }
 .plan .line .op { flex: none; width: 1.1rem; user-select: none; }

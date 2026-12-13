@@ -917,6 +917,20 @@ function planBlock(p) {
     "div",
     {},
     h("h3", {}, `Commit to ${p.where}`),
+    h(
+      "div",
+      { class: "rollout" },
+      h("div", { class: "rollout-title" }, "What will roll out"),
+      ...p.rollout.map((r) =>
+        h(
+          "div",
+          { class: "rollout-line" + (r.warn ? " warn" : "") },
+          r.who && h("span", { class: "who" }, r.who),
+          r.change && h("span", { class: "change" }, r.change),
+          h("span", { class: "note" }, r.note),
+        ),
+      ),
+    ),
     h("div", { class: "subject" }, p.subject, p.author && h("span", { class: "muted" }, ` — ${p.author}`)),
     ...p.files.map((f) =>
       h(
