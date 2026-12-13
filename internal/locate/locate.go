@@ -31,6 +31,20 @@ const (
 	ReasonSubstituted         = "Substituted"
 	ReasonDigestPinned        = "DigestPinned"
 	ReasonInvalidPath         = "InvalidPath"
+
+	// A workload rendered by a HelmRelease (LOC-14, LOC-15).
+	ReasonAmbiguousValues     = "AmbiguousValues"
+	ReasonValuesImageNotFound = "ValuesImageNotFound"
+	ReasonValuesTagUnset      = "ValuesTagUnset"
+	ReasonPostRendered        = "PostRendered"
+)
+
+// Kinds of document a workload is declared by.
+const (
+	KindDeployment  = "Deployment"
+	KindHelmRelease = "HelmRelease"
+
+	helmGroup = "helm.toolkit.fluxcd.io/"
 )
 
 const maxDepth = 32
@@ -56,11 +70,17 @@ type Source struct {
 	OverriddenImages []string // image names in the Kustomization's spec.images
 }
 
-// Workload identifies the live object to find.
+// Workload identifies the object to find in Git.
 type Workload struct {
+	// Kind is KindDeployment when empty. KindHelmRelease is for containers a
+	// chart renders: Namespace and Name are then the HelmRelease's (LOC-12).
+	Kind       string
 	Namespace  string
 	Name       string
 	Containers []string
+	// Images is the image each container is running, by container name. A
+	// HelmRelease's values are searched by it (LOC-13).
+	Images map[string]string
 }
 
 // Site is the place that decides a container's tag.
@@ -68,7 +88,7 @@ type Site struct {
 	File    string // slash-separated, relative to the repository root
 	Doc     int
 	Path    yamledit.Path
-	TagOnly bool   // a kustomize newTag rather than a full image reference
+	TagOnly bool   // a kustomize newTag or a values tag, not a full image reference
 	Image   string // image name Git produces (LOC-10)
 	Tag     string // tag Git produces
 }
@@ -96,7 +116,11 @@ func Find(fsys fs.FS, src Source, w Workload) (*Result, *Error) {
 		return nil, errf(ReasonInvalidPath, "path %q is not a directory in the repository", src.Path)
 	}
 
-	wk := &walker{fsys: fsys, onPath: map[string]bool{}}
+	kind := w.Kind
+	if kind == "" {
+		kind = KindDeployment
+	}
+	wk := &walker{fsys: fsys, kind: kind, onPath: map[string]bool{}}
 	wk.dir(start, 0, true)
 
 	var matches []candidate
@@ -118,7 +142,7 @@ func Find(fsys fs.FS, src Source, w Workload) (*Result, *Error) {
 	}
 	switch len(matches) {
 	case 0:
-		return nil, errf(ReasonManifestNotFound, "no Deployment %s/%s is declared under %q", w.Namespace, w.Name, src.Path)
+		return nil, errf(ReasonManifestNotFound, "no %s %s/%s is declared under %q", kind, w.Namespace, w.Name, src.Path)
 	case 1:
 	default:
 		var files []string
@@ -126,8 +150,8 @@ func Find(fsys fs.FS, src Source, w Workload) (*Result, *Error) {
 			files = append(files, m.file)
 		}
 		sort.Strings(files)
-		return nil, errf(ReasonAmbiguousManifest, "Deployment %s/%s is declared more than once: %s",
-			w.Namespace, w.Name, strings.Join(files, ", "))
+		return nil, errf(ReasonAmbiguousManifest, "%s %s/%s is declared more than once: %s",
+			kind, w.Namespace, w.Name, strings.Join(files, ", "))
 	}
 
 	c := matches[0]
@@ -147,7 +171,13 @@ func Find(fsys fs.FS, src Source, w Workload) (*Result, *Error) {
 		overridden[n] = true
 	}
 	for _, name := range w.Containers {
-		site, err := wk.site(c, name, overridden)
+		var site Site
+		var err *Error
+		if kind == KindHelmRelease {
+			site, err = wk.valuesSite(c, name, w.Images[name])
+		} else {
+			site, err = wk.site(c, name, overridden)
+		}
 		if err != nil {
 			res.Errors[name] = err
 		} else {
@@ -213,6 +243,7 @@ type candidate struct {
 
 type walker struct {
 	fsys   fs.FS
+	kind   string
 	stack  []*frame // outermost first
 	onPath map[string]bool
 	found  []candidate
@@ -309,7 +340,7 @@ func (w *walker) manifest(file string) {
 	}
 	for i, doc := range docs {
 		root := yamledit.Root(doc)
-		if scalar(root, "kind") != "Deployment" || scalar(root, "apiVersion") != "apps/v1" {
+		if !isKind(root, w.kind) {
 			continue
 		}
 		meta := yamledit.MapGet(root, "metadata")
@@ -337,6 +368,16 @@ func localPath(dir, entry string) (string, bool) {
 		return "", false
 	}
 	return p, true
+}
+
+// isKind reports whether a document declares the kind of workload looked for
+// (LOC-4, LOC-12).
+func isKind(root *yaml.Node, kind string) bool {
+	api := scalar(root, "apiVersion")
+	if kind == KindHelmRelease {
+		return scalar(root, "kind") == KindHelmRelease && strings.HasPrefix(api, helmGroup)
+	}
+	return scalar(root, "kind") == KindDeployment && api == "apps/v1"
 }
 
 func scalar(m *yaml.Node, key string) string {
@@ -467,20 +508,18 @@ type moved struct {
 
 var jsonImagePath = regexp.MustCompile(`^/spec/template/spec/(containers|initContainers)(/[^/]+(/image)?)?$`)
 
-// applyPatch reports whether a patch sets the container's image. A file-based
-// strategic-merge patch moves the site (LOC-7); anything else that touches
-// the image is refused (LOC-9).
-func (w *walker) applyPatch(f *frame, pt patchSource, names map[string]bool, container string) (*moved, *Error) {
+// patchDocs reads a patch: its documents, the file it is in ("" when inline)
+// and how to name it in a message.
+func (w *walker) patchDocs(f *frame, pt patchSource) (docs []*yaml.Node, file, where string) {
 	var data []byte
-	file := ""
 	if pt.file != "" {
 		p, ok := localPath(f.dir, pt.file)
 		if !ok {
-			return nil, nil
+			return nil, "", ""
 		}
 		b, err := fs.ReadFile(w.fsys, p)
 		if err != nil {
-			return nil, nil
+			return nil, "", ""
 		}
 		data, file = b, p
 	} else {
@@ -488,12 +527,20 @@ func (w *walker) applyPatch(f *frame, pt patchSource, names map[string]bool, con
 	}
 	docs, err := yamledit.Parse(data)
 	if err != nil {
-		return nil, nil
+		return nil, "", ""
 	}
-	where := file
+	where = file
 	if where == "" {
 		where = "an inline patch in " + f.file
 	}
+	return docs, file, where
+}
+
+// applyPatch reports whether a patch sets the container's image. A file-based
+// strategic-merge patch moves the site (LOC-7); anything else that touches
+// the image is refused (LOC-9).
+func (w *walker) applyPatch(f *frame, pt patchSource, names map[string]bool, container string) (*moved, *Error) {
+	docs, file, where := w.patchDocs(f, pt)
 
 	var result *moved
 	for i, doc := range docs {
@@ -502,7 +549,7 @@ func (w *walker) applyPatch(f *frame, pt patchSource, names map[string]bool, con
 			continue
 		}
 		if root.Kind == yaml.SequenceNode { // JSON6902 operations
-			if !targetMatches(pt.target, names, false) {
+			if !targetMatches(pt.target, KindDeployment, names, false) {
 				continue
 			}
 			for _, op := range root.Content {
@@ -517,10 +564,10 @@ func (w *walker) applyPatch(f *frame, pt patchSource, names map[string]bool, con
 		}
 		// Strategic-merge patch.
 		if pt.target != nil {
-			if !targetMatches(pt.target, names, true) {
+			if !targetMatches(pt.target, KindDeployment, names, true) {
 				continue
 			}
-		} else if scalar(root, "kind") != "Deployment" || !names[scalar(yamledit.MapGet(root, "metadata"), "name")] {
+		} else if scalar(root, "kind") != KindDeployment || !names[scalar(yamledit.MapGet(root, "metadata"), "name")] {
 			continue
 		}
 		p, value, ok := containerImage(root, container)
@@ -538,11 +585,11 @@ func (w *walker) applyPatch(f *frame, pt patchSource, names map[string]bool, con
 // targetMatches evaluates a kustomize patch target against the workload.
 // Selectors that cannot be evaluated here count as a match, so that a patch
 // which might apply is never ignored.
-func targetMatches(t *ktarget, names map[string]bool, nilMatches bool) bool {
+func targetMatches(t *ktarget, kind string, names map[string]bool, nilMatches bool) bool {
 	if t == nil {
 		return nilMatches
 	}
-	if t.Kind != "" && t.Kind != "Deployment" {
+	if t.Kind != "" && t.Kind != kind {
 		return false
 	}
 	if t.Name != "" {

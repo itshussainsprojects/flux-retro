@@ -4,10 +4,12 @@ package web
 
 import (
 	"context"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -58,9 +60,12 @@ type Source struct {
 	Message       string `json:"message,omitempty"`
 	Kustomization string `json:"kustomization,omitempty"`
 	GitRepository string `json:"gitRepository,omitempty"`
-	URL           string `json:"url,omitempty"`
-	Branch        string `json:"branch,omitempty"`
-	Path          string `json:"path,omitempty"`
+	// HelmRelease is set when a chart renders the workload: its tags are
+	// then decided in that HelmRelease's values.
+	HelmRelease string `json:"helmRelease,omitempty"`
+	URL         string `json:"url,omitempty"`
+	Branch      string `json:"branch,omitempty"`
+	Path        string `json:"path,omitempty"`
 	// Applied is the commit the Kustomization last applied.
 	Applied string `json:"applied,omitempty"`
 
@@ -70,19 +75,25 @@ type Source struct {
 
 // Container is one container of a workload.
 type Container struct {
-	Name            string     `json:"name"`
-	Init            bool       `json:"init,omitempty"`
-	Image           string     `json:"image"`
-	Tag             string     `json:"tag"`
-	Digest          string     `json:"digest,omitempty"`
-	Selected        bool       `json:"selected"`
-	Policy          string     `json:"policy,omitempty"`
-	PolicyDefaulted bool       `json:"policyDefaulted,omitempty"`
-	Latest          string     `json:"latest,omitempty"`
-	Candidates      []string   `json:"candidates,omitempty"`
-	Status          string     `json:"status"`
-	Message         string     `json:"message,omitempty"`
-	LastScan        *time.Time `json:"lastScan,omitempty"`
+	Name            string `json:"name"`
+	Init            bool   `json:"init,omitempty"`
+	Image           string `json:"image"`
+	Tag             string `json:"tag"`
+	Digest          string `json:"digest,omitempty"`
+	Selected        bool   `json:"selected"`
+	Policy          string `json:"policy,omitempty"`
+	PolicyDefaulted bool   `json:"policyDefaulted,omitempty"`
+	Latest          string `json:"latest,omitempty"`
+	// Newest is a later version than Latest that the registry has and the
+	// policy's range does not select (WEB-3).
+	Newest string `json:"newest,omitempty"`
+	// NeedsCredentials says the scan failed because the registry will not
+	// list this image's tags to Flux as it is set up (WEB-3).
+	NeedsCredentials bool       `json:"needsCredentials,omitempty"`
+	Candidates       []string   `json:"candidates,omitempty"`
+	Status           string     `json:"status"`
+	Message          string     `json:"message,omitempty"`
+	LastScan         *time.Time `json:"lastScan,omitempty"`
 }
 
 // Pending is a change that was committed but is not live yet (WEB-9).
@@ -185,6 +196,9 @@ func (inv *Inventory) build(ctx context.Context, d *appsv1.Deployment,
 	if src.GitRepository.Name != "" {
 		w.Source.GitRepository = src.GitRepository.String()
 	}
+	if src.HelmRelease.Name != "" {
+		w.Source.HelmRelease = src.HelmRelease.String()
+	}
 	if inv.Status != nil {
 		st := inv.Status.Get(client.ObjectKeyFromObject(d))
 		w.Reasons, w.LastCommit = st.Reasons, st.LastCommit
@@ -198,7 +212,14 @@ func (inv *Inventory) build(ctx context.Context, d *appsv1.Deployment,
 		init = append(init, c.Name)
 	}
 	selected := map[string]bool{}
-	intent, err := inv.Annotations.Parse(d.Annotations)
+	wanted := d.Annotations
+	if inv.APIs.Flux {
+		var err error
+		if wanted, err = flux.Intent(ctx, inv.Reader, d); err != nil {
+			return Workload{}, err
+		}
+	}
+	intent, err := inv.Annotations.Parse(wanted)
 	if err == nil {
 		var names []string
 		if names, err = intent.Select(regular, init); err == nil && intent.Tracked {
@@ -228,6 +249,9 @@ func (inv *Inventory) build(ctx context.Context, d *appsv1.Deployment,
 		case pol != nil:
 			repo := repos[types.NamespacedName{Namespace: d.Namespace, Name: pol.Spec.ImageRepositoryRef.Name}]
 			describe(&c, pol, repo, w.Automated && !w.Locked && c.Selected)
+			if past := policies[types.NamespacedName{Namespace: d.Namespace, Name: flux.NewestPolicyName(d.Name, name)}]; past != nil {
+				lookPast(&c, past)
+			}
 		case c.Selected:
 			c.Status = StatusScanning // the controller has not created the policy yet
 		}
@@ -240,6 +264,42 @@ func (inv *Inventory) build(ctx context.Context, d *appsv1.Deployment,
 		add(c.Name, c.Image, true)
 	}
 	return w, nil
+}
+
+// lookPast fills in the newest version when the container's own policy does
+// not select it (WEB-3, FLX-17).
+func lookPast(c *Container, past *imagev1.ImagePolicy) {
+	if past.Status.LatestRef == nil {
+		return
+	}
+	tag := past.Status.LatestRef.Tag
+	if tag == "" || tag == c.Latest || !later(tag, c.Latest) {
+		return
+	}
+	c.Newest = tag
+	rest := []string{tag}
+	for _, t := range c.Candidates {
+		if t != tag {
+			rest = append(rest, t)
+		}
+	}
+	c.Candidates = rest
+}
+
+// later reports whether tag a is a later version than tag b. Tags that are
+// not versions (a policy that extracts one from a longer tag) cannot be
+// ordered here; a differing tag then counts as later, since the open-ranged
+// policy chose it.
+func later(a, b string) bool {
+	if b == "" {
+		return true
+	}
+	va, errA := semver.NewVersion(a)
+	vb, errB := semver.NewVersion(b)
+	if errA != nil || errB != nil {
+		return true
+	}
+	return va.GreaterThan(vb)
 }
 
 // describe fills in what Flux reports for a container (WEB-3).
@@ -266,6 +326,7 @@ func describe(c *Container, pol *imagev1.ImagePolicy, repo *imagev1.ImageReposit
 	if repo != nil {
 		if msg, failed := failure(repo.Status.Conditions); failed {
 			c.Status, c.Message = StatusError, msg
+			c.NeedsCredentials = refused(repo.Status.Conditions)
 			return
 		}
 	}
@@ -287,6 +348,16 @@ func describe(c *Container, pol *imagev1.ImagePolicy, repo *imagev1.ImageReposit
 
 // failure reports a Ready=False condition that is a real failure rather than
 // work in progress.
+// registryRefusal matches what a registry, or Flux on its behalf, says when tags
+// cannot be listed without (other) credentials.
+var registryRefusal = regexp.MustCompile(`(?i)unauthori[sz]ed|authentication required|access denied|denied:|forbidden|no basic auth credentials|\b40[13]\b`)
+
+// refused reports whether a failed scan failed for want of credentials.
+func refused(conditions []metav1.Condition) bool {
+	ready := apimeta.FindStatusCondition(conditions, "Ready")
+	return ready != nil && (ready.Reason == imagev1.AuthenticationFailedReason || registryRefusal.MatchString(ready.Message))
+}
+
 func failure(conditions []metav1.Condition) (string, bool) {
 	ready := apimeta.FindStatusCondition(conditions, "Ready")
 	if ready == nil || ready.Status != metav1.ConditionFalse {

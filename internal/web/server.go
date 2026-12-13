@@ -239,6 +239,9 @@ func (s *Server) visible(ctx context.Context, u auth.User) ([]Workload, error) {
 	for i := range list {
 		w := &list[i]
 		w.CanWrite = s.Authz.CanWrite(ctx, u, w.Namespace, w.Name)
+		if hr := w.Source.src.HelmRelease; w.CanWrite && hr.Name != "" {
+			w.CanWrite = s.Authz.CanWriteRelease(ctx, u, hr.Namespace, hr.Name) // AUTHZ-5
+		}
 		w.Pending = s.pendingFor(*w)
 	}
 	return list, nil
@@ -309,7 +312,10 @@ func (s *Server) setPending(key types.NamespacedName, action, commit string, don
 
 // subject is a workload a user is allowed to change, with its Git target.
 type subject struct {
-	d      *appsv1.Deployment
+	d *appsv1.Deployment
+	// wanted is the annotations that say what is wanted for the workload:
+	// the Deployment's, or those of the HelmRelease that renders it.
+	wanted map[string]string
 	src    flux.Source
 	target gitops.Target
 	images map[string]string
@@ -346,6 +352,10 @@ func (s *Server) lookup(ctx context.Context, u auth.User, key types.NamespacedNa
 	if err != nil {
 		return nil, fail(http.StatusInternalServerError, "Internal", "cannot trace the workload's source: %v", err)
 	}
+	if hr := src.HelmRelease; hr.Name != "" && !s.Authz.CanWriteRelease(ctx, u, hr.Namespace, hr.Name) {
+		return nil, fail(http.StatusForbidden, "Forbidden",
+			"you may not change HelmRelease %s, which renders Deployment %s (needs permission to patch it)", hr, key)
+	}
 	if !src.Writable() {
 		return nil, fail(http.StatusConflict, src.Reason, "%s", src.Message)
 	}
@@ -353,10 +363,11 @@ func (s *Server) lookup(ctx context.Context, u auth.User, key types.NamespacedNa
 	if err != nil {
 		return nil, fail(http.StatusInternalServerError, "GitError", "%v", err)
 	}
-	sub := &subject{
-		d: &d, src: src, images: map[string]string{},
-		target: gitops.Target{Repo: src.RepoRef(), Creds: creds, Source: src.Locate, Namespace: d.Namespace, Name: d.Name},
+	wanted, err := flux.Intent(ctx, s.Reader, &d)
+	if err != nil {
+		return nil, fail(http.StatusInternalServerError, "Internal", "cannot read the workload's HelmRelease: %v", err)
 	}
+	sub := &subject{d: &d, wanted: wanted, src: src, images: map[string]string{}, target: src.Target(creds, &d)}
 	for _, c := range d.Spec.Template.Spec.Containers {
 		sub.names.regular = append(sub.names.regular, c.Name)
 		sub.images[c.Name] = c.Image
@@ -549,7 +560,7 @@ func (s *Server) setAutomation(r *http.Request, u auth.User) (int, any, *apiErro
 	verb, action := "track", "track"
 	if *req.Automated {
 		verb, action = "automate", "automate"
-	} else if intent.Tracked && wasAutomated(s.Annotations, sub.d) {
+	} else if intent.Tracked && wasAutomated(s.Annotations, sub.wanted) {
 		verb, action = "stop automating", "deautomate"
 	}
 	want := *req.Automated
@@ -561,7 +572,7 @@ func (s *Server) setAutomation(r *http.Request, u auth.User) (int, any, *apiErro
 // applied, and the containers that will be selected.
 func (s *Server) after(sub *subject, ch annotations.Change) (annotations.Intent, []string, error) {
 	result := map[string]string{}
-	for k, v := range sub.d.Annotations {
+	for k, v := range sub.wanted {
 		result[k] = v
 	}
 	for _, k := range ch.Remove {
@@ -594,13 +605,13 @@ func (s *Server) markers(edit *gitops.Edit, sub *subject, selected []string, pre
 	}
 }
 
-func wasAutomated(cfg annotations.Config, d *appsv1.Deployment) bool {
-	in, err := cfg.Parse(d.Annotations)
+func wasAutomated(cfg annotations.Config, wanted map[string]string) bool {
+	in, err := cfg.Parse(wanted)
 	return err == nil && in.Automated
 }
 
-func isLocked(cfg annotations.Config, d *appsv1.Deployment) bool {
-	in, err := cfg.Parse(d.Annotations)
+func isLocked(cfg annotations.Config, wanted map[string]string) bool {
+	in, err := cfg.Parse(wanted)
 	return err == nil && in.Locked
 }
 
@@ -680,10 +691,10 @@ func (s *Server) tagChange(sub *subject, container, tag string) (changeItem, str
 	if !ok {
 		return changeItem{}, "", fail(http.StatusBadRequest, "BadRequest", "Deployment %s has no container %q", name, container)
 	}
-	if isLocked(s.Annotations, sub.d) {
+	if isLocked(s.Annotations, sub.wanted) {
 		return changeItem{}, "", fail(http.StatusConflict, "Locked", "%s is locked. Unlock it first.", name)
 	}
-	if wasAutomated(s.Annotations, sub.d) {
+	if wasAutomated(s.Annotations, sub.wanted) {
 		return changeItem{}, "", fail(http.StatusConflict, "Automated",
 			"%s is automated; automation would immediately replace the tag. Turn automation off first.", name)
 	}

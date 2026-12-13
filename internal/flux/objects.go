@@ -73,6 +73,20 @@ func ImagePolicyName(deployment, container string) string {
 	return strings.TrimRight(name[:244], "-.") + "-" + shortHash(name)
 }
 
+// newestSuffix ends the name of a container's second policy. A container
+// name has no dot in it, so no container's own policy can have this name.
+const newestSuffix = ".newest"
+
+// NewestPolicyName is the policy that reports the newest version of a
+// container's image, whatever range the workload follows (FLX-17).
+func NewestPolicyName(deployment, container string) string {
+	name := deployment + "-" + container + newestSuffix
+	if len(name) <= 253 {
+		return name
+	}
+	return strings.TrimRight(name[:244-len(newestSuffix)], "-.") + "-" + shortHash(name) + newestSuffix
+}
+
 // AutomationName is the ImageUpdateAutomation for a GitRepository (FLX-9).
 func AutomationName(repo types.NamespacedName) string {
 	name := "flux-retro-" + repo.Namespace + "-" + repo.Name
@@ -151,6 +165,19 @@ func (b Builder) ImagePolicy(d *appsv1.Deployment, container, repository string,
 	if p.Filter != "" {
 		ip.Spec.FilterTags = &imagev1.TagFilter{Pattern: p.Filter, Extract: p.Extract}
 	}
+	return ip
+}
+
+// NewestPolicy builds the policy that looks past a container's own: the same
+// repository and tag filter with the range opened to every version. It is
+// nil when the container's policy has no range to look past (FLX-17).
+func (b Builder) NewestPolicy(d *appsv1.Deployment, container, repository string, p annotations.Policy) *imagev1.ImagePolicy {
+	if p.SemVer == "" || strings.TrimSpace(p.SemVer) == "*" {
+		return nil
+	}
+	p.SemVer = "*"
+	ip := b.ImagePolicy(d, container, repository, p)
+	ip.Name = NewestPolicyName(d.Name, container)
 	return ip
 }
 

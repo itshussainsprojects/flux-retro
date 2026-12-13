@@ -3,7 +3,9 @@ module github.com/kingdonb/flux-retro
 go 1.27.4
 
 require (
+	github.com/Masterminds/semver/v3 v3.4.0
 	github.com/coreos/go-oidc/v3 v3.22.0
+	github.com/fluxcd/helm-controller/api v1.7.3
 	github.com/fluxcd/image-automation-controller/api v1.3.1
 	github.com/fluxcd/image-reflector-controller/api v1.3.1
 	github.com/fluxcd/kustomize-controller/api v1.10.3

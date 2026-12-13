@@ -8,8 +8,11 @@ what is no longer wanted, and converges markers in Git.
 
 - **CTL-1** A namespace is reconciled when a Deployment in it changes, when a
   managed image object in it changes, when a managed `ImageUpdateAutomation`
-  in it reports a newly pushed commit (CTL-15), and when a Kustomization that
-  a Deployment in it traces back to changes status. GitRepository objects are
+  in it reports a newly pushed commit (CTL-15), when a Kustomization that
+  a Deployment in it traces back to changes status, and when a HelmRelease
+  that renders a Deployment in it changes in any way: its annotations are
+  the workload's (ANN-18) and its status is part of the sync signal (DSC-9).
+  HelmReleases are watched only where the cluster serves them. GitRepository objects are
   not watched: a new artifact matters only once the Kustomization has applied
   it, and that is a Kustomization status change.
 - **CTL-2** Namespaces are filtered by `--watch-namespaces` (empty means all)

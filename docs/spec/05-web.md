@@ -53,6 +53,10 @@ model of its own.
   in its namespace.
 - **AUTHZ-2** A user may change a workload (automation, tracking, tag) when
   they may `patch` that `deployments.apps` object. Otherwise `403`.
+- **AUTHZ-5** A workload rendered by a HelmRelease (DSC-2) is changed by
+  changing the HelmRelease, so the user must also be allowed to `patch` that
+  `helmreleases.helm.toolkit.fluxcd.io` object. Otherwise `403`, and the
+  workload is listed as one they cannot write.
 - **AUTHZ-3** Decisions are cached per user for at most 30 seconds.
 - **AUTHZ-4** A failed review (API error) denies.
 
@@ -65,7 +69,8 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   `none` (AUTH-9).
 - **WEB-2** `GET /api/v1/workloads` returns every visible Deployment in the
   watched namespaces with: namespace, name, source (managed, Kustomization,
-  GitRepository, URL, branch, path, writable, reason), tracked, automated,
+  GitRepository, the HelmRelease when a chart renders it, URL, branch, path,
+  writable, reason), tracked, automated,
   locked (with who and why), in-sync, whether the user can write, the
   controller's reasons, a pending change if any, and per container: name,
   image, tag, digest, selected, policy, latest tag, candidate tags, status
@@ -75,7 +80,13 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   message), `up-to-date`, `update-available`, or `automated` (automated and
   not locked). The latest tag
   is the policy's `status.latestRef.tag`; candidates are that tag plus the
-  repository's `status.lastScanResult.latestTags`, de-duplicated.
+  repository's `status.lastScanResult.latestTags`, de-duplicated. `newest`
+  is the tag of the container's second policy (FLX-17) when that is a later
+  version than the latest tag, or when the policy selects nothing; it is
+  then the first candidate. `needsCredentials` is set on an `error` whose
+  cause is the registry refusing to list tags: the repository's reason is
+  `AuthenticationFailed`, or its message says unauthorized, denied or
+  forbidden.
 - **WEB-4** `PUT /api/v1/workloads/{namespace}/{name}/automation` with
   `{"automated": bool, "policy": string?}` performs *set automation* (GIT-10)
   authored by the user and answers `202` with the commit SHA.
@@ -140,7 +151,7 @@ three views: Deploy, History and Setup.
 
 - **UI-1** Deploy lists workloads in one table, one row per container,
   identified as `namespace:deployment/name`, with image, current tag, latest
-  tag, policy, a lock indicator, an automation indicator and an update
+  tag, policy, a lock indicator, an Automate control (UI-14) and an update
   control. A tag is shown as *current* when it is the latest and *behind*
   otherwise. Summary counts (workloads, automated, locked, updates, problems)
   head the view; they and a text filter narrow the list.
@@ -178,6 +189,20 @@ three views: Deploy, History and Setup.
   on when a step completes. While setup is incomplete Deploy shows a call to
   action naming that step; when the image controllers are missing, Setup is
   the landing view.
+- **UI-14** "Automate" is on the workload's row, a button like "Update", for
+  every workload with a writable source that is not automated. It is
+  confirmed (UI-2), calls WEB-4 and is disabled with the reason where the
+  user may not use it (UI-4). Once a workload is automated the same place
+  shows the automation mark; stopping is in the detail (UI-7). A workload
+  that can never be changed from here has neither.
+- **UI-15** Where a later version exists than the policy selects (WEB-3
+  `newest`), the row says so beside the latest tag and names the policy that
+  holds the workload back.
+- **UI-16** An image Flux may not list the tags of is shown as "Needs
+  credentials", not as a failed scan. The workload's notices say that
+  flux-retro sets up scanning for public images only and what to do instead,
+  with a link to Flux's image update guide; "Automate" is disabled for it,
+  with that reason.
 - **UI-13** When there is no sign-in the page says so next to the user's name
   on every view, `LAN mode` (AUTH-10) or `auth disabled` (AUTH-9), with what
   that means, and offers no sign-out.

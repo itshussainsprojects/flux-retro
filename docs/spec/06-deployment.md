@@ -5,7 +5,7 @@
   and the `RuntimeDefault` seccomp profile. The only writable paths are
   `emptyDir` volumes for the clone work directory and `/tmp`.
 - **DEP-2** Cluster-wide RBAC is limited to: read `deployments.apps`; read
-  `kustomizations`; read and patch `gitrepositories`; full control of
+  `kustomizations` and `helmreleases`; read and patch `gitrepositories`; full control of
   `imagerepositories`, `imagepolicies`, `imageupdateautomations`; read
   `fluxinstances` (to tailor setup instructions, WEB-15); create
   `subjectaccessreviews`; create and patch `events`.

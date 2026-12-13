@@ -215,6 +215,7 @@ func TestChart(t *testing.T) {
 		want := map[string][]string{
 			"apps/deployments":                               {"get", "list", "watch"},
 			"kustomize.toolkit.fluxcd.io/kustomizations":     {"get", "list", "watch"},
+			"helm.toolkit.fluxcd.io/helmreleases":            {"get", "list", "watch"},
 			"source.toolkit.fluxcd.io/gitrepositories":       {"get", "list", "patch", "watch"},
 			"image.toolkit.fluxcd.io/imagerepositories":      all,
 			"image.toolkit.fluxcd.io/imagepolicies":          all,

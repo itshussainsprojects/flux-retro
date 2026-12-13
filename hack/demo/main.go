@@ -65,7 +65,7 @@ const prefix = annotations.DefaultPrefix
 
 // registry is what the pretend image-reflector finds, newest first.
 var registry = map[string][]string{
-	"ghcr.io/stefanprodan/podinfo": {"6.7.1", "6.7.0", "6.6.3", "6.6.2", "6.5.4", "6.5.0", "5.2.1"},
+	"ghcr.io/stefanprodan/podinfo": {"7.0.0", "6.7.1", "6.7.0", "6.6.3", "6.6.2", "6.5.4", "6.5.0", "5.2.1"},
 	"ghcr.io/acme/storefront":      {"2.4.0", "2.3.9", "2.3.8"},
 	"ghcr.io/acme/checkout":        {"1.9.1", "1.9.0", "1.8.2"},
 	"ghcr.io/acme/api":             {"main-20261210", "main-20261202", "main-20261118", "pr-812"},
@@ -388,7 +388,8 @@ func main() {
 // the payments namespace.
 type demoAuthz struct{}
 
-func (demoAuthz) CanView(context.Context, auth.User, string) bool { return true }
+func (demoAuthz) CanView(context.Context, auth.User, string) bool                 { return true }
+func (demoAuthz) CanWriteRelease(context.Context, auth.User, string, string) bool { return true }
 func (demoAuthz) CanWrite(_ context.Context, _ auth.User, namespace, _ string) bool {
 	return namespace != "payments"
 }

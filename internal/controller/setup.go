@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
 	autov1 "github.com/fluxcd/image-automation-controller/api/v1"
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
@@ -32,7 +33,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		predicate.AnnotationChangedPredicate{},
 		predicate.LabelChangedPredicate{},
 	)
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		Named("flux-retro").
 		Watches(&appsv1.Deployment{}, sameNamespace, builder.WithPredicates(meaningful)).
 		Watches(&imagev1.ImagePolicy{}, sameNamespace, builder.WithPredicates(managed, meaningful)).
@@ -41,8 +42,13 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&autov1.ImageUpdateAutomation{}, sameNamespace,
 			builder.WithPredicates(managed, predicate.Or(meaningful, predicate.Funcs{UpdateFunc: automationPushed}))).
 		// A Kustomization's status is the sync signal, so no predicate here.
-		Watches(&kustomizev1.Kustomization{}, handler.EnqueueRequestsFromMapFunc(r.forKustomization)).
-		Complete(r)
+		Watches(&kustomizev1.Kustomization{}, handler.EnqueueRequestsFromMapFunc(r.forKustomization))
+	if r.Helm {
+		// A HelmRelease carries the annotations of the workloads it renders,
+		// and its status is the other half of their sync signal (DSC-9).
+		b = b.Watches(&helmv2.HelmRelease{}, handler.EnqueueRequestsFromMapFunc(r.forHelmRelease))
+	}
+	return b.Complete(r)
 }
 
 // automationPushed reports an update in which an ImageUpdateAutomation's
@@ -70,12 +76,42 @@ func (r *Reconciler) requestsFor(namespaces ...string) []reconcile.Request {
 }
 
 // forKustomization maps a Kustomization to the namespaces of the Deployments
-// it applies.
+// it applies, itself or by way of a HelmRelease.
 func (r *Reconciler) forKustomization(ctx context.Context, o client.Object) []reconcile.Request {
-	var deps appsv1.DeploymentList
-	if err := r.Client.List(ctx, &deps, client.MatchingLabels{
+	applied := client.MatchingLabels{
 		flux.KustomizeNameLabel:      o.GetName(),
 		flux.KustomizeNamespaceLabel: o.GetNamespace(),
+	}
+	var deps appsv1.DeploymentList
+	if err := r.Client.List(ctx, &deps, applied); err != nil {
+		return nil
+	}
+	namespaces := make([]string, 0, len(deps.Items))
+	for i := range deps.Items {
+		namespaces = append(namespaces, deps.Items[i].Namespace)
+	}
+	if r.Helm {
+		var releases helmv2.HelmReleaseList
+		if err := r.Client.List(ctx, &releases, applied); err == nil {
+			for i := range releases.Items {
+				namespaces = append(namespaces, r.renderedBy(ctx, &releases.Items[i])...)
+			}
+		}
+	}
+	return r.requestsFor(namespaces...)
+}
+
+// forHelmRelease maps a HelmRelease to the namespaces of the Deployments its
+// chart renders.
+func (r *Reconciler) forHelmRelease(ctx context.Context, o client.Object) []reconcile.Request {
+	return r.requestsFor(r.renderedBy(ctx, o)...)
+}
+
+func (r *Reconciler) renderedBy(ctx context.Context, release client.Object) []string {
+	var deps appsv1.DeploymentList
+	if err := r.Client.List(ctx, &deps, client.MatchingLabels{
+		flux.HelmNameLabel:      release.GetName(),
+		flux.HelmNamespaceLabel: release.GetNamespace(),
 	}); err != nil {
 		return nil
 	}
@@ -83,5 +119,5 @@ func (r *Reconciler) forKustomization(ctx context.Context, o client.Object) []re
 	for i := range deps.Items {
 		namespaces = append(namespaces, deps.Items[i].Namespace)
 	}
-	return r.requestsFor(namespaces...)
+	return namespaces
 }

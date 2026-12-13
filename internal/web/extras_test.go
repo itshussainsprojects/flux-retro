@@ -609,7 +609,7 @@ func TestSetup(t *testing.T) {
 		}
 		for _, want := range []string{
 			"sees 3 Deployments here and can change none of them",
-			"2 are rendered by a HelmRelease",
+			"2 are rendered by a Helm release that is not a HelmRelease on this cluster",
 			"1 is not applied by a Flux Kustomization",
 			"no repository to check",
 		} {
@@ -620,7 +620,7 @@ func TestSetup(t *testing.T) {
 		if strings.Contains(git.Detail, "nothing to check") {
 			t.Errorf("detail reads as if nothing were there: %s", git.Detail)
 		}
-		if len(git.Fixes) != 2 || !strings.Contains(git.Fixes[0].Intro, "plain manifests") || !strings.Contains(git.Fixes[1].Label, "HelmRelease") {
+		if len(git.Fixes) != 2 || !strings.Contains(git.Fixes[0].Intro, "plain manifests") || !strings.Contains(git.Fixes[1].Label, "Helm release") {
 			t.Errorf("fixes = %+v", git.Fixes)
 		}
 		// The step after it is not reached: it must not say that all is well.

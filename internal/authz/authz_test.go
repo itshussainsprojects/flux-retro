@@ -57,6 +57,26 @@ func TestRBAC(t *testing.T) {
 			t.Errorf("attributes = %+v", ra)
 		}
 	})
+	t.Run("AUTHZ-5 writing a chart's workload asks to patch its HelmRelease", func(t *testing.T) {
+		rec := &recorder{allowed: true}
+		a := &RBAC{Review: rec.review}
+		if !a.CanWriteRelease(ctx, jane, "releases", "podinfo") {
+			t.Fatal("denied")
+		}
+		ra := rec.specs[0].ResourceAttributes
+		if ra.Verb != "patch" || ra.Group != "helm.toolkit.fluxcd.io" || ra.Resource != "helmreleases" ||
+			ra.Namespace != "releases" || ra.Name != "podinfo" {
+			t.Errorf("attributes = %+v", ra)
+		}
+		// Not answered from what was decided for a Deployment of that name.
+		rec.allowed = false
+		if a.CanWrite(ctx, jane, "releases", "podinfo") {
+			t.Fatal("the Deployment was allowed from the HelmRelease's answer")
+		}
+		if !AllowAll.CanWriteRelease(AllowAll{}, ctx, jane, "x", "y") {
+			t.Fatal("AllowAll denied")
+		}
+	})
 	t.Run("AUTHZ-3 decisions are cached for 30 seconds, per user and question", func(t *testing.T) {
 		now := time.Now()
 		rec := &recorder{allowed: true}

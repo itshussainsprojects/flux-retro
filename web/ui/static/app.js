@@ -299,7 +299,7 @@ function deployTable(shown) {
     h(
       "colgroup",
       {},
-      ...[picking && "c-check", "c-workload", "c-image", "c-tag", "c-tag", "c-policy", "c-flag", "c-flag", "c-update"]
+      ...[picking && "c-check", "c-workload", "c-image", "c-tag", "c-tag", "c-policy", "c-flag", "c-auto", "c-update"]
         .filter(Boolean)
         .map((c) => h("col", { class: c })),
     ),
@@ -316,7 +316,7 @@ function deployTable(shown) {
         h("th", {}, "Latest tag"),
         h("th", {}, "Policy"),
         h("th", { class: "flag" }, icon("lock", { label: "Locked" })),
-        h("th", { class: "flag" }, icon("auto", { label: "Automated" })),
+        h("th", { class: "auto" }, "Automate"),
         h("th", { class: "update" }, "Update"),
       ),
     ),
@@ -371,11 +371,12 @@ function workloadRows(w, picking) {
   ];
   const flags = [
     h("td", { class: "flag", rowspan: span }, w.locked ? icon("lock", { label: L.lockNote(w) }) : ""),
-    h("td", { class: "flag", rowspan: span }, w.automated ? icon("auto", { label: "Automated: Flux releases new tags that match the policy" }) : ""),
+    h("td", { class: "auto", rowspan: span }, automateControl(w)),
   ];
 
   const rows = w.containers.map((c, i) => {
     const latest = L.latestCell(w, c, state.setup);
+    const newer = L.newerNote(w, c);
     const fresh = L.tagState(c);
     return h(
       "tr",
@@ -394,6 +395,7 @@ function workloadRows(w, picking) {
         latest.kind === "tag" && tagChip(latest.text, "latest"),
         latest.kind === "note" && h("span", { class: "note", title: latest.title }, latest.text),
         latest.kind === "error" && h("span", { class: "scanfail", title: latest.title }, latest.text),
+        newer && h("div", { class: "newer", title: newer.title }, newer.text),
       ),
       h("td", {}, w.tracked && c.selected && c.policy ? h("span", { class: "policy", title: c.policy }, c.policy) : ""),
       i === 0 && flags,
@@ -411,6 +413,18 @@ function workloadRows(w, picking) {
       },
     },
     rows,
+  );
+}
+
+// automateControl is the row's way to turn automation on (UI-14).
+function automateControl(w) {
+  const cell = L.automateCell(w);
+  if (cell.kind === "none") return "";
+  if (cell.kind === "on") return icon("auto", { label: cell.label });
+  return h(
+    "button",
+    { type: "button", class: "btn", disabled: !cell.enabled, title: cell.title, onclick: () => askAction(cell.action, w) },
+    cell.label,
   );
 }
 
@@ -478,6 +492,7 @@ function renderDrawer() {
           ` · branch ${src.branch}`,
           src.path && ` · ${src.path}`,
           ` · Kustomization ${src.kustomization}`,
+          src.helmRelease && ` · values of HelmRelease ${src.helmRelease}`,
           src.inSync ? " · in sync" : " · not in sync yet",
         )
       : h("p", { class: "source" }, d.block),
@@ -497,7 +512,11 @@ function renderDrawer() {
 function noticeList(w) {
   const notes = L.notices(w);
   if (!notes.length) return "";
-  return h("ul", { class: "notices" }, ...notes.map((n) => h("li", { class: n.level }, n.text)));
+  return h(
+    "ul",
+    { class: "notices" },
+    ...notes.map((n) => h("li", { class: n.level }, n.text, n.link && " ", n.link && h("a", { href: n.link, target: "_blank", rel: "noopener" }, "Flux's guide"))),
+  );
 }
 
 function containerCard(w, c) {

@@ -8,8 +8,14 @@ How a Deployment is traced back to the Git repository that declares it.
   `kustomize.toolkit.fluxcd.io/name` and `kustomize.toolkit.fluxcd.io/namespace`
   labels and the Kustomization they name exists. Otherwise it has no source:
   it can be tracked (scanned) but never written back, with reason `Unmanaged`.
-- **DSC-2** A Deployment carrying `helm.toolkit.fluxcd.io/name` is reported with
-  reason `HelmManaged` and is never written back.
+- **DSC-2** A Deployment carrying `helm.toolkit.fluxcd.io/name` and
+  `helm.toolkit.fluxcd.io/namespace` is *rendered by* the HelmRelease they
+  name. Its source is that HelmRelease's: the Kustomization named by the
+  HelmRelease's own `kustomize.toolkit.fluxcd.io` labels, and from there
+  DSC-3 to DSC-7 as for any workload. The resolved source names the
+  HelmRelease. Where the labels name no HelmRelease that exists, or the
+  cluster does not serve HelmReleases, the reason is `HelmManaged`; where the
+  HelmRelease is not applied by a Kustomization that exists, `Unmanaged`.
 - **DSC-3** The Kustomization's `spec.sourceRef` must be a `GitRepository`
   (namespace defaulting to the Kustomization's). Anything else is reason
   `UnsupportedSource`.
@@ -30,6 +36,11 @@ How a Deployment is traced back to the Git repository that declares it.
 - **DSC-8** *In sync* means the Kustomization's `status.lastAppliedRevision`
   equals the GitRepository's `status.artifact.revision`. The commit SHA of a
   revision is the part after the last `:` (`main@sha1:<sha>`).
+- **DSC-9** For a workload rendered by a HelmRelease, *in sync* also requires
+  that helm-controller has finished with what the Kustomization applied: the
+  HelmRelease's `status.observedGeneration` equals its `metadata.generation`
+  and its `Ready` condition is `True`. Until then the running image may still
+  be the one from before the commit.
 
 ## Generated objects
 
@@ -63,6 +74,13 @@ All generated objects live in the workload's namespace, carry the label
   `alphabetical.order`, and `filterTags` when a filter applies.
 - **FLX-7** It is owned by the Deployment (controller owner reference) so that
   it is garbage-collected with the workload even if flux-retro is gone.
+- **FLX-17** A container whose policy is a semver range other than `*` gets
+  a second `ImagePolicy`, named `<deployment>-<container>.newest`: the same
+  repository, tag filter and owner, with the range `*`. It never gets a
+  marker. It is there so that a version the range does not select can be
+  shown (WEB-3): flux-retro asks no registry itself, Flux does, with whatever
+  credentials the `ImageRepository` has. A policy with no range to look past
+  (`*`, numerical, alphabetical) has no second policy.
 - **FLX-8** An existing `ImagePolicy`, `ImageRepository` or
   `ImageUpdateAutomation` of the desired name that lacks the managed-by label
   belongs to someone else. flux-retro does not modify it and reports
@@ -89,6 +107,16 @@ All generated objects live in the workload's namespace, carry the label
 - **FLX-12** The setter marker for a container is
   `{"$imagepolicy": "<namespace>:<policy name>"}` on a full image reference and
   `{"$imagepolicy": "<namespace>:<policy name>:tag"}` on a tag-only field.
+
+### Workloads rendered by a HelmRelease
+
+- **FLX-16** What is generated for a Deployment that a HelmRelease renders is
+  the Deployment's, as for any other: it lives in the Deployment's namespace,
+  is named after it, is owned by it (FLX-7) and takes registry credentials
+  from its pod spec (FLX-4). The marker is written in the HelmRelease's
+  values (LOC-13) and names that policy, in the Deployment's namespace, in
+  the form the site calls for (FLX-12). A marker Flux has already acted on,
+  so that Git is ahead of what the chart has rolled out, is left as it is.
 
 ### Scan mode
 

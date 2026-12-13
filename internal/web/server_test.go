@@ -79,7 +79,7 @@ type tableAuthz struct{}
 
 func (tableAuthz) CanView(_ context.Context, u auth.User, ns string) bool {
 	switch u.Username {
-	case "jane@example.com":
+	case "jane@example.com", "dana@example.com":
 		return true
 	case "bob@example.com":
 		return ns == "default"
@@ -89,6 +89,11 @@ func (tableAuthz) CanView(_ context.Context, u auth.User, ns string) bool {
 	return false
 }
 func (tableAuthz) CanWrite(_ context.Context, u auth.User, ns, name string) bool {
+	return u.Username == "jane@example.com" || u.Username == "dana@example.com"
+}
+
+// Dana may patch Deployments but no HelmRelease.
+func (tableAuthz) CanWriteRelease(_ context.Context, u auth.User, ns, name string) bool {
 	return u.Username == "jane@example.com"
 }
 

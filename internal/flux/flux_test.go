@@ -7,15 +7,19 @@ import (
 	"text/template"
 	"time"
 
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
 	"github.com/fluxcd/pkg/apis/kustomize"
 	"github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/kingdonb/flux-retro/internal/annotations"
 	"github.com/kingdonb/flux-retro/internal/flux"
@@ -46,6 +50,128 @@ func discover(t *testing.T, d *appsv1.Deployment, objs ...client.Object) flux.So
 		t.Fatal(err)
 	}
 	return src
+}
+
+const releaseManifest = `apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: podinfo
+  namespace: releases
+  annotations:
+    flux-retro.dev/automated: "true"
+spec:
+  targetNamespace: default
+  values:
+    image:
+      repository: ghcr.io/stefanprodan/podinfo
+      tag: 6.5.0
+`
+
+func TestDiscoverThroughHelmRelease(t *testing.T) {
+	release := func(mutate ...func(*helmv2.HelmRelease)) *helmv2.HelmRelease {
+		hr := fluxtest.HelmRelease(t, releaseManifest)
+		for _, m := range mutate {
+			m(hr)
+		}
+		return hr
+	}
+	gr := fluxtest.GitRepository("https://example.com/fleet.git", sha)
+	ks := fluxtest.Kustomization("./releases", sha)
+	d := fluxtest.Rendered(t, release(), manifest)
+	d.Annotations = map[string]string{"flux-retro.dev/automated": "false"}
+
+	t.Run("DSC-2 the source is the HelmRelease's", func(t *testing.T) {
+		src := discover(t, d, release(), gr, ks)
+		if !src.Writable() {
+			t.Fatalf("not writable: %s %s", src.Reason, src.Message)
+		}
+		if src.HelmRelease != (types.NamespacedName{Namespace: "releases", Name: "podinfo"}) {
+			t.Errorf("HelmRelease = %v", src.HelmRelease)
+		}
+		if src.Kustomization != fluxtest.KustomizationKey || src.GitRepository != fluxtest.GitRepositoryKey {
+			t.Errorf("chain = %v -> %v", src.Kustomization, src.GitRepository)
+		}
+		if src.Locate.Path != "./releases" || src.Branch != "main" || !src.InSync {
+			t.Errorf("src = %+v", src)
+		}
+	})
+
+	t.Run("DSC-2 a Deployment that is not rendered names no HelmRelease", func(t *testing.T) {
+		plain := fluxtest.Deployment(t, manifest)
+		if src := discover(t, plain, gr, ks); src.HelmRelease.Name != "" || !src.Writable() {
+			t.Errorf("src = %+v", src)
+		}
+	})
+
+	t.Run("DSC-2 a HelmRelease nothing applies from Git", func(t *testing.T) {
+		byHand := release(func(hr *helmv2.HelmRelease) { hr.Labels = nil })
+		src := discover(t, d, byHand, gr, ks)
+		if src.Reason != flux.ReasonUnmanaged || !strings.Contains(src.Message, "HelmRelease releases/podinfo") {
+			t.Errorf("src = %+v", src)
+		}
+		// Its Kustomization is gone.
+		if src := discover(t, d, release(), gr); src.Reason != flux.ReasonUnmanaged {
+			t.Errorf("missing Kustomization: %+v", src)
+		}
+	})
+
+	t.Run("DSC-2 a cluster that does not serve HelmReleases", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(fluxtest.Scheme()).WithObjects(gr, ks).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*helmv2.HelmRelease); ok {
+						return &apimeta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "helm.toolkit.fluxcd.io", Kind: "HelmRelease"}}
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+		src, err := flux.Discover(context.Background(), c, d)
+		if err != nil || src.Reason != flux.ReasonHelmManaged {
+			t.Fatalf("src = %+v, err = %v", src, err)
+		}
+	})
+
+	t.Run("DSC-3 to DSC-5 apply from the HelmRelease's Kustomization on", func(t *testing.T) {
+		oci := ks.DeepCopy()
+		oci.Spec.SourceRef.Kind = "OCIRepository"
+		if src := discover(t, d, release(), gr, oci); src.Reason != flux.ReasonUnsupportedSource {
+			t.Errorf("src = %+v", src)
+		}
+	})
+
+	t.Run("DSC-9 in sync only once the release has been upgraded", func(t *testing.T) {
+		pending := release(func(hr *helmv2.HelmRelease) { hr.Generation = 2 })
+		if src := discover(t, d, pending, gr, ks); src.InSync || !src.Writable() {
+			t.Errorf("a generation helm-controller has not seen: %+v", src)
+		}
+		failing := release(func(hr *helmv2.HelmRelease) { hr.Status.Conditions[0].Status = "False" })
+		if src := discover(t, d, failing, gr, ks); src.InSync {
+			t.Errorf("not Ready: %+v", src)
+		}
+		behind := ks.DeepCopy()
+		behind.Status.LastAppliedRevision = "main@sha1:older"
+		if src := discover(t, d, release(), gr, behind); src.InSync {
+			t.Errorf("Kustomization behind: %+v", src)
+		}
+	})
+
+	t.Run("DSC-2 what is wanted is read from the HelmRelease, not the rendered Deployment", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(fluxtest.Scheme()).WithObjects(release()).Build()
+		ann, err := flux.Intent(context.Background(), c, d)
+		if err != nil || ann["flux-retro.dev/automated"] != "true" {
+			t.Fatalf("annotations = %v, err = %v", ann, err)
+		}
+		// Without its HelmRelease a rendered Deployment asks for nothing.
+		empty := fake.NewClientBuilder().WithScheme(fluxtest.Scheme()).Build()
+		if ann, err := flux.Intent(context.Background(), empty, d); err != nil || len(ann) != 0 {
+			t.Fatalf("annotations = %v, err = %v", ann, err)
+		}
+		plain := fluxtest.Deployment(t, manifest)
+		plain.Annotations = map[string]string{"k": "v"}
+		if ann, _ := flux.Intent(context.Background(), empty, plain); ann["k"] != "v" {
+			t.Fatalf("annotations = %v", ann)
+		}
+	})
 }
 
 func TestDiscover(t *testing.T) {
@@ -122,11 +248,15 @@ func TestDiscover(t *testing.T) {
 			t.Errorf("missing Kustomization: %+v", src)
 		}
 	})
-	t.Run("DSC-2 Helm-managed", func(t *testing.T) {
+	t.Run("DSC-2 a Helm release that is not a HelmRelease here", func(t *testing.T) {
 		helm := d.DeepCopy()
 		helm.Labels = map[string]string{flux.HelmNameLabel: "podinfo"}
 		if src := discover(t, helm, gr(), ks()); src.Reason != flux.ReasonHelmManaged {
-			t.Errorf("src = %+v", src)
+			t.Errorf("no namespace label: %+v", src)
+		}
+		helm.Labels[flux.HelmNamespaceLabel] = "default"
+		if src := discover(t, helm, gr(), ks()); src.Reason != flux.ReasonHelmManaged || src.Writable() {
+			t.Errorf("no such HelmRelease: %+v", src)
 		}
 	})
 	t.Run("DSC-3 other source kinds", func(t *testing.T) {
@@ -304,6 +434,45 @@ func TestBuilders(t *testing.T) {
 			t.Fatalf("alphabetical = %+v", p.Spec)
 		}
 	})
+	t.Run("FLX-17 a second policy looks past a semver range", func(t *testing.T) {
+		d := fluxtest.Deployment(t, manifest)
+		ranged := annotations.Policy{SemVer: "^6.0.0", Filter: "^v?(?P<v>.*)$", Extract: "$v"}
+		own := b.ImagePolicy(d, "app", "podinfo", ranged)
+		past := b.NewestPolicy(d, "app", "podinfo", ranged)
+		if past == nil {
+			t.Fatal("no second policy")
+		}
+		if past.Name != "podinfo-app.newest" || past.Name != flux.NewestPolicyName("podinfo", "app") || past.Namespace != own.Namespace {
+			t.Errorf("name = %s/%s", past.Namespace, past.Name)
+		}
+		if past.Spec.Policy.SemVer == nil || past.Spec.Policy.SemVer.Range != "*" {
+			t.Errorf("policy = %+v", past.Spec.Policy)
+		}
+		if past.Spec.ImageRepositoryRef != own.Spec.ImageRepositoryRef || past.Spec.FilterTags == nil ||
+			*past.Spec.FilterTags != *own.Spec.FilterTags {
+			t.Errorf("repository %v, filter %+v", past.Spec.ImageRepositoryRef, past.Spec.FilterTags)
+		}
+		if len(past.OwnerReferences) != 1 || past.OwnerReferences[0].UID != d.UID || !flux.IsManaged(past.Labels) {
+			t.Errorf("owner %+v, labels %v", past.OwnerReferences, past.Labels)
+		}
+		if own.Spec.Policy.SemVer.Range != "^6.0.0" {
+			t.Errorf("the container's own policy was changed: %+v", own.Spec.Policy)
+		}
+		for name, p := range map[string]annotations.Policy{
+			"every version": {SemVer: "*"},
+			"spaced":        {SemVer: " * "},
+			"numerical":     {Numerical: "asc"},
+			"alphabetical":  {Alphabetical: "asc"},
+		} {
+			if b.NewestPolicy(d, "app", "podinfo", p) != nil {
+				t.Errorf("%s: a second policy with nothing to look past", name)
+			}
+		}
+		if long := flux.NewestPolicyName(strings.Repeat("d", 250), "app"); len(long) > 253 || !strings.HasSuffix(long, ".newest") {
+			t.Errorf("long name = %d characters: %s", len(long), long)
+		}
+	})
+
 	t.Run("FLX-9 FLX-10 FLX-11 ImageUpdateAutomation", func(t *testing.T) {
 		src := flux.Source{GitRepository: fluxtest.GitRepositoryKey, Branch: "main"}
 		a := b.Automation("default", src)

@@ -79,6 +79,8 @@ func TestDetectAPIs(t *testing.T) {
 		{"only one image controller", with(core, "image.toolkit.fluxcd.io/v1", "ImageRepository", "ImagePolicy"), flux.APIs{Flux: true, ImagesOld: true}},
 		{"image APIs older than v1", with(core, "image.toolkit.fluxcd.io/v1beta2", imageKinds...), flux.APIs{Flux: true, ImagesOld: true}},
 		{"flux-operator", with(core, "fluxcd.controlplane.io/v1", "FluxInstance"), flux.APIs{Flux: true, Operator: true}},
+		{"helm-controller", with(core, "helm.toolkit.fluxcd.io/v2", "HelmRelease"), flux.APIs{Flux: true, Helm: true}},
+		{"HelmReleases older than v2", with(core, "helm.toolkit.fluxcd.io/v2beta2", "HelmRelease"), flux.APIs{Flux: true}},
 		{"source-controller only", map[string][]string{"source.toolkit.fluxcd.io/v1": {"GitRepository"}}, flux.APIs{}},
 	}
 	for _, tc := range cases {

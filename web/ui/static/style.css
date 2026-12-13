@@ -170,6 +170,8 @@ button.btn[aria-pressed="true"] { background: var(--accent); color: var(--accent
 button.ghost { background: none; color: var(--ink-2); border-color: var(--line-strong); }
 button.link { background: none; border: 0; padding: 0; color: var(--link); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
 button:disabled { opacity: 0.45; cursor: not-allowed; }
+/* The main action stays recognisable when there is nothing for it to do. */
+button.primary:disabled { opacity: 0.6; }
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent-soft); outline-offset: 2px; }
 
 /* ---- call to action ---- */
@@ -254,13 +256,14 @@ select {
 
 .card { background: var(--surface); border-radius: 3px; box-shadow: var(--shadow); overflow-x: auto; }
 
-table { width: 100%; border-collapse: collapse; table-layout: fixed; min-width: 62rem; }
+table { width: 100%; border-collapse: collapse; table-layout: fixed; min-width: 68rem; }
 col.c-check { width: 2.6rem; }
-col.c-workload { width: 26%; }
-col.c-image { width: 21%; }
-col.c-tag { width: 13%; }
-col.c-policy { width: 13%; }
+col.c-workload { width: 25%; }
+col.c-image { width: 20%; }
+col.c-tag { width: 12%; }
+col.c-policy { width: 12%; }
 col.c-flag { width: 2.4rem; }
+col.c-auto { width: 8rem; }
 col.c-update { width: 8.5rem; }
 
 th {
@@ -273,6 +276,8 @@ th {
   white-space: nowrap;
 }
 th.flag, td.flag { text-align: center; padding-left: 0; padding-right: 0; color: var(--ink); }
+th.auto, td.auto { text-align: center; color: var(--ink); padding-left: 0.3rem; padding-right: 0.3rem; text-overflow: clip; }
+td.auto .icon { color: var(--ink); }
 th.update, td.update { text-align: right; padding-right: 1.1rem; }
 td { padding: 0.62rem 0.7rem; vertical-align: middle; border-bottom: 1px solid var(--line); overflow: hidden; text-overflow: ellipsis; }
 td.check, th.check { padding-left: 1rem; padding-right: 0; }
@@ -312,6 +317,7 @@ tbody.workload.open tr td.lead { box-shadow: inset 3px 0 0 var(--accent); }
 .tag.behind { background: var(--warn-bg); color: var(--warn-ink); }
 .notag, .note { color: var(--muted); font-style: italic; font-size: 0.9rem; }
 .scanfail { color: var(--bad); font-size: 0.9rem; }
+.newer { margin-top: 0.25rem; color: var(--warn-ink); font-size: 0.85rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .policy { font-family: var(--mono); font-size: 0.8rem; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
 .flag .icon { color: var(--ink); }
 .flag .icon.dim { color: var(--line-strong); }

@@ -1,7 +1,8 @@
 # flux-retro specification
 
 flux-retro brings back the Flux v1 + Weave Cloud workflow on top of Flux v2:
-annotate a Deployment (or tick a checkbox in a web UI) and the image automation
+annotate a Deployment, or the HelmRelease that renders it (or tick a checkbox
+in a web UI), and the image automation
 machinery — `ImageRepository`, `ImagePolicy`, `ImageUpdateAutomation`, and the
 `# {"$imagepolicy": ...}` setter marker in Git — is produced for you.
 
@@ -67,7 +68,8 @@ the marker.
 ## Non-goals (for now)
 
 - Workloads other than `apps/v1` `Deployment`.
-- Workloads rendered by `HelmRelease` (tags live in chart values).
+- Chart versions of a `HelmRelease`, and image tags that its values do not
+  name (the chart's defaults, `valuesFrom`).
 - Sources other than `GitRepository` with a branch ref (OCI, Bucket, tags).
 - Pull-request write-back; commits go straight to the tracked branch.
 - Git commit signing, GitHub App and cloud-provider Git authentication.

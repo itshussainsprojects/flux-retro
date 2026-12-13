@@ -78,6 +78,8 @@ type Reconciler struct {
 	Writer    *gitops.Writer
 	Status    *status.Store
 	Events    EventSink
+	// Helm says the cluster serves HelmReleases, so they can be watched.
+	Helm bool
 
 	mu sync.Mutex
 	// fetched remembers, per ImageUpdateAutomation, the pushed commit that
@@ -148,7 +150,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	var workloads []*workload
 	for i := range deps.Items {
 		if d := &deps.Items[i]; d.DeletionTimestamp == nil {
-			workloads = append(workloads, r.desire(p, d))
+			w, err := r.desire(ctx, p, d)
+			if err != nil {
+				return reconcile.Result{}, err
+			}
+			workloads = append(workloads, w)
 		}
 	}
 
@@ -204,8 +210,10 @@ func (r *Reconciler) load(ctx context.Context, p *pass) error {
 	return nil
 }
 
-// desire computes the objects one Deployment calls for.
-func (r *Reconciler) desire(p *pass, d *appsv1.Deployment) *workload {
+// desire computes the objects one Deployment calls for. What is wanted is
+// read from the Deployment's annotations, or from those of the HelmRelease
+// that renders it. The returned error is for cluster API failures only.
+func (r *Reconciler) desire(ctx context.Context, p *pass, d *appsv1.Deployment) (*workload, error) {
 	w := &workload{d: d, images: map[string]string{}}
 	var regular, init []string
 	for _, c := range d.Spec.Template.Spec.Containers {
@@ -217,7 +225,11 @@ func (r *Reconciler) desire(p *pass, d *appsv1.Deployment) *workload {
 		w.images[c.Name] = c.Image
 	}
 
-	intent, err := r.Builder.Annotations.Parse(d.Annotations)
+	wanted, err := flux.Intent(ctx, r.Client, d)
+	if err != nil {
+		return nil, err
+	}
+	intent, err := r.Builder.Annotations.Parse(wanted)
 	var selected []string
 	if err == nil {
 		selected, err = intent.Select(regular, init)
@@ -231,7 +243,7 @@ func (r *Reconciler) desire(p *pass, d *appsv1.Deployment) *workload {
 				p.keep[name] = true
 			}
 		}
-		return w
+		return w, nil
 	}
 	switch {
 	case intent.Tracked:
@@ -239,7 +251,7 @@ func (r *Reconciler) desire(p *pass, d *appsv1.Deployment) *workload {
 	case r.Config.ScanAll:
 		selected = regular
 	default:
-		return w
+		return w, nil
 	}
 
 	auth := flux.RegistryAuthFor(d)
@@ -260,9 +272,13 @@ func (r *Reconciler) desire(p *pass, d *appsv1.Deployment) *workload {
 		pol := r.Builder.ImagePolicy(d, c, repo.Name, policy)
 		p.wantPolicies[pol.Name] = pol
 		p.policyOwner[pol.Name] = w
+		if newest := r.Builder.NewestPolicy(d, c, repo.Name, policy); newest != nil {
+			p.wantPolicies[newest.Name] = newest
+			p.policyOwner[newest.Name] = w
+		}
 		w.selected = append(w.selected, c)
 	}
-	return w
+	return w, nil
 }
 
 // applyObjects creates or updates ImageRepositories and ImagePolicies,
@@ -396,7 +412,11 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		return nil
 	}
 	if !src.InSync {
-		w.report.Wait(ReasonWaitingForSync, fmt.Sprintf("Kustomization %s has not yet applied %s", src.Kustomization, orUnknown(src.Revision)))
+		waitingOn := fmt.Sprintf("Kustomization %s has not yet applied %s", src.Kustomization, orUnknown(src.Revision))
+		if src.HelmRelease.Name != "" && src.AppliedSHA == src.SHA {
+			waitingOn = fmt.Sprintf("HelmRelease %s has not yet finished upgrading to %s", src.HelmRelease, orUnknown(src.Revision))
+		}
+		w.report.Wait(ReasonWaitingForSync, waitingOn)
 		p.waiting = true
 		return nil
 	}
@@ -408,7 +428,7 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		return nil
 	}
 
-	target := gitops.Target{Repo: src.RepoRef(), Creds: creds, Source: src.Locate, Namespace: w.d.Namespace, Name: w.d.Name}
+	target := src.Target(creds, w.d)
 	edit := gitops.Edit{Markers: changes, LiveImages: map[string]string{}}
 	for _, ch := range changes {
 		if ch.Present {

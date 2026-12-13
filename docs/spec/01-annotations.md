@@ -83,3 +83,12 @@ Enabled with `--legacy-annotations`.
   it) and, when a reason is given, `P/locked_msg`; without a reason an
   existing `P/locked_msg` is removed. Unlocking removes all three. The user
   and message are informational and never interpreted.
+
+## Workloads rendered by a HelmRelease
+
+- **ANN-18** For a Deployment that a HelmRelease renders (DSC-2) the
+  annotations are the HelmRelease's: read from the HelmRelease in the
+  cluster and written to its document in Git. Annotations on the rendered
+  Deployment are the chart's, are lost at the next upgrade, and are never
+  read. They hold for every Deployment the release renders, and a container
+  name in them selects that container in each.

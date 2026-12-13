@@ -457,7 +457,7 @@ func (s *Server) stepGit(ctx context.Context, apis APIs, list []Workload) SetupS
 func nothingToPush(list []Workload) (detail string, fixes []Fix) {
 	manageable := Fix{
 		Label: "Add a workload flux-retro can manage",
-		Intro: "flux-retro changes Deployments that a Flux Kustomization applies from plain manifests on a branch of a GitRepository. Keep one that way, for instance under a path one of your Kustomizations already applies, and this step goes on to check that repository's credentials.",
+		Intro: "flux-retro changes Deployments that a Flux Kustomization applies from a branch of a GitRepository: from plain manifests, or through a HelmRelease whose values name the image. Keep one that way, for instance under a path one of your Kustomizations already applies, and this step goes on to check that repository's credentials.",
 	}
 	if len(list) == 0 {
 		return "No Deployment is visible to you yet, so there is nothing to check.", []Fix{manageable}
@@ -475,7 +475,7 @@ func nothingToPush(list []Workload) (detail string, fixes []Fix) {
 	}
 	var why []string
 	if helm > 0 {
-		why = append(why, count(helm, "is", "are")+" rendered by a HelmRelease")
+		why = append(why, count(helm, "is", "are")+" rendered by a Helm release that is not a HelmRelease on this cluster")
 	}
 	if unmanaged > 0 {
 		why = append(why, count(unmanaged, "is", "are")+" not applied by a Flux Kustomization")
@@ -488,8 +488,8 @@ func nothingToPush(list []Workload) (detail string, fixes []Fix) {
 	fixes = []Fix{manageable}
 	if helm > 0 {
 		fixes = append(fixes, Fix{
-			Label: "Workloads from a HelmRelease",
-			Intro: "Their image tags are chart values, which flux-retro does not edit. They stay on the Deploy page, read-only. Flux can still update them without flux-retro: write the ImageRepository and ImagePolicy yourself and put the policy's marker on the tag in the HelmRelease's values.",
+			Label: "Workloads from a Helm release",
+			Intro: "flux-retro changes a chart's image tag in the values of its HelmRelease, and for that the HelmRelease has to be on this cluster, applied by a Flux Kustomization from Git. These Deployments carry helm-controller's labels, but the HelmRelease they name is not here. They stay on the Deploy page, read-only.",
 		})
 	}
 	return detail, fixes

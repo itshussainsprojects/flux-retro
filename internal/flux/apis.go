@@ -15,6 +15,7 @@ type APIs struct {
 	Images    bool // the three image kinds at image.toolkit.fluxcd.io/v1
 	ImagesOld bool // image kinds are served, but only at an older version
 	Operator  bool // flux-operator's FluxInstance
+	Helm      bool // helm-controller's HelmRelease
 }
 
 // Complete reports whether the controller can run.
@@ -32,6 +33,7 @@ const (
 	imageGroup            = "image.toolkit.fluxcd.io"
 	imageGroupVersion     = imageGroup + "/v1"
 	operatorGroup         = "fluxcd.controlplane.io"
+	helmGroupVersion      = "helm.toolkit.fluxcd.io/v2"
 )
 
 // DetectAPIs asks the API server which Flux kinds it serves. An error means
@@ -68,6 +70,10 @@ func DetectAPIs(d ServerResources) (APIs, error) {
 	}
 	out.Flux = source && kustomize
 	if out.Images, err = serves(imageGroupVersion, "ImageRepository", "ImagePolicy", "ImageUpdateAutomation"); err != nil {
+		return out, err
+	}
+
+	if out.Helm, err = serves(helmGroupVersion, "HelmRelease"); err != nil {
 		return out, err
 	}
 

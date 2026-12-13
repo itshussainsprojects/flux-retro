@@ -42,6 +42,10 @@ import {
   validTag,
   workloadId,
   workloadKinds,
+  automateCell,
+  credentialsNote,
+  FLUX_IMAGE_GUIDE,
+  newerNote,
 } from "./static/logic.js";
 
 function workload(over = {}) {
@@ -227,6 +231,73 @@ test("UI-10 only a row with an update that can be released by hand gets a checkb
   assert.equal(canPick(workload({ automated: true })), false);
 });
 
+test("UI-14 Automate is a button on the row until the workload is automated", () => {
+  const off = automateCell(workload({ tracked: false }));
+  assert.deepEqual([off.kind, off.label, off.action, off.enabled], ["button", "Automate", "automate", true]);
+  // Tracked and not automated is offered it too.
+  assert.equal(automateCell(workload({ tracked: true, automated: false })).kind, "button");
+
+  // On: the mark, not a button. Stopping is in the detail.
+  const on = automateCell(workload({ automated: true }));
+  assert.equal(on.kind, "on");
+  assert.match(on.label, /Automated/);
+
+  // Disabled, with the reason, where the user may not or it cannot work now.
+  const readOnly = automateCell(workload({ canWrite: false }));
+  assert.deepEqual([readOnly.kind, readOnly.enabled], ["button", false]);
+  assert.match(readOnly.title, /Read-only/);
+  const busy = automateCell(workload({ pending: { action: "update", commit: "abc" } }));
+  assert.equal(busy.enabled, false);
+  assert.match(busy.title, /waiting for Flux/);
+
+  // Nothing at all where it can never work.
+  assert.equal(automateCell(workload({ source: { writable: false, reason: "Unmanaged" } })).kind, "none");
+});
+
+test("UI-15 a later version than the policy selects is hinted at, naming the policy", () => {
+  const held = { name: "app", image: "ghcr.io/x/podinfo", tag: "6.7.1", latest: "6.7.1", newest: "7.0.0", selected: true, policy: "semver:^6.0.0", status: "up-to-date" };
+  const note = newerNote(workload({ containers: [held] }), held);
+  assert.equal(note.tag, "7.0.0");
+  assert.match(note.text, /7\.0\.0/);
+  assert.match(note.title, /semver:\^6\.0\.0/);
+  // An automated workload is held back just the same.
+  assert.ok(newerNote(workload({ automated: true, containers: [held] }), held));
+
+  assert.equal(newerNote(workload({ containers: [{ ...held, newest: "" }] }), { ...held, newest: "" }), null);
+  assert.equal(newerNote(workload({ tracked: false, containers: [held] }), held), null);
+  assert.equal(newerNote(workload({ containers: [{ ...held, selected: false }] }), { ...held, selected: false }), null);
+});
+
+test("UI-16 an image that needs credentials says so, says what to do, and is not offered automation", () => {
+  const priv = { name: "app", image: "registry.example.com/team/api", tag: "1", selected: true, status: "error", message: "401 Unauthorized", needsCredentials: true };
+  const w = workload({ automated: false, containers: [priv] });
+
+  const cell = latestCell(w, priv);
+  assert.deepEqual([cell.kind, cell.text], ["error", "Needs credentials"]);
+  assert.match(cell.title, /public images/);
+
+  const [n] = notices(w);
+  assert.equal(n.link, FLUX_IMAGE_GUIDE);
+  assert.match(n.text, /registry\.example\.com\/team\/api/);
+  assert.match(n.text, /ImageRepository/);
+  assert.equal(n.text.includes("401"), false);
+  assert.equal(credentialsNote(priv), n.text.replace(/^app: /, ""));
+
+  const auto = automateCell(w);
+  assert.deepEqual([auto.kind, auto.enabled], ["button", false]);
+  assert.match(auto.title, /without credentials/);
+  assert.equal(detailView(w).actions.automate.enabled, false);
+  // Tracking and locking stay possible, and so does stopping.
+  assert.equal(detailView(w).actions.track.enabled, true);
+  assert.equal(controls(workload({ automated: true, containers: [priv] })).automate.enabled, true);
+
+  // Any other scan failure reads as before.
+  const down = { ...priv, needsCredentials: false, message: "no such host" };
+  assert.equal(latestCell(workload({ containers: [down] }), down).text, "Scan failed");
+  assert.equal(notices(workload({ containers: [down] }))[0].link, undefined);
+  assert.equal(automateCell(workload({ automated: false, containers: [down] })).enabled, true);
+});
+
 test("UI-3 update is unavailable for automated and for locked workloads, and says why", () => {
   const auto = workload({ automated: true, containers: [{ name: "app", image: "x", tag: "1", latest: "2", selected: true, status: "automated" }] });
   assert.equal(controls(auto).update.app.enabled, false);
@@ -326,7 +397,7 @@ test("UI-6 the policy is sent only when the user edited it", () => {
 test("UI-7 the detail shows the source, the controls and each container's releases", () => {
   const d = detailView(workload());
   assert.equal(d.id.text, "default:deployment/podinfo");
-  assert.deepEqual(d.source, { repository: "github.com/acme/fleet", branch: "main", path: "./apps", kustomization: "flux-system/apps", inSync: true });
+  assert.deepEqual(d.source, { repository: "github.com/acme/fleet", branch: "main", path: "./apps", kustomization: "flux-system/apps", helmRelease: "", inSync: true });
   assert.equal(d.block, "");
   assert.deepEqual(
     [d.actions.automate, d.actions.lock, d.actions.track].map((a) => [a.label, a.action, a.enabled]),
@@ -359,6 +430,12 @@ test("UI-7 the detail's controls follow the workload's state", () => {
   assert.equal(helm.source, null);
   assert.match(helm.block, /HelmRelease/);
   assert.equal(helm.actions.automate.enabled, false);
+
+  // A chart's workload that can be changed says whose values hold its tag.
+  const chart = detailView(workload({ source: { writable: true, url: "https://example.com/fleet.git", branch: "main", kustomization: "flux-system/apps", helmRelease: "releases/podinfo" } }));
+  assert.equal(chart.source.helmRelease, "releases/podinfo");
+  assert.equal(chart.actions.automate.enabled, true);
+  assert.equal(detailView(workload({})).source.helmRelease, "");
 });
 
 test("UI-7 the detail lists the workload's own history only", () => {

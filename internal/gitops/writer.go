@@ -23,6 +23,29 @@ type Target struct {
 	Source    locate.Source
 	Namespace string
 	Name      string
+	// Release is set when a chart renders the workload: Git declares the
+	// HelmRelease, not the Deployment (LOC-12). Markers still name policies
+	// in the workload's namespace.
+	Release *Release
+}
+
+// Release is the HelmRelease that renders a workload.
+type Release struct {
+	Namespace string
+	Name      string
+	// Images is what each container of the workload is running. A tag in
+	// chart values is found by it (LOC-13).
+	Images map[string]string
+}
+
+// workload is what the locator is asked to find for the target.
+func (t Target) workload() locate.Workload {
+	if t.Release == nil {
+		return locate.Workload{Namespace: t.Namespace, Name: t.Name}
+	}
+	return locate.Workload{
+		Kind: locate.KindHelmRelease, Namespace: t.Release.Namespace, Name: t.Release.Name, Images: t.Release.Images,
+	}
 }
 
 // MarkerChange asks for a container's setter marker to be present or absent.
@@ -180,7 +203,7 @@ func MarkerRef(namespace, policy string, tagOnly bool) string {
 // plan computes every file edit for e and buffers the results in tree. It
 // buffers nothing unless the whole edit is possible.
 func (w *Writer) plan(tree *Tree, t Target, e Edit) []Problem {
-	wl := locate.Workload{Namespace: t.Namespace, Name: t.Name}
+	wl := t.workload()
 	seen := map[string]bool{}
 	want := func(c string) {
 		if !seen[c] {

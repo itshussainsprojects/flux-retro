@@ -7,7 +7,7 @@ clones, commits and pushes.
 ## Locator
 
 Input: a read-only view of the repository tree, the resolved source (DSC-7) and
-a workload (namespace, name, container names). Output: the manifest document
+a workload (kind, namespace, name, container names). Output: the manifest document
 that declares the workload and, per container, the *site* that decides its tag.
 
 The locator follows the same graph kustomize-controller builds; it does not
@@ -52,6 +52,45 @@ grep the repository.
 - **LOC-11** The walk is bounded: it never revisits a directory on the current
   path (cycles), never descends more than 32 levels, and never follows a
   symbolic link out of the repository.
+
+### Workloads rendered by a HelmRelease
+
+The tag of a container that a chart renders is decided in the HelmRelease's
+values. The locator is then given the HelmRelease as the workload (DSC-2),
+and for each container the image it is running.
+
+- **LOC-12** The document to find is the `HelmRelease` of the
+  `helm.toolkit.fluxcd.io` group, in any version, matched by the HelmRelease's
+  name and namespace as LOC-4 and LOC-5 match a Deployment. Its annotations
+  are the ones reported for the workload.
+- **LOC-13** A container's site is found in the document's `spec.values` by
+  the image the container runs, never by the container's name. Mappings and
+  sequences are searched at any depth for either of:
+  - a mapping with a scalar `repository` and a scalar `tag`, whose
+    `repository` (joined to `registry` with a `/` when the mapping has one)
+    equals the running image name. A mapping without `registry` also matches
+    when the running image name ends with `/` and its `repository`, for charts
+    that put a registry in front. The site is the `tag` scalar, a tag-only
+    site.
+  - a scalar under a key `image` that holds `name:tag` with the running image
+    name. The site is that scalar.
+- **LOC-14** Exactly one place must match. More than one is `AmbiguousValues`
+  and names the places. None is `ValuesImageNotFound`: the chart's defaults,
+  or values from somewhere else (`spec.valuesFrom`), decide the image, and
+  the message says how to hand it over: write the repository and the running
+  tag into `spec.values`. A mapping that names the image and has no tag, or
+  an empty one, is `ValuesTagUnset`.
+- **LOC-15** Refused per container, as LOC-9 refuses for a manifest: a tag
+  containing `${` (`Substituted`); a tag or image pinned by digest, in the
+  value or in a `digest` key beside it (`DigestPinned`); a kustomize `images`
+  entry for the image in the HelmRelease's `spec.postRenderers`
+  (`PostRendered`); a patch on the way out, of any kind, that sets something
+  under the HelmRelease's `spec.values` (`UnsupportedPatch`). Kustomize
+  `images` entries and the Flux Kustomization's `spec.images` do not reach
+  into values and are ignored.
+- **LOC-16** The site reports the running image name and the tag the values
+  hold (LOC-10), so a tag that Git and the cluster disagree on is caught by
+  the same comparison as for a manifest (CTL-4).
 
 ## Editor
 

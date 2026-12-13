@@ -108,23 +108,65 @@ spec:
   → GitRepository. From the HelmRelease onward this is the chain that exists
   today (DSC-1, DSC-3 to DSC-7).
 - **Which line.** In the HelmRelease's document in Git, find the place in
-  `spec.values` that decides the running container's image: a mapping whose
-  `repository` (with `registry`, where a chart splits it) is the container's
-  image name and whose `tag` is the running tag, or a single `image:
-  name:tag` string. Exactly one place must match. None, or more than one, is a
-  refusal with a reason, as for manifests today.
+  `spec.values` that names the image the container is running: a mapping
+  with `repository` (and `registry`, where a chart splits it) and `tag`, or a
+  single `image: name:tag` string. The container's name plays no part.
+  Exactly one place must match. None, or more than one, is a refusal with a
+  reason, as for manifests today.
 - **Annotations** go on the HelmRelease. It is the object in Git; the
   Deployment is rendered and anything written on it is lost at the next
   upgrade. The dashboard keeps showing the Deployment and reads the
-  annotations of the HelmRelease that owns it.
-- **Generated objects** live in the HelmRelease's namespace and are owned by
-  the HelmRelease.
+  annotations of the HelmRelease that renders it.
+- **Generated objects** stay the Deployment's: in its namespace, named after
+  it, owned by it, with its pull credentials. (An earlier draft put them
+  with the HelmRelease. A HelmRelease often lives in another namespace than
+  what it renders, and the pull secret is only where the pods are.) The
+  marker in the values names that policy.
 - **In sync** means the Kustomization has applied the commit *and* the
   HelmRelease has finished the upgrade it caused.
-- **Refused in the first cut:** a tag that comes from `valuesFrom` (it is in
-  a ConfigMap or Secret, not in this document), a tag that is not in the
-  values at all (the chart's default), and a release with `postRenderers`
-  that set images.
+- **Who may change it:** someone allowed to patch the Deployment *and* the
+  HelmRelease, since the HelmRelease is what changes.
+- **Refused in the first cut:** an image the values do not name. That covers
+  a tag from `valuesFrom` (it is in a ConfigMap or Secret, not in this
+  document), a chart's default, and values that hold only `tag:` with no
+  `repository`: a tag alone does not say which image it is for. The refusal
+  says how to hand the image over (write `repository` and the running `tag`
+  into the values; inline values win over the rest). Also refused: a
+  `postRenderers` entry that sets the image, a digest pin, and an overlay
+  patch that sets anything under `spec.values`.
+
+**Where A stands.** Written and tested on the branch `helm-releases`:
+discovery through the HelmRelease, the values search, the marker and tag
+edits, the controller, the API and its permission check, the ClusterRole.
+Not done: it has not run on a cluster; the demo and the kind end-to-end run
+have no HelmRelease yet; the README and the install guide still describe
+0.0.2, where such workloads are read-only; and three known rough edges:
+
+1. Two Deployments of one release that run the same image share one values
+   line. The first by name gets the marker and both are updated by it, but
+   the second is reported as `ForeignMarker`, which reads as someone else's
+   automation. It needs its own wording.
+2. Overlay patches of values are refused outright. A repository that keeps
+   a base HelmRelease and patches the tag per cluster cannot be automated
+   yet; the site should move to the patch file, as it does for a Deployment.
+3. A release whose upgrade failed and rolled back never reads as in sync, so
+   flux-retro waits and will not write the tag that would fix it.
+
+**Also in 0.1.0, in the dashboard.**
+
+- *Automate on the row.* Every workload that can be automated has an
+  "Automate" button in the table, like "Update". It used to be in the detail
+  panel only.
+- *A version the policy does not select.* With `semver:^6.0.0` and 7.0.0
+  published, the row now says so. flux-retro asks no registry: it keeps a
+  second `ImagePolicy` on the same `ImageRepository` with the range `*`, and
+  Flux reports the newest version with the credentials it already has.
+- *Images that need credentials.* flux-retro sets up scanning for public
+  images. It passes on the Deployment's first `imagePullSecret`, as it
+  always has, and goes no further: no workload identity, no secret named by
+  annotation. Where Flux is refused, the row says "Needs credentials", the
+  notice says to write the `ImageRepository`, `ImagePolicy` and marker with
+  Flux itself and links to Flux's guide, and "Automate" is disabled.
 
 ### B. Chart versions, where the chart comes from an OCIRepository
 
@@ -167,8 +209,9 @@ spec:
 
 ### Open questions
 
-1. A chart whose values name the image in a shape not listed above. Offer a
-   per-release annotation naming the values path, or refuse?
+1. A chart whose values name the image in a shape not listed above, or name
+   only a tag. Offer a per-release annotation naming the values path, or
+   keep refusing and ask for `repository` to be written out?
 2. Something else already bumps the line (Renovate proposes chart pins on the
    test cluster; hand-written `ImagePolicy` objects follow some images).
    flux-retro must notice an existing marker or policy and leave it, as FLX-8
@@ -217,6 +260,31 @@ OIDC sign-in flux-retro already has, against a Pocket ID issuer.
   SubjectAccessReview. The guide shows the RoleBindings for a Pocket ID group.
 - **Before it is released:** two people in different groups sign in on the
   cluster and see different namespaces, and signing out ends the session.
+
+**Say what this project is, and show the way out of it.** With sign-in and TLS
+flux-retro becomes something a person could put in front of a team, so 0.2.0,
+and not a release before it, is where the project states its purpose plainly.
+
+- **A prominent label**, at the top of the README and in the dashboard:
+  flux-retro is vibe coded, a theatrical prop, training wheels. It is not
+  offered as a product to depend on. People may use it and will get
+  best-effort help; nobody should plan around it being maintained.
+- **The point it makes.** Image update automation already ships inside Flux.
+  It is three objects (`ImageRepository`, `ImagePolicy`,
+  `ImageUpdateAutomation`), a marker on one line of YAML, and a deploy key
+  that may write. That is like riding a bike. The dashboard lets someone see
+  that it is useful before they know how it works; no dashboard at all is
+  better, and the project exists to get people to open the box they already
+  have and read Flux's documentation, where there is a good deal more than
+  image automation.
+- **A thin guide: doing it without flux-retro.** For readers who will not
+  install this on their cluster. For each thing the dashboard does (track,
+  automate, lock, release a tag) it shows the objects and the line flux-retro
+  would have written, short enough to copy, and links to the Flux image
+  update guide for everything else. It does not restate those docs.
+- **Leaving.** The guide ends with how to remove flux-retro and keep the
+  automation: the objects and markers it made are plain Flux and go on
+  working without it.
 
 ## Not scheduled
 

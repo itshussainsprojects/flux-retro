@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
 	autov1 "github.com/fluxcd/image-automation-controller/api/v1"
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
@@ -149,6 +150,7 @@ func run(o options) error {
 	utilruntime.Must(kustomizev1.AddToScheme(scheme))
 	utilruntime.Must(imagev1.AddToScheme(scheme))
 	utilruntime.Must(autov1.AddToScheme(scheme))
+	utilruntime.Must(helmv2.AddToScheme(scheme))
 
 	restConfig := ctrl.GetConfigOrDie()
 	disco, err := discovery.NewDiscoveryClientForConfig(restConfig)
@@ -204,6 +206,7 @@ func run(o options) error {
 	defer stop()
 	controllerRunning := apis.Complete()
 	if controllerRunning {
+		reconciler.Helm = apis.Helm
 		if err := reconciler.SetupWithManager(mgr); err != nil {
 			return err
 		}

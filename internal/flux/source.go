@@ -9,11 +9,14 @@ import (
 	"strings"
 	"time"
 
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	"github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -26,6 +29,7 @@ const (
 	KustomizeNameLabel      = "kustomize.toolkit.fluxcd.io/name"
 	KustomizeNamespaceLabel = "kustomize.toolkit.fluxcd.io/namespace"
 	HelmNameLabel           = "helm.toolkit.fluxcd.io/name"
+	HelmNamespaceLabel      = "helm.toolkit.fluxcd.io/namespace"
 
 	reconcileRequestAnnotation = "reconcile.fluxcd.io/requestedAt"
 )
@@ -45,6 +49,9 @@ type Source struct {
 	Reason  string
 	Message string
 
+	// HelmRelease is set when a chart renders the workload: the HelmRelease
+	// is then what Git declares, and what the Kustomization applies (DSC-2).
+	HelmRelease   types.NamespacedName
 	Kustomization types.NamespacedName
 	GitRepository types.NamespacedName
 	URL           string
@@ -65,24 +72,94 @@ func (s Source) Writable() bool { return s.Reason == "" }
 // RepoRef is the branch flux-retro commits to.
 func (s Source) RepoRef() gitops.RepoRef { return gitops.RepoRef{URL: s.URL, Branch: s.Branch} }
 
+// Target is what the Git writer needs to find the Deployment's tags in this
+// source: the Deployment itself, or the HelmRelease that renders it together
+// with the images its containers run (LOC-12, LOC-13).
+func (s Source) Target(creds gitops.Credentials, d *appsv1.Deployment) gitops.Target {
+	t := gitops.Target{Repo: s.RepoRef(), Creds: creds, Source: s.Locate, Namespace: d.Namespace, Name: d.Name}
+	if s.HelmRelease.Name != "" {
+		rel := &gitops.Release{Namespace: s.HelmRelease.Namespace, Name: s.HelmRelease.Name, Images: map[string]string{}}
+		for _, list := range [][]corev1.Container{d.Spec.Template.Spec.Containers, d.Spec.Template.Spec.InitContainers} {
+			for _, c := range list {
+				rel.Images[c.Name] = c.Image
+			}
+		}
+		t.Release = rel
+	}
+	return t
+}
+
 func refuse(s Source, reason, format string, args ...any) Source {
 	s.Reason, s.Message = reason, fmt.Sprintf(format, args...)
 	return s
 }
 
-// Discover traces a Deployment to its Kustomization and GitRepository. The
-// returned error is for API failures only; "cannot be written back" is a
-// Source with a Reason.
+// Release returns the HelmRelease that renders a Deployment, or nil when the
+// Deployment is not rendered by one that can be read: no Helm labels, a
+// release Flux does not own, or a cluster without the HelmRelease API (DSC-2).
+func Release(ctx context.Context, c client.Reader, d *appsv1.Deployment) (*helmv2.HelmRelease, error) {
+	key := types.NamespacedName{Namespace: d.Labels[HelmNamespaceLabel], Name: d.Labels[HelmNameLabel]}
+	if key.Name == "" || key.Namespace == "" {
+		return nil, nil
+	}
+	var hr helmv2.HelmRelease
+	if err := c.Get(ctx, key, &hr); err != nil {
+		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &hr, nil
+}
+
+// Intent returns the annotations that say what is wanted for a Deployment:
+// its own, or those of the HelmRelease that renders it. Annotations on a
+// rendered Deployment are the chart's and are lost at the next upgrade, so
+// they are not read.
+func Intent(ctx context.Context, c client.Reader, d *appsv1.Deployment) (map[string]string, error) {
+	if d.Labels[HelmNameLabel] == "" {
+		return d.Annotations, nil
+	}
+	hr, err := Release(ctx, c, d)
+	if err != nil || hr == nil {
+		return nil, err
+	}
+	return hr.Annotations, nil
+}
+
+// released reports whether helm-controller has finished with the HelmRelease
+// as it now stands (DSC-9).
+func released(hr *helmv2.HelmRelease) bool {
+	return hr.Status.ObservedGeneration == hr.Generation &&
+		apimeta.IsStatusConditionTrue(hr.Status.Conditions, meta.ReadyCondition)
+}
+
+// Discover traces a Deployment to its Kustomization and GitRepository, by way
+// of its HelmRelease when a chart renders it. The returned error is for API
+// failures only; "cannot be written back" is a Source with a Reason.
 func Discover(ctx context.Context, c client.Reader, d *appsv1.Deployment) (Source, error) {
 	var s Source
-	if hr := d.Labels[HelmNameLabel]; hr != "" {
-		return refuse(s, ReasonHelmManaged, "rendered by HelmRelease %q; image tags live in chart values", hr), nil
+	labels := d.Labels
+	var hr *helmv2.HelmRelease
+	if name := d.Labels[HelmNameLabel]; name != "" {
+		var err error
+		if hr, err = Release(ctx, c, d); err != nil {
+			return s, err
+		}
+		if hr == nil {
+			return refuse(s, ReasonHelmManaged, "rendered by Helm release %q, which is not a HelmRelease on this cluster", name), nil
+		}
+		s.HelmRelease = client.ObjectKeyFromObject(hr)
+		labels = hr.Labels
 	}
 	s.Kustomization = types.NamespacedName{
-		Namespace: d.Labels[KustomizeNamespaceLabel],
-		Name:      d.Labels[KustomizeNameLabel],
+		Namespace: labels[KustomizeNamespaceLabel],
+		Name:      labels[KustomizeNameLabel],
 	}
 	if s.Kustomization.Name == "" || s.Kustomization.Namespace == "" {
+		if hr != nil {
+			return refuse(s, ReasonUnmanaged, "HelmRelease %s is not applied by a Flux Kustomization", s.HelmRelease), nil
+		}
 		return refuse(s, ReasonUnmanaged, "not applied by a Flux Kustomization"), nil
 	}
 	var ks kustomizev1.Kustomization
@@ -138,7 +215,7 @@ func Discover(ctx context.Context, c client.Reader, d *appsv1.Deployment) (Sourc
 	if a := gr.Status.Artifact; a != nil {
 		s.Revision = a.Revision
 		s.SHA = RevisionSHA(a.Revision)
-		s.InSync = a.Revision != "" && ks.Status.LastAppliedRevision == a.Revision
+		s.InSync = a.Revision != "" && ks.Status.LastAppliedRevision == a.Revision && (hr == nil || released(hr))
 	}
 	return s, nil
 }

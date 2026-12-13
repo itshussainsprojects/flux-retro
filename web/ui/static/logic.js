@@ -16,7 +16,7 @@ export const STATUS_LABELS = {
 // Human explanations for the reasons a workload cannot be written back.
 const SOURCE_REASONS = {
   Unmanaged: "Not applied by a Flux Kustomization",
-  HelmManaged: "Rendered by a HelmRelease",
+  HelmManaged: "Rendered by a Helm release that is not a HelmRelease on this cluster",
   UnsupportedSource: "Source is not a GitRepository",
   UnsupportedRef: "GitRepository does not track a branch",
   UnsupportedProvider: "Git provider is not supported",
@@ -79,10 +79,38 @@ export function latestCell(w, c, setup) {
   // Nothing scans until the image controllers and flux-retro's own
   // controller run; "Scanning…" would be a promise nobody keeps.
   if (setup && setup.controllerRunning === false) return { kind: "note", text: "Waiting for setup", title: "Flux is not scanning images yet. See Setup." };
+  if (c.needsCredentials) return { kind: "error", text: "Needs credentials", title: credentialsNote(c) };
   if (c.status === "error") return { kind: "error", text: "Scan failed", title: c.message || "" };
   if (!c.latest) return { kind: "note", text: "Scanning…" };
   if (c.latest === c.tag) return { kind: "none", text: "" };
   return { kind: "tag", text: c.latest };
+}
+
+// FLUX_IMAGE_GUIDE is where Flux explains scanning an image that needs
+// credentials. flux-retro links there and does not restate it.
+export const FLUX_IMAGE_GUIDE = "https://fluxcd.io/flux/guides/image-update/";
+
+// credentialsNote says what to do about an image Flux may not list the tags
+// of. flux-retro sets up scanning for public images; anything more is done
+// with Flux itself (UI-16).
+export function credentialsNote(c) {
+  return (
+    `Flux cannot list the tags of ${c.image} without credentials, so flux-retro cannot automate it. ` +
+    "flux-retro sets up scanning for public images and passes on the Deployment's first imagePullSecret, nothing more. " +
+    "To automate this one, write its ImageRepository with the credentials it needs, an ImagePolicy and the marker yourself: Flux's image update guide shows how."
+  );
+}
+
+// newerNote is the hint that a later version exists than the policy selects
+// (UI-15): the range holds the workload back, and that should be visible.
+export function newerNote(w, c) {
+  if (!w.tracked || !c.selected || !c.newest) return null;
+  const policy = c.policy || "the policy";
+  return {
+    tag: c.newest,
+    text: `newer: ${c.newest}`,
+    title: `${c.newest} is a later version than ${policy} selects. Widen the policy to follow it, or release it by hand.`,
+  };
 }
 
 // workloadKinds classifies a workload for the summary and the filter. A
@@ -153,8 +181,13 @@ export function writeBlock(w) {
 export function controls(w) {
   const block = writeBlock(w);
   const usable = (extra = "") => ({ enabled: !block && !extra, reason: block || extra });
+  // Automating an image Flux may not scan would put a marker in Git that
+  // nothing ever acts on (UI-16). Stopping automation stays possible.
+  const unscannable = !w.automated && w.containers.some((c) => c.selected && c.needsCredentials)
+    ? "Flux cannot scan its image without credentials"
+    : "";
   const out = {
-    automate: { ...usable(), checked: !!w.automated || (w.pending && w.pending.action === "automate") },
+    automate: { ...usable(unscannable), checked: !!w.automated || (w.pending && w.pending.action === "automate") },
     policy: usable(w.tracked ? "" : "Track the workload first"),
     track: usable(),
     untrack: usable(),
@@ -189,6 +222,22 @@ export function updateCell(w, c) {
   return { kind: "choose", label: "Set tag…", enabled: ctl.enabled, reason: ctl.reason };
 }
 
+// automateCell is what the "Automate" column offers for a workload: the
+// button that turns automation on, or the mark that it is on. Turning it off
+// is in the detail, where it cannot be hit by accident (UI-14).
+export function automateCell(w) {
+  if (w.automated) return { kind: "on", label: "Automated: Flux releases new tags that match the policy" };
+  if (!w.source.writable) return { kind: "none" };
+  const ctl = controls(w).automate;
+  return {
+    kind: "button",
+    label: "Automate",
+    action: "automate",
+    enabled: ctl.enabled,
+    title: ctl.enabled ? "Have Flux release new tags that match the policy" : ctl.reason,
+  };
+}
+
 // canPick says whether a row gets a checkbox: only a workload with an update
 // that can be released by hand can be part of "Update selected" (UI-10).
 export function canPick(w) {
@@ -216,6 +265,7 @@ export function detailView(w, history = []) {
           branch: w.source.branch,
           path: w.source.path || "",
           kustomization: w.source.kustomization,
+          helmRelease: w.source.helmRelease || "",
           inSync: !!w.inSync,
         }
       : null,
@@ -488,7 +538,8 @@ export function notices(w) {
     out.push({ level: r.waiting ? "info" : "error", text: `${r.reason}${who}: ${r.message}` });
   }
   for (const c of w.containers) {
-    if (c.status === "error" && c.message) out.push({ level: "error", text: `${c.name}: ${c.message}` });
+    if (c.needsCredentials) out.push({ level: "error", text: `${c.name}: ${credentialsNote(c)}`, link: FLUX_IMAGE_GUIDE });
+    else if (c.status === "error" && c.message) out.push({ level: "error", text: `${c.name}: ${c.message}` });
   }
   return out;
 }
