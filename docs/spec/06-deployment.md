@@ -51,3 +51,11 @@
   chart and installs it with Helm from a registry under that name, so a chart
   that cannot be installed is found before a release; only a release tag
   pushes it.
+- **DEP-12** With `httpRoute.enabled` the chart renders one Gateway API
+  `HTTPRoute` (`gateway.networking.k8s.io/v1`) that attaches the Service to a
+  Gateway that already exists: the given `parentRefs`, the given `hostnames`,
+  and every path to the Service's port. The chart creates no Gateway.
+  Rendering fails without a parent, without a host name (such a route would
+  answer for every name the Gateway serves, and for its bare address), or
+  together with `insecureNoAuth`, whose loopback listener no Gateway can
+  reach. No route is rendered by default.

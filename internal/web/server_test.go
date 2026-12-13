@@ -73,7 +73,8 @@ func (headerAuth) Register(mux *http.ServeMux) {
 func (headerAuth) Disabled() bool { return false }
 
 // tableAuthz: jane may see and change everything in default; bob may only
-// look; nobody else sees anything. team-b is invisible to bob.
+// look; helen sees only the namespace charts; nobody else sees anything.
+// team-b is invisible to bob.
 type tableAuthz struct{}
 
 func (tableAuthz) CanView(_ context.Context, u auth.User, ns string) bool {
@@ -82,6 +83,8 @@ func (tableAuthz) CanView(_ context.Context, u auth.User, ns string) bool {
 		return true
 	case "bob@example.com":
 		return ns == "default"
+	case "helen@example.com":
+		return ns == "charts"
 	}
 	return false
 }

@@ -403,6 +403,80 @@ func TestChart(t *testing.T) {
 		}
 	})
 
+	t.Run("DEP-12 Gateway API route", func(t *testing.T) {
+		if n := len(ofKind(objs, "HTTPRoute")); n != 0 {
+			t.Errorf("HTTPRoute rendered by default (%d)", n)
+		}
+		route := []string{
+			"--set", "httpRoute.enabled=true",
+			"--set", "httpRoute.parentRefs[0].name=shared-gateway",
+			"--set", "httpRoute.parentRefs[0].namespace=gateway-system",
+			"--set", "httpRoute.parentRefs[0].sectionName=web",
+			"--set", "httpRoute.hostnames[0]=retro.example.com",
+		}
+		with := render(t, append(append([]string{}, oidc...), route...)...)
+		r := one(t, with, "HTTPRoute")
+		if r["apiVersion"] != "gateway.networking.k8s.io/v1" {
+			t.Errorf("apiVersion = %v", r["apiVersion"])
+		}
+		if str(r, "metadata", "namespace") != namespace {
+			t.Errorf("namespace = %q: the route must be next to its Service", str(r, "metadata", "namespace"))
+		}
+		parents := list(r, "spec", "parentRefs")
+		if len(parents) != 1 || !reflect.DeepEqual(parents[0], map[string]any{
+			"name": "shared-gateway", "namespace": "gateway-system", "sectionName": "web",
+		}) {
+			t.Errorf("parentRefs = %v", parents)
+		}
+		if got := strs(r, "spec", "hostnames"); !reflect.DeepEqual(got, []string{"retro.example.com"}) {
+			t.Errorf("hostnames = %v", got)
+		}
+		rs := list(r, "spec", "rules")
+		if len(rs) != 1 {
+			t.Fatalf("rules = %v", rs)
+		}
+		matches := list(rs[0], "matches")
+		if len(matches) != 1 || str(matches[0], "path", "type") != "PathPrefix" || str(matches[0], "path", "value") != "/" {
+			t.Errorf("matches = %v", matches)
+		}
+		svc := one(t, with, "Service")
+		backends := list(rs[0], "backendRefs")
+		if len(backends) != 1 || str(backends[0], "name") != str(svc, "metadata", "name") ||
+			dig(backends[0], "port") != dig(list(svc, "spec", "ports")[0], "port") {
+			t.Errorf("backendRefs = %v, Service ports = %v", backends, dig(svc, "spec", "ports"))
+		}
+		for _, kind := range []string{"Gateway", "GatewayClass", "Ingress"} {
+			if n := len(ofKind(with, kind)); n != 0 {
+				t.Errorf("%d %s rendered: the chart only attaches to a Gateway that exists", n, kind)
+			}
+		}
+
+		t.Run("the Service port is followed", func(t *testing.T) {
+			r := one(t, render(t, append(append(append([]string{}, oidc...), route...), "--set", "service.port=8443")...), "HTTPRoute")
+			if port := dig(list(list(r, "spec", "rules")[0], "backendRefs")[0], "port"); port != float64(8443) {
+				t.Errorf("backend port = %v", port)
+			}
+		})
+		t.Run("a route that cannot work is refused", func(t *testing.T) {
+			for name, c := range map[string]struct {
+				args []string
+				want string
+			}{
+				"no parent":      {append(append([]string{}, oidc...), "--set", "httpRoute.enabled=true", "--set", "httpRoute.hostnames[0]=retro.example.com"), "httpRoute.parentRefs is required"},
+				"unnamed parent": {append(append([]string{}, oidc...), "--set", "httpRoute.enabled=true", "--set", "httpRoute.parentRefs[0].namespace=gateway-system", "--set", "httpRoute.hostnames[0]=retro.example.com"), "needs a name"},
+				"no host name":   {append(append([]string{}, oidc...), "--set", "httpRoute.enabled=true", "--set", "httpRoute.parentRefs[0].name=shared-gateway"), "httpRoute.hostnames is required"},
+				"no login":       {append([]string{"--set", "insecureNoAuth=true"}, route...), "cannot be combined with insecureNoAuth"},
+			} {
+				_, stderr, err := helmTemplate(t, c.args...)
+				if err == nil {
+					t.Errorf("%s: the chart rendered", name)
+				} else if !strings.Contains(stderr, c.want) {
+					t.Errorf("%s: failure does not explain itself: %s", name, stderr)
+				}
+			}
+		})
+	})
+
 	t.Run("DEP-6 single replica, recreated", func(t *testing.T) {
 		d := one(t, objs, "Deployment")
 		if n, _ := dig(d, "spec", "replicas").(float64); n != 1 {

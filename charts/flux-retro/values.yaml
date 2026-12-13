@@ -112,6 +112,26 @@ ingress:
   #    hosts:
   #      - flux-retro.example.com
 
+# -- Gateway API: an HTTPRoute that attaches the Service to a Gateway you
+# already have. Use it instead of `ingress`, not with it. The chart creates no
+# Gateway; yours must admit routes from the namespace flux-retro is in. TLS is
+# the Gateway listener's business: behind a plain-HTTP listener, sign-in needs
+# insecureCookies as well.
+httpRoute:
+  enabled: false
+  # -- The Gateway, and the listener on it, to attach to. Required when enabled.
+  parentRefs: []
+  #  - name: my-gateway
+  #    namespace: gateway-system
+  #    sectionName: web
+  # -- Host names the route answers. Required when enabled: without one the
+  # route would answer for every name the Gateway serves, and for its bare
+  # address.
+  hostnames: []
+  #  - flux-retro.example.com
+  annotations: {}
+  labels: {}
+
 resources:
   requests:
     cpu: 50m

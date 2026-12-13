@@ -17,8 +17,18 @@ Sign in through {{ .Values.oidc.issuerURL }}.
 {{- range .Values.ingress.hosts }}
   UI: http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}
 {{- end }}
+{{- else if .Values.httpRoute.enabled }}
+{{- range .Values.httpRoute.hostnames }}
+  UI: {{ if hasPrefix "http://" $.Values.oidc.redirectURL }}http{{ else }}https{{ end }}://{{ . }}  (through {{ range $i, $p := $.Values.httpRoute.parentRefs }}{{ if $i }}, {{ end }}Gateway {{ with $p.namespace }}{{ . }}/{{ end }}{{ $p.name }}{{ end }})
+{{- end }}
+The Gateway must admit routes from namespace {{ .Release.Namespace }}:
+  kubectl -n {{ .Release.Namespace }} get httproute {{ include "flux-retro.fullname" . }} -o jsonpath='{.status.parents[*].conditions[?(@.type=="Accepted")].status}'
+The OIDC redirect URL is {{ .Values.oidc.redirectURL }} and must match how you reach the UI.
+{{- if and (hasPrefix "http://" .Values.oidc.redirectURL) (not .Values.insecureCookies) }}
+That is a plain-HTTP address: sign-in will not work unless insecureCookies=true.
+{{- end }}
 {{- else }}
-No Ingress is enabled. To reach the UI:
+No Ingress or HTTPRoute is enabled. To reach the UI:
 
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "flux-retro.fullname" . }} 9080:{{ .Values.service.port }}
 

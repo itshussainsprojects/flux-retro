@@ -171,6 +171,11 @@ func (s *Server) setup(r *http.Request, u auth.User) (int, any, *apiError) {
 		if blocked {
 			st.State = StepBlocked
 			st.Fixes, st.Waiting = nil, ""
+			// A step that is not reached yet says what it is for, not how
+			// far along things are: the step before it is not done.
+			if d, ok := blockedDetails[st.ID]; ok {
+				st.Detail = d
+			}
 			for j := range st.Sources {
 				st.Sources[j].Fixes = nil
 			}
@@ -181,6 +186,13 @@ func (s *Server) setup(r *http.Request, u auth.User) (int, any, *apiError) {
 	}
 	return http.StatusOK, out, nil
 }
+
+// blockedDetails replace a step's explanation while an earlier step is open.
+var blockedDetails = map[string]string{
+	"first-workload": aboutTracking,
+}
+
+const aboutTracking = "Tracking a workload makes Flux scan its image for new tags; automating it lets Flux commit them."
 
 // todoTitles name the steps that are still to do. A step's own Title says
 // what is true once it is done.
@@ -404,8 +416,9 @@ func (s *Server) stepGit(ctx context.Context, apis APIs, list []Workload) SetupS
 		}
 	}
 	if len(sources) == 0 {
-		st.Detail = why + " No Deployment that a Flux Kustomization applies from a branch of a GitRepository is visible to you yet, so there is nothing to check."
-		st.Waiting = "Waiting for a workload managed by Flux…"
+		st.Detail, st.Fixes = nothingToPush(list)
+		st.Detail = why + " " + st.Detail
+		st.Waiting = "Waiting for a workload flux-retro can manage…"
 		return st
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].GitRepository.String() < sources[j].GitRepository.String() })
@@ -435,6 +448,59 @@ func (s *Server) stepGit(ctx context.Context, apis APIs, list []Workload) SetupS
 	st.Detail = why + " " + fmt.Sprintf("%s cannot be pushed to. Flux only needs to read, so a read-only deploy key or token is the usual cause.", count(bad, "repository", "repositories"))
 	st.Waiting = "Checking again every few seconds…"
 	return st
+}
+
+// nothingToPush explains why no repository can be checked: there is no
+// workload whose manifest flux-retro could change. It says what is there
+// instead, so that the page is not a dead end on a cluster whose workloads
+// all come from somewhere else.
+func nothingToPush(list []Workload) (detail string, fixes []Fix) {
+	manageable := Fix{
+		Label: "Add a workload flux-retro can manage",
+		Intro: "flux-retro changes Deployments that a Flux Kustomization applies from plain manifests on a branch of a GitRepository. Keep one that way, for instance under a path one of your Kustomizations already applies, and this step goes on to check that repository's credentials.",
+	}
+	if len(list) == 0 {
+		return "No Deployment is visible to you yet, so there is nothing to check.", []Fix{manageable}
+	}
+	var helm, unmanaged, other int
+	for _, w := range list {
+		switch w.Source.Reason {
+		case flux.ReasonHelmManaged:
+			helm++
+		case flux.ReasonUnmanaged:
+			unmanaged++
+		default:
+			other++
+		}
+	}
+	var why []string
+	if helm > 0 {
+		why = append(why, count(helm, "is", "are")+" rendered by a HelmRelease")
+	}
+	if unmanaged > 0 {
+		why = append(why, count(unmanaged, "is", "are")+" not applied by a Flux Kustomization")
+	}
+	if other > 0 {
+		why = append(why, count(other, "comes", "come")+" from a source that cannot be pushed to")
+	}
+	detail = fmt.Sprintf("flux-retro sees %s here and can change none of them: %s. So there is no repository to check.",
+		count(len(list), "Deployment", "Deployments"), joinAnd(why))
+	fixes = []Fix{manageable}
+	if helm > 0 {
+		fixes = append(fixes, Fix{
+			Label: "Workloads from a HelmRelease",
+			Intro: "Their image tags are chart values, which flux-retro does not edit. They stay on the Deploy page, read-only. Flux can still update them without flux-retro: write the ImageRepository and ImagePolicy yourself and put the policy's marker on the tag in the HelmRelease's values.",
+		})
+	}
+	return detail, fixes
+}
+
+// joinAnd renders a list as prose: "a", "a and b", "a, b and c".
+func joinAnd(parts []string) string {
+	if len(parts) < 2 {
+		return strings.Join(parts, "")
+	}
+	return strings.Join(parts[:len(parts)-1], ", ") + " and " + parts[len(parts)-1]
 }
 
 func count(n int, one, many string) string {
@@ -501,7 +567,7 @@ func pushFixes(src flux.Source, creds gitops.Credentials, check gitops.PushCheck
 func (s *Server) stepWorkload(apis APIs, list []Workload) SetupStep {
 	st := SetupStep{ID: "first-workload", Title: "A workload is tracked", State: StepTodo}
 	if !apis.Complete() {
-		st.Detail = "Tracking a workload makes Flux scan its image for new tags; automating it lets Flux commit them."
+		st.Detail = aboutTracking
 		return st
 	}
 	tracked, automated, writable := 0, 0, 0

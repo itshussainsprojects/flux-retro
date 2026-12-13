@@ -34,7 +34,7 @@ Both are public: no registry login or pull secret is needed.
 | Deployments that Flux applies from Git | something to manage | A Flux `Kustomization` whose source is a `GitRepository` that tracks a branch. See [what it can manage](#what-flux-retro-can-manage). |
 | Git credentials that may push | automating and releasing | Flux's own credentials are used, and they are usually read-only. See [Git write access](#give-fluxs-git-credentials-write-access). |
 | An OpenID Connect provider | signing in | Dex, Keycloak, Okta, Entra ID, GitLab and so on. Not needed for a first look. |
-| A hostname with a TLS certificate | signing in | The session cookie is only sent over HTTPS. |
+| A hostname with a TLS certificate | signing in | The session cookie is only sent over HTTPS. Served by an Ingress or by a Gateway. |
 
 The pod must be able to reach your Git server and your OIDC provider. It does
 not talk to container registries; Flux does that.
@@ -221,8 +221,47 @@ ingress:
 The host in `redirectURL` must be the host people open. The Ingress is an
 ordinary one, so certificates work as they do for your other applications
 (cert-manager annotations go in `ingress.annotations`). If you expose the
-Service another way, leave `ingress.enabled` off and point your gateway at
-Service `flux-retro`, port 80.
+Service another way, leave `ingress.enabled` off and point it at Service
+`flux-retro`, port 80.
+
+#### With the Gateway API
+
+If your cluster has a Gateway instead of an Ingress controller, replace the
+`ingress` block with an `httpRoute`. The chart creates one `HTTPRoute` that
+attaches flux-retro to a Gateway you already have; it does not create a
+Gateway.
+
+```yaml
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: shared-gateway        # your Gateway
+      namespace: gateway-system   # the namespace it is in
+      sectionName: https          # the listener on it; leave out for all of them
+  hostnames:
+    - flux-retro.example.com
+```
+
+- **The Gateway must admit the route.** A listener says which namespaces may
+  attach routes (`allowedRoutes`). If yours admits a fixed list, add the
+  namespace flux-retro is in. To check, after installing:
+
+  ```bash
+  kubectl -n flux-retro get httproute flux-retro -o jsonpath='{.status.parents[*].conditions[?(@.type=="Accepted")]}'
+  ```
+
+- **`hostnames` is required.** Without one a route answers for every name the
+  Gateway serves, and for its bare address. Create a DNS record for the name
+  that points at the Gateway's address.
+- **TLS belongs to the listener**, not to the route. Attach to an HTTPS
+  listener and nothing else is needed.
+- **Behind a plain-HTTP listener**, sign-in only works with
+  `insecureCookies: true` and an `http://` redirect URL, and your provider has
+  to allow such a callback. Cookies and tokens then cross the network in the
+  clear, so do this only on a network you trust.
+- **Not with `insecureNoAuth`.** Without login the listener is bound to
+  loopback inside the pod, where no Gateway can reach it; the chart refuses
+  the combination.
 
 [Settings](#settings) lists everything else.
 
@@ -400,6 +439,7 @@ Set these with `--set`, in a values file, or under `values:` in a HelmRelease.
 | `session.ttl` | `8h` | How long a login lasts. |
 | `session.key` | generated | Cookie encryption key, `openssl rand -base64 32`. Generated on install and kept across upgrades when empty. Ignored with `oidc.existingSecret`. |
 | `ingress.*` | off | An ordinary Ingress: `enabled`, `className`, `annotations`, `hosts`, `tls`. |
+| `httpRoute.*` | off | A Gateway API `HTTPRoute` instead: `enabled`, `parentRefs`, `hostnames`, `annotations`, `labels`. See [With the Gateway API](#with-the-gateway-api). |
 | `service.type`, `service.port` | `ClusterIP`, `80` | The Service in front of the web listener. |
 | `watchNamespaces` | all | Manage only these namespaces. |
 | `excludeNamespaces` | `kube-system`, `kube-public`, `kube-node-lease` | Never manage these. |
@@ -486,6 +526,8 @@ Deployment (`kubectl describe deploy <name>`).
 | Signed in, but no workloads | Your user may not `list` Deployments anywhere. Ask Kubernetes the same question flux-retro asks, with the user name and groups from your login, including any prefix: `kubectl auth can-i list deployments -n <namespace> --as <user> --as-group <group>`. See [Give people access](#give-people-access). |
 | Signed in, but with no groups | The token has no `groups` claim. Ask for the scope your provider needs for it, set `oidc.groupsClaim`, or bind roles to users instead. |
 | Everyone is signed out when the pod restarts | There is no fixed session key. Set `session.key`, or add `session-key` to your Secret. |
+| The `HTTPRoute` exists but the name does not answer | The Gateway did not accept it. `kubectl describe httproute flux-retro` says why; most often the listener's `allowedRoutes` does not include flux-retro's namespace, or `sectionName` names a listener that does not exist. |
+| Setup stays on the Git step and says no Deployment can be changed | Every workload it sees comes from a HelmRelease, or is not applied by Flux. flux-retro manages Deployments kept as plain manifests that a Flux Kustomization applies. See [what it can manage](#what-flux-retro-can-manage). |
 | Deploy only shows a banner about setup | The image controllers are missing, so nothing is managed yet. See [Add Flux's image controllers](#add-fluxs-image-controllers). |
 | A workload says it is not applied by a Flux Kustomization | It was created by hand or by another tool, so there is no Git file to edit. |
 | A workload says it comes from a HelmRelease | Its tag lives in chart values, which flux-retro does not edit. |

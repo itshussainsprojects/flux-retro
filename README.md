@@ -102,6 +102,9 @@ helm install flux-retro oci://ghcr.io/kingdonb/flux-retro/chart \
   --set 'ingress.hosts[0].host=flux-retro.example.com'
 ```
 
+With the Gateway API, set `httpRoute` instead of `ingress`: the chart attaches
+an `HTTPRoute` to a Gateway you already have.
+
 The chart is published to `oci://ghcr.io/kingdonb/flux-retro/chart`, and the
 image to `ghcr.io/kingdonb/flux-retro` for `linux/amd64` and `linux/arm64`:
 
@@ -291,7 +294,7 @@ that would alter anything but the intended scalar is abandoned.
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 145 numbered requirements, each cited by at least one test.
+of truth: 146 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests

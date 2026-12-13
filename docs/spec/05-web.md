@@ -113,7 +113,13 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   and, when it is the one to do, instructions tailored to how Flux was installed — a flux-operator
   `FluxInstance`, `flux bootstrap`, or a plain install. For an SSH source the
   instructions include the public key to register. The response also says
-  whether the controller is running.
+  whether the controller is running. When the user sees Deployments but none
+  whose manifest can be written back, the push step does not wait in silence:
+  it says how many there are and why they cannot be changed (rendered by a
+  HelmRelease, not applied by a Flux Kustomization, or from a source that
+  cannot be pushed to) and what kind of workload can be. A blocked step says
+  what it is for; it never reports progress, since the step before it is not
+  done.
 
 ## UI
 
