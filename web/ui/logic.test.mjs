@@ -47,6 +47,15 @@ import {
   credentialsNote,
   FLUX_IMAGE_GUIDE,
   newerNote,
+  workloadKey,
+  workloadLabel,
+  kindOf,
+  followsNote,
+  fluxNotes,
+  pairNote,
+  laterVersion,
+  beyondCap,
+  OPERATOR_INSTALL_DOCS,
 } from "./static/logic.js";
 
 function workload(over = {}) {
@@ -741,4 +750,217 @@ test("UI-13 with no sign-in the page says which mode it is in", () => {
   assert.equal(none.label, "auth disabled");
   // An older server says only that auth is disabled.
   assert.equal(authBadge({ authDisabled: true }).label, "auth disabled");
+});
+
+// ---- UI-18, UI-19, UI-20: rows that are not Deployments ----
+
+const chart = (over = {}) =>
+  workload({
+    kind: "OCIRepository",
+    usedBy: ["default/podinfo-release"],
+    containers: [
+      { name: "chart", image: "ghcr.io/stefanprodan/charts/podinfo", tag: "6.5.0", selected: true, policy: "semver:*", latest: "6.7.1", candidates: ["6.7.1"], status: "update-available" },
+    ],
+    ...over,
+  });
+
+const fluxRow = (over = {}, fluxOver = {}) =>
+  workload({
+    kind: "FluxInstance",
+    namespace: "flux-system",
+    name: "flux",
+    containers: [
+      { name: "flux", image: "ghcr.io/fluxcd/flux-manifests", tag: "2.6.1", selected: true, policy: "semver:*", latest: "2.6.1", newest: "2.7.0", candidates: ["2.7.0", "2.6.1"], status: "up-to-date" },
+    ],
+    flux: {
+      running: "v2.6.1",
+      cap: "2.6.1",
+      components: ["helm-controller", "source-controller"],
+      inGit: true,
+      install: "paired",
+      path: "./clusters/prod",
+      operator: { deployment: "flux-system/flux-operator", version: "0.20.0", helmRelease: "flux-system/flux-operator", inGit: true, chart: { kind: "OCIRepository", namespace: "flux-system", name: "flux-operator" } },
+      ...fluxOver,
+    },
+    ...over,
+  });
+
+const operatorRow = (over = {}) =>
+  chart({
+    namespace: "flux-system",
+    name: "flux-operator",
+    tracked: false,
+    containers: [{ name: "chart", image: "ghcr.io/controlplaneio-fluxcd/charts/flux-operator", tag: "0.20.0", selected: false, status: "untracked" }],
+    ...over,
+  });
+
+test("UI-18 a chart and a FluxInstance are rows with their own names, keys and paths", () => {
+  assert.equal(kindOf(workload()), "Deployment");
+  assert.equal(workloadId(chart()).text, "default:chart/podinfo");
+  assert.equal(workloadId(fluxRow()).text, "flux-system:flux/flux");
+  // A chart and the Deployment it renders share a name and are two rows.
+  assert.equal(workloadKey(workload()), "default/podinfo");
+  assert.equal(workloadKey(chart()), "default/chart:podinfo");
+  assert.notEqual(workloadKey(chart()), workloadKey(workload()));
+  assert.deepEqual(parseRoute(routeTo("deploy", workloadKey(chart()))), { view: "deploy", workload: "default/chart:podinfo" });
+  assert.equal(workloadLabel(chart()), "chart default/podinfo");
+  assert.equal(workloadLabel(fluxRow()), "Flux flux-system/flux");
+
+  // Requests name the kind; a Deployment's do not change.
+  assert.equal(automationRequest(chart(), true).path, "/api/v1/workloads/default/podinfo/automation?kind=OCIRepository");
+  assert.equal(updateRequest(fluxRow(), "flux", "2.6.2").path, "/api/v1/workloads/flux-system/flux/image?kind=FluxInstance");
+  assert.equal(dryRun(lockRequest(chart(), true)).path, "/api/v1/workloads/default/podinfo/lock?kind=OCIRepository&dryRun=true");
+  assert.equal(automationRequest(workload(), true).path, "/api/v1/workloads/default/podinfo/automation");
+  const release = releaseRequest([
+    { w: chart(), c: chart().containers[0], tag: "6.7.1" },
+    { w: workload(), c: workload().containers[0], tag: "6.7.1" },
+  ]);
+  assert.deepEqual(release.body.updates, [
+    { kind: "OCIRepository", namespace: "default", name: "podinfo", container: "chart", tag: "6.7.1" },
+    { namespace: "default", name: "podinfo", container: "app", tag: "6.7.1" },
+  ]);
+});
+
+test("UI-18 a chart is updated and automated like any row, in words that fit it", () => {
+  const cell = updateCell(chart(), chart().containers[0]);
+  assert.equal(cell.kind, "button");
+  assert.equal(cell.tag, "6.7.1");
+  assert.equal(automateCell(chart()).kind, "button");
+  assert.ok(canPick(chart()));
+
+  const auto = confirmation("automate", chart(), me);
+  assert.equal(auto.title, "Automate chart default/podinfo?");
+  assert.match(auto.lines[1], /marker on the chart version \(spec\.ref\.tag\)/);
+  assert.match(confirmation("update", fluxRow(), me, { container: "flux" }).lines[1], /sets the Flux version \(spec\.distribution\.version\)/);
+  assert.match(controls(chart({ canWrite: false })).automate.reason, /may not patch this OCIRepository/);
+
+  const d = detailView(chart(), [
+    { workloads: [{ kind: "OCIRepository", namespace: "default", name: "podinfo" }], commit: "a" },
+    { workloads: [{ namespace: "default", name: "podinfo" }], commit: "b" },
+  ]);
+  assert.equal(d.lineHeading, "Version");
+  assert.deepEqual(d.usedBy, ["default/podinfo-release"]);
+  assert.deepEqual(d.history.map((e) => e.commit), ["a"], "the Deployment of the same name has its own history");
+  assert.equal(detailView(workload(), []).lineHeading, "Container");
+  assert.equal(historyRows([{ time: new Date().toISOString(), action: "automate", workloads: [{ kind: "OCIRepository", namespace: "default", name: "podinfo" }] }])[0].workloads[0], "default:chart/podinfo");
+  assert.equal(filterWorkloads([chart(), workload()], { text: "chart" }).length, 1);
+});
+
+test("UI-19 a range in Git is shown as automation that is already there", () => {
+  const range = chart({ follows: "6.x", tracked: false, containers: [{ name: "chart", image: "ghcr.io/stefanprodan/charts/podinfo", tag: "6.7.1", selected: false, status: "untracked" }] });
+  const cell = automateCell(range);
+  assert.equal(cell.kind, "follows");
+  assert.equal(cell.label, "Flux follows 6.x");
+  assert.match(cell.title, /automation in its simplest form/);
+  assert.match(cell.title, /pin one version in Git and automate it here/);
+  assert.equal(cell.action, undefined, "no Automate button is offered");
+  assert.equal(followsNote(range), cell.title);
+
+  // Counted as automated, never as untracked or as an update to release.
+  const kinds = workloadKinds(range);
+  assert.ok(kinds.has("automated"));
+  assert.ok(!kinds.has("untracked"));
+  const behind = chart({ follows: "6.x" });
+  assert.ok(!workloadKinds(behind).has("updates"));
+  assert.equal(releaseCandidates([behind]).length, 0);
+  assert.ok(!canPick(behind));
+
+  // Nothing about it can be changed from here, and the reason is the range.
+  const up = updateCell(range, range.containers[0]);
+  assert.equal(up.kind, "text");
+  assert.equal(up.label, "Upgraded by Flux");
+  const ctl = controls(range);
+  assert.ok(!ctl.automate.enabled && !ctl.lock.enabled && !ctl.track.enabled);
+  assert.match(ctl.automate.reason, /Follows the range 6\.x/);
+});
+
+test("UI-20 the Flux row says how far its operator lets Flux go", () => {
+  assert.ok(laterVersion("v2.7.0", "2.6.1"));
+  assert.ok(!laterVersion("2.6.1", "v2.6.1"));
+  assert.ok(!laterVersion("2.6.0", "2.6.1"));
+  assert.ok(!laterVersion("main", "2.6.1"));
+
+  const w = fluxRow();
+  const newer = newerNote(w, w.containers[0]);
+  assert.equal(newer.tag, "2.7.0");
+  assert.match(newer.title, /Flux Operator that runs installs up to 2\.6\.1/);
+  assert.match(newer.title, /Upgrade the operator first/);
+
+  const op = operatorRow({ tracked: true, containers: [{ name: "chart", image: "x", tag: "0.20.0", selected: true, latest: "0.21.0", status: "update-available" }] });
+  const notes = fluxNotes(w, [w, op]);
+  assert.equal(notes[0].level, "warn");
+  assert.match(notes[0].text, /Flux 2\.7\.0 is out/);
+  assert.match(notes[0].text, /\(0\.20\.0\) installs up to 2\.6\.1/);
+  assert.match(notes[0].text, /flux-system\/flux-operator, has 0\.21\.0 available/);
+  assert.match(notes.at(-1).text, /Installs helm-controller, source-controller/);
+
+  // A version beyond the cap is shown and not offered.
+  assert.deepEqual(tagChoices(w.containers[0], w), ["2.6.1"].filter((t) => t !== w.containers[0].tag));
+  const shown = detailView(w, []).containers[0].releases;
+  assert.deepEqual(shown.map((r) => [r.tag, !!r.beyond]), [["2.6.1", false], ["2.7.0", true]]);
+  assert.ok(!beyondCap(workload(), "9.9.9"), "only Flux has a cap");
+
+  // Within the cap there is nothing to warn about, and a Deployment has no such notes.
+  const within = fluxRow({ containers: [{ ...w.containers[0], newest: undefined }] });
+  assert.ok(!fluxNotes(within, [within, op]).some((n) => /is out/.test(n.text)));
+  assert.deepEqual(fluxNotes(workload(), []), []);
+});
+
+test("UI-20 automating Flux brings its operator along, and says so", () => {
+  const w = fluxRow();
+  const op = operatorRow();
+  assert.match(pairNote(w, [w, op]), /same commit automates the Flux Operator's chart, flux-system\/flux-operator/);
+  const text = confirmation("automate", w, me, { pair: pairNote(w, [w, op]) });
+  assert.equal(text.title, "Automate Flux flux-system/flux?");
+  assert.equal(text.lines.length, 3);
+  assert.match(text.lines[2], /the operator first, then Flux/);
+  assert.match(fluxNotes(w, [w, op]).find((n) => n.level === "info").text, /Automating this row automates both/);
+
+  // Nothing to add when the chart is automated already, follows a range, or is no pair.
+  assert.equal(pairNote(w, [w, operatorRow({ automated: true })]), "");
+  assert.equal(pairNote(w, [w, operatorRow({ follows: "0.x" })]), "");
+  assert.equal(pairNote(fluxRow({}, { install: "operator-not-in-git" }), [w, op]), "");
+  assert.equal(pairNote(chart(), [w, op]), "");
+  assert.equal(confirmation("automate", chart(), me, { pair: "" }).lines.length, 2);
+  assert.match(fluxNotes(w, [w, operatorRow({ follows: "0.x" })])[1].text, /follows the range 0\.x/);
+
+  // Flux automated alone is a state worth a warning.
+  const alone = fluxNotes(fluxRow({ automated: true }), [w, op]).find((n) => /its operator is not/.test(n.text));
+  assert.equal(alone.level, "warn");
+  assert.match(alone.text, /automate that row too/);
+
+  // What the server leaves out of a paired change reaches the review.
+  const view = planView({ changed: true, plans: [{ repository: "https://github.com/acme/fleet.git", branch: "main", changed: true, notes: ["The Flux Operator's chart is not automated with it."], rollout: [], files: [] }] });
+  assert.deepEqual(view.plans[0].notes, ["The Flux Operator's chart is not automated with it."]);
+  assert.deepEqual(planView({ plans: [{ repository: "x", branch: "main" }] }).plans[0].notes, []);
+});
+
+test("UI-20 what is not in Git is named, with the manifests that would bring it in", () => {
+  const manifests = "kind: OCIRepository\n---\nkind: HelmRelease\n";
+  const byHand = fluxRow({}, { install: "operator-not-in-git", suggest: manifests, operator: { deployment: "flux-system/flux-operator", version: "0.20.0", inGit: false } });
+  let note = fluxNotes(byHand, [byHand]).find((n) => n.code);
+  assert.equal(note.level, "warn");
+  assert.match(note.text, /installed by hand/);
+  assert.match(note.text, /add these manifests under \.\/clusters\/prod, next to the FluxInstance/);
+  assert.match(note.text, /flux-retro does not add files/);
+  assert.equal(note.code, manifests);
+  assert.equal(note.link, OPERATOR_INSTALL_DOCS);
+
+  const loose = fluxRow({ source: { writable: false, reason: "Unmanaged" } }, { install: "instance-not-in-git", inGit: false, path: "", suggest: "kind: FluxInstance\n" });
+  note = fluxNotes(loose, [loose]).find((n) => n.code);
+  assert.match(note.text, /applied by hand/);
+  assert.equal(note.code, "kind: FluxInstance\n");
+  assert.equal(automateCell(loose).kind, "none");
+
+  const neither = fluxRow({ source: { writable: false, reason: "Unmanaged" } }, { install: "neither-in-git", inGit: false, suggest: manifests + "---\nkind: FluxInstance\n" });
+  note = fluxNotes(neither, [neither]).find((n) => n.code);
+  assert.match(note.text, /Neither this FluxInstance nor the Flux Operator is in Git/);
+  assert.match(note.code, /kind: FluxInstance/);
+
+  const other = fluxRow({}, { install: "chart-not-followed", operator: { deployment: "flux-system/flux-operator", helmRelease: "flux-system/flux-operator", inGit: true } });
+  assert.match(fluxNotes(other, [other]).find((n) => /HelmRelease/.test(n.text)).text, /does not take its chart from an OCIRepository/);
+
+  // No operator found: nothing is claimed about it.
+  const unknown = fluxRow({ containers: [{ ...fluxRow().containers[0], newest: undefined }] }, { install: "operator-not-found", operator: undefined, components: [] });
+  assert.deepEqual(fluxNotes(unknown, [unknown]), []);
 });

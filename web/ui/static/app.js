@@ -421,6 +421,8 @@ function automateControl(w) {
   const cell = L.automateCell(w);
   if (cell.kind === "none") return "";
   if (cell.kind === "on") return icon("auto", { label: cell.label });
+  // A range in Git: automation that is already there (UI-19).
+  if (cell.kind === "follows") return h("span", { class: "follows", title: cell.title }, icon("auto"), cell.label);
   return h(
     "button",
     { type: "button", class: "btn", disabled: !cell.enabled, title: cell.title, onclick: () => askAction(cell.action, w) },
@@ -500,8 +502,10 @@ function renderDrawer() {
     w.pending && h("div", { class: "note-box pending" }, icon("clock"), L.pendingLabel(w.pending)),
     d.lock && h("div", { class: "note-box lock" }, icon("lock"), d.lock),
     src && d.block && !w.pending && h("div", { class: "note-box" }, d.block),
+    d.usedBy.length > 0 && h("p", { class: "source" }, `Installed by HelmRelease ${d.usedBy.join(", ")}`),
     noticeList(w),
-    h("h3", {}, w.containers.length === 1 ? "Container" : "Containers"),
+    fluxNoteList(w),
+    h("h3", {}, d.lineHeading),
     ...d.containers.map((c) => containerCard(w, c)),
     h("h3", {}, "History"),
     drawerHistory(d.history),
@@ -516,6 +520,27 @@ function noticeList(w) {
     "ul",
     { class: "notices" },
     ...notes.map((n) => h("li", { class: n.level }, n.text, n.link && " ", n.link && h("a", { href: n.link, target: "_blank", rel: "noopener" }, "Flux's guide"))),
+  );
+}
+
+// fluxNoteList is what the Flux row says about how Flux is upgraded here
+// (UI-20). Manifests it suggests are shown to copy; flux-retro adds no files.
+function fluxNoteList(w) {
+  const notes = L.fluxNotes(w, state.workloads);
+  if (!notes.length) return "";
+  return h(
+    "ul",
+    { class: "notices" },
+    ...notes.map((n) =>
+      h(
+        "li",
+        { class: n.level },
+        n.text,
+        n.link && " ",
+        n.link && h("a", { href: n.link, target: "_blank", rel: "noopener" }, "The Flux Operator's install guide"),
+        n.code && codeBlock(n.code, "yaml"),
+      ),
+    ),
   );
 }
 
@@ -548,9 +573,13 @@ function containerCard(w, c) {
   const releaseButton = (onclick, title) =>
     h("button", { type: "button", class: "btn", disabled: !c.update.enabled, title: c.update.enabled ? title : c.update.reason, onclick }, "Release");
 
-  const meta = [c.policy && `Policy ${c.policy}`, c.lastScan && `scanned ${L.ago(c.lastScan)}`, !c.policy && !w.tracked && "Not tracked: Flux is not scanning this image"]
-    .filter(Boolean)
-    .join(" · ");
+  // A row that follows a range says so once, above (UI-19): it is neither
+  // "not tracked" nor in need of the reason again here.
+  const meta = w.follows
+    ? `Flux follows ${w.follows}`
+    : [c.policy && `Policy ${c.policy}`, c.lastScan && `scanned ${L.ago(c.lastScan)}`, !c.policy && !w.tracked && "Not tracked: Flux is not scanning this image"]
+        .filter(Boolean)
+        .join(" · ");
 
   return h(
     "div",
@@ -562,7 +591,7 @@ function containerCard(w, c) {
       c.init && h("span", { class: "init" }, "init"),
       h("div", { class: "img mono" }, c.image),
       meta && h("div", { class: "meta" }, meta),
-      !c.update.enabled && c.update.reason && h("div", { class: "meta" }, c.update.reason),
+      !w.follows && !c.update.enabled && c.update.reason && h("div", { class: "meta" }, c.update.reason),
     ),
     h(
       "ul",
@@ -578,7 +607,8 @@ function containerCard(w, c) {
             r.running && h("span", { class: "mark" }, "running"),
             r.latest && h("span", { class: "mark" }, "latest"),
           ),
-          !r.running && releaseButton(() => askRelease(w, raw, r.tag), `Release ${r.tag}`),
+          r.beyond && h("span", { class: "mark", title: "The Flux Operator that runs would refuse this version. Upgrade the operator first." }, "needs a newer operator"),
+          !r.running && !r.beyond && releaseButton(() => askRelease(w, raw, r.tag), `Release ${r.tag}`),
         ),
       ),
       !c.tag && !c.releases.length && h("li", {}, h("span", { class: "notag" }, "No tag specified")),
@@ -931,6 +961,7 @@ function planBlock(p) {
         ),
       ),
     ),
+    ...p.notes.map((n) => h("div", { class: "plan-note" }, n)),
     h("div", { class: "subject" }, p.subject, p.author && h("span", { class: "muted" }, ` — ${p.author}`)),
     ...p.files.map((f) =>
       h(
@@ -984,7 +1015,7 @@ function field(label, input, hint) {
 }
 
 function askAction(action, w) {
-  const text = L.confirmation(action, w, state.me);
+  const text = L.confirmation(action, w, state.me, { pair: L.pairNote(w, state.workloads) });
   switch (action) {
     case "automate":
       return ask({ ...text, request: () => L.automationRequest(w, true) });
@@ -1053,7 +1084,7 @@ function askTag(w, c) {
     ...L.confirmation("update", w, state.me, { container: c.name }),
     form: (body) => {
       const input = h("input", { id: "f-tag", type: "text", autocomplete: "off", spellcheck: "false", placeholder: c.tag || "tag" });
-      const choices = L.tagChoices(c);
+      const choices = L.tagChoices(c, w);
       body.append(field(`Tag for ${L.imageShort(c.image)}`, input, c.tag ? `Running now: ${c.tag}` : "No tag is set in Git yet."));
       // Element.append prints a bare `false`, unlike h() and fill().
       if (choices.length > 0) {

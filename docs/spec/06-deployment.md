@@ -5,10 +5,11 @@
   and the `RuntimeDefault` seccomp profile. The only writable paths are
   `emptyDir` volumes for the clone work directory and `/tmp`.
 - **DEP-2** Cluster-wide RBAC is limited to: read `deployments.apps`; read
-  `kustomizations` and `helmreleases`; read and patch `gitrepositories`; full control of
-  `imagerepositories`, `imagepolicies`, `imageupdateautomations`; read
-  `fluxinstances` (to tailor setup instructions, WEB-15); create
-  `subjectaccessreviews`; create and patch `events`.
+  `kustomizations`, `helmreleases` and `ocirepositories` (DSC-10); read and
+  patch `gitrepositories`; full control of `imagerepositories`,
+  `imagepolicies`, `imageupdateautomations`; read `fluxinstances` (DSC-12,
+  and to tailor setup instructions, WEB-15); create `subjectaccessreviews`;
+  create, patch and list `events` (listing is for FLX-19).
 - **DEP-3** Secret access is not cluster-wide: `get` on `secrets` is granted
   by a `Role` in each namespace listed in `gitSecretNamespaces` (default
   `flux-system`), which is where GitRepository credentials live.

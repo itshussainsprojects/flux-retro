@@ -16,6 +16,8 @@ type APIs struct {
 	ImagesOld bool // image kinds are served, but only at an older version
 	Operator  bool // flux-operator's FluxInstance
 	Helm      bool // helm-controller's HelmRelease
+	Charts    bool // source-controller's OCIRepository, where charts come from
+	Instances bool // flux-operator's FluxInstance at v1
 }
 
 // Complete reports whether the controller can run.
@@ -74,6 +76,12 @@ func DetectAPIs(d ServerResources) (APIs, error) {
 	}
 
 	if out.Helm, err = serves(helmGroupVersion, "HelmRelease"); err != nil {
+		return out, err
+	}
+	if out.Charts, err = serves(sourceGroupVersion, "OCIRepository"); err != nil {
+		return out, err
+	}
+	if out.Instances, err = serves(operatorGroup+"/v1", "FluxInstance"); err != nil {
 		return out, err
 	}
 

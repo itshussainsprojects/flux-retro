@@ -34,15 +34,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
 	autov1 "github.com/fluxcd/image-automation-controller/api/v1"
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
 	"github.com/fluxcd/pkg/apis/meta"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/stdr"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -70,7 +74,17 @@ var registry = map[string][]string{
 	"ghcr.io/acme/checkout":        {"1.9.1", "1.9.0", "1.8.2"},
 	"ghcr.io/acme/api":             {"main-20261210", "main-20261202", "main-20261118", "pr-812"},
 	"redis":                        {"7.4.2", "7.4.1", "7.2.7"},
+	// Charts, and Flux itself, are versions in a registry like any other.
+	"ghcr.io/acme/charts/reviews":                        {"1.6.0", "1.5.2", "1.4.0"},
+	"ghcr.io/acme/charts/search":                         {"3.0.0", "2.3.1", "2.3.0"},
+	"ghcr.io/controlplaneio-fluxcd/charts/flux-operator": {"0.40.0", "0.39.0", "0.38.0"},
+	"ghcr.io/fluxcd/flux-manifests":                      {"v2.8.1", "v2.8.0", "v2.7.5", "v2.7.3"},
 }
+
+// operatorShips is the newest Flux each version of the pretend Flux Operator
+// installs. An operator installs only the Flux versions it was built with,
+// which is why Flux is upgraded by two versions and in this order.
+var operatorShips = map[string]string{"0.38.0": "2.7.5", "0.39.0": "2.8.0", "0.40.0": "2.8.1"}
 
 // fleet is the repository Flux applies. Formatting and comments are as a
 // person would write them, to show that commits leave them alone.
@@ -196,6 +210,96 @@ spec:
         - name: agent
           image: registry.internal.example/vault-agent:1.18.2
 `,
+	// A chart pinned at a version: a row of its own, beside whatever it renders.
+	"apps/shop/reviews.yaml": `apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: reviews
+  namespace: shop
+spec:
+  interval: 10m
+  url: oci://ghcr.io/acme/charts/reviews
+  ref:
+    tag: "1.4.0"
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: reviews
+  namespace: shop
+spec:
+  interval: 10m
+  chartRef:
+    kind: OCIRepository
+    name: reviews
+`,
+	// A chart that follows a range: Flux automates it already, with no commit.
+	"apps/shop/search.yaml": `apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: search
+  namespace: shop
+spec:
+  interval: 10m
+  url: oci://ghcr.io/acme/charts/search
+  ref:
+    semver: "2.x"
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: search
+  namespace: shop
+spec:
+  interval: 10m
+  chartRef:
+    kind: OCIRepository
+    name: search
+`,
+	// Flux itself: the operator's chart, and the FluxInstance it serves.
+	"apps/flux-system/flux-operator.yaml": `apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: flux-operator
+  namespace: flux-system
+  annotations:
+    ` + prefix + `/automated: "false"
+spec:
+  interval: 1h
+  url: oci://ghcr.io/controlplaneio-fluxcd/charts/flux-operator
+  ref:
+    tag: "0.38.0"
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: flux-operator
+  namespace: flux-system
+spec:
+  interval: 1h
+  chartRef:
+    kind: OCIRepository
+    name: flux-operator
+`,
+	"apps/flux-system/flux.yaml": `apiVersion: fluxcd.controlplane.io/v1
+kind: FluxInstance
+metadata:
+  name: flux
+  namespace: flux-system
+  annotations:
+    ` + prefix + `/automated: "false"
+spec:
+  distribution:
+    version: "2.7.3"
+    registry: ghcr.io/fluxcd
+  components:
+    - source-controller
+    - kustomize-controller
+    - helm-controller
+    - notification-controller
+    - image-reflector-controller
+    - image-automation-controller
+`,
 }
 
 // Workloads that are in the cluster but not in the repository.
@@ -282,8 +386,18 @@ func main() {
 		fluxtest.Kustomization("./apps", sha),
 	}
 	for _, m := range manifests(fleet) {
-		objs = append(objs, fluxtest.Deployment(t, m))
+		switch kindOf(m) {
+		case "Deployment":
+			objs = append(objs, fluxtest.Deployment(t, m))
+		case "OCIRepository":
+			objs = append(objs, pulled(fluxtest.Chart(t, m)))
+		case "HelmRelease":
+			objs = append(objs, fluxtest.HelmRelease(t, m))
+		case "FluxInstance":
+			objs = append(objs, fluxtest.Instance(t, m, "v2.7.3"))
+		}
 	}
+	objs = append(objs, operatorDeployment("0.38.0"))
 	for _, m := range strings.Split(strays, "\n---\n") {
 		var d appsv1.Deployment
 		if err := yaml.Unmarshal([]byte(m), &d); err != nil {
@@ -298,11 +412,12 @@ func main() {
 	bot := gitops.Identity{Name: "flux-retro", Email: "flux-retro@users.noreply.example.com"}
 	writer := &gitops.Writer{Repos: &gitops.Repos{WorkDir: filepath.Join(dir, "work"), Bot: bot}, Annotations: ann}
 	store := &status.Store{}
-	cfg := controller.Config{ExcludeNamespaces: []string{"flux-system"}}
+	cfg := controller.Config{}
 	rec := &controller.Reconciler{
 		Client: c, APIReader: c,
 		Builder: flux.Builder{Annotations: ann, ScanInterval: 5 * time.Minute, AutomationInterval: 5 * time.Minute, Bot: bot},
 		Config:  cfg, Writer: writer, Status: store,
+		Helm: true, Charts: true, Instances: true,
 	}
 	server := &web.Server{
 		Reader: c, Client: c, APIReader: c,
@@ -313,7 +428,8 @@ func main() {
 		// stage decides what the server is told it serves.
 		APIs: func(context.Context) web.APIs {
 			at := stage.Load()
-			return web.APIs{Flux: at > noFlux, Images: at > noImages, Operator: at > noFlux}
+			flux := at > noFlux
+			return web.APIs{Flux: flux, Images: at > noImages, Operator: flux, Helm: flux, Charts: flux, Instances: flux}
 		},
 		ControllerRunning: func() bool { return stage.Load() > noImages },
 		FluxInstances: func(context.Context) []web.FluxInstance {
@@ -346,6 +462,7 @@ func main() {
 			at := stage.Load()
 			if at > noFlux {
 				p.sync(ctx)
+				p.operate(ctx)
 			}
 			if at <= noImages {
 				continue // setup mode: no image controllers, and flux-retro's controller is not running
@@ -355,7 +472,7 @@ func main() {
 			if at == ready {
 				p.automate(ctx)
 			}
-			for _, ns := range []string{"shop", "payments", "monitoring"} {
+			for _, ns := range []string{"shop", "payments", "monitoring", "flux-system"} {
 				if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: ns}}); err != nil && ctx.Err() == nil {
 					logger.Error(err, "reconcile", "namespace", ns)
 				}
@@ -390,6 +507,9 @@ type demoAuthz struct{}
 
 func (demoAuthz) CanView(context.Context, auth.User, string) bool                 { return true }
 func (demoAuthz) CanWriteRelease(context.Context, auth.User, string, string) bool { return true }
+func (demoAuthz) CanWriteKind(_ context.Context, _ auth.User, _, namespace, _ string) bool {
+	return namespace != "payments"
+}
 func (demoAuthz) CanWrite(_ context.Context, _ auth.User, namespace, _ string) bool {
 	return namespace != "payments"
 }
@@ -405,9 +525,64 @@ func manifests(files map[string]string) []string {
 	sort.Strings(names)
 	var out []string
 	for _, n := range names {
-		out = append(out, files[n])
+		for _, doc := range strings.Split(files[n], "\n---\n") {
+			if strings.TrimSpace(doc) != "" {
+				out = append(out, doc)
+			}
+		}
 	}
 	return out
+}
+
+// kindOf is the kind of a YAML document.
+func kindOf(doc string) string {
+	var meta struct {
+		Kind string `json:"kind"`
+	}
+	_ = yaml.Unmarshal([]byte(doc), &meta)
+	return meta.Kind
+}
+
+// deployments are the documents the pretend kustomize-controller applies as
+// Deployments.
+func deployments(docs []string) []string {
+	var out []string
+	for _, doc := range docs {
+		if kindOf(doc) == "Deployment" {
+			out = append(out, doc)
+		}
+	}
+	return out
+}
+
+// pulled is the pretend source-controller's part for a chart that follows a
+// range: it holds the newest version of the range.
+func pulled(o *sourcev1.OCIRepository) *sourcev1.OCIRepository {
+	if ref := o.Spec.Reference; ref != nil && ref.SemVer != "" {
+		if c, err := semver.NewConstraint(ref.SemVer); err == nil {
+			for _, tag := range registry[strings.TrimPrefix(o.Spec.URL, "oci://")] {
+				if v, err := semver.NewVersion(tag); err == nil && c.Check(v) {
+					o.Status.Artifact = &meta.Artifact{Revision: tag + "@sha256:demo"}
+					break
+				}
+			}
+		}
+	}
+	return o
+}
+
+// operatorDeployment is the Flux Operator as its chart renders it.
+func operatorDeployment(version string) *appsv1.Deployment {
+	d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "flux-system", Name: "flux-operator", UID: "uid-flux-operator",
+		Labels: map[string]string{
+			"app.kubernetes.io/name": "flux-operator",
+			flux.HelmNameLabel:       "flux-operator",
+			flux.HelmNamespaceLabel:  "flux-system",
+		},
+	}}
+	d.Spec.Template.Spec.Containers = []corev1.Container{{Name: "manager", Image: "ghcr.io/controlplaneio-fluxcd/flux-operator:v" + version}}
+	return d
 }
 
 // demoT lets the test fixtures run outside `go test`.
@@ -472,7 +647,11 @@ func (p *pretend) installImageControllers(ctx context.Context) {
 	}
 	p.images = true
 	for _, name := range []string{"image-reflector-controller", "image-automation-controller"} {
-		d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: name, UID: types.UID("uid-" + name)}}
+		d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "flux-system", Name: name, UID: types.UID("uid-" + name),
+			// As the Flux Operator labels what it installs for a FluxInstance.
+			Labels: map[string]string{flux.InstanceNameLabel: "flux", flux.InstanceNamespaceLabel: "flux-system"},
+		}}
 		if err := p.c.Create(ctx, d); err != nil {
 			p.log.Error(err, "create", "deployment", name)
 			continue
@@ -497,8 +676,96 @@ func (p *pretend) sync(ctx context.Context) {
 	if time.Since(p.since) < 4*time.Second {
 		return
 	}
-	fluxtest.Sync(&demoT{}, p.c, head, manifests(p.files())...)
+	docs := manifests(p.files())
+	for _, doc := range docs {
+		p.apply(ctx, doc)
+	}
+	fluxtest.Sync(&demoT{}, p.c, head, deployments(docs)...)
 	p.log.Info("applied", "revision", head[:7])
+}
+
+// apply is kustomize-controller for the two kinds that are not Deployments,
+// and source-controller pulling the chart an OCIRepository asks for.
+func (p *pretend) apply(ctx context.Context, doc string) {
+	t := &demoT{}
+	switch kindOf(doc) {
+	case "OCIRepository":
+		want := pulled(fluxtest.Chart(t, doc))
+		var live sourcev1.OCIRepository
+		if err := p.c.Get(ctx, client.ObjectKeyFromObject(want), &live); err != nil {
+			return
+		}
+		live.Annotations, live.Spec, live.Status = want.Annotations, want.Spec, want.Status
+		_ = p.c.Update(ctx, &live)
+	case "FluxInstance":
+		want := fluxtest.Instance(t, doc, "")
+		live := &unstructured.Unstructured{}
+		live.SetGroupVersionKind(flux.InstanceGVK)
+		if err := p.c.Get(ctx, client.ObjectKeyFromObject(want), live); err != nil {
+			return
+		}
+		live.SetAnnotations(want.GetAnnotations())
+		live.Object["spec"] = want.Object["spec"]
+		_ = p.c.Update(ctx, live)
+	}
+}
+
+// operate is helm-controller upgrading the Flux Operator to its chart's
+// version, and then the operator itself: it installs the Flux that the
+// FluxInstance asks for if it ships it, and says in an Event when it ships a
+// newer one.
+func (p *pretend) operate(ctx context.Context) {
+	var chart sourcev1.OCIRepository
+	if err := p.c.Get(ctx, types.NamespacedName{Namespace: "flux-system", Name: "flux-operator"}, &chart); err != nil || chart.Spec.Reference == nil {
+		return
+	}
+	version := chart.Spec.Reference.Tag
+	ships, err := semver.NewVersion(operatorShips[version])
+	if err != nil {
+		return
+	}
+	var d appsv1.Deployment
+	if err := p.c.Get(ctx, types.NamespacedName{Namespace: "flux-system", Name: "flux-operator"}, &d); err == nil {
+		if image := "ghcr.io/controlplaneio-fluxcd/flux-operator:v" + version; d.Spec.Template.Spec.Containers[0].Image != image {
+			d.Spec.Template.Spec.Containers[0].Image = image
+			_ = p.c.Update(ctx, &d)
+			p.log.Info("the Flux Operator was upgraded", "version", version, "installs Flux up to", ships.String())
+		}
+	}
+
+	u := &unstructured.Unstructured{}
+	u.SetGroupVersionKind(flux.InstanceGVK)
+	if err := p.c.Get(ctx, types.NamespacedName{Namespace: "flux-system", Name: "flux"}, u); err != nil {
+		return
+	}
+	asked, _, _ := unstructured.NestedString(u.Object, "spec", "distribution", "version")
+	want, err := semver.NewVersion(asked)
+	if err != nil {
+		return
+	}
+	cond := map[string]any{"type": meta.ReadyCondition, "status": "True", "reason": "ReconciliationSucceeded", "observedGeneration": u.GetGeneration()}
+	st := map[string]any{"lastAppliedRevision": flux.InstanceRunning(u) + "@sha256:demo"}
+	if want.GreaterThan(ships) {
+		cond["status"], cond["reason"] = "False", "BuildFailed"
+		cond["message"] = fmt.Sprintf("version %s: no match found for semver", asked)
+	} else {
+		st["lastAppliedRevision"] = "v" + want.String() + "@sha256:demo"
+	}
+	st["conditions"] = []any{cond}
+	if was, _, _ := unstructured.NestedString(u.Object, "status", "lastAppliedRevision"); was != st["lastAppliedRevision"] {
+		u.Object["status"] = st
+		_ = p.c.Update(ctx, u)
+		p.log.Info("the Flux Operator installed Flux", "version", st["lastAppliedRevision"])
+	}
+	if want.LessThan(ships) {
+		ev := &corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Namespace: "flux-system", Name: "flux.outdated-" + ships.String()},
+			InvolvedObject: corev1.ObjectReference{Kind: flux.KindInstance, Namespace: "flux-system", Name: "flux"},
+			Type:           corev1.EventTypeNormal, Reason: flux.OutdatedReason,
+			Message: fmt.Sprintf("Flux v%s is outdated, the latest stable version is v%s", want, ships),
+		}
+		_ = p.c.Create(ctx, ev) // already there on every tick but the first
+	}
 }
 
 // reflect is image-reflector-controller.
@@ -558,8 +825,9 @@ func pick(pol *imagev1.ImagePolicy, tags []string) string {
 			}
 		}
 		if sv := pol.Spec.Policy.SemVer; sv != nil {
-			major := strings.SplitN(strings.TrimLeft(sv.Range, "^~>=v "), ".", 2)[0]
-			if _, err := strconv.Atoi(major); err == nil && !strings.HasPrefix(t, major+".") {
+			c, err := semver.NewConstraint(sv.Range)
+			v, verr := semver.NewVersion(t)
+			if err != nil || verr != nil || !c.Check(v) {
 				continue
 			}
 		}
@@ -572,6 +840,10 @@ func pick(pol *imagev1.ImagePolicy, tags []string) string {
 }
 
 var marked = regexp.MustCompile(`(?m)^(\s*(?:- )?image:\s*)(\S+):(\S+)(\s*# \{"\$imagepolicy": "([^":]+):([^":]+)"\})\s*$`)
+
+// markedTag is a line whose marker sets a tag alone: a chart's version, or
+// Flux's.
+var markedTag = regexp.MustCompile(`(?m)^(\s*(?:tag|version):\s*"?)([^"\s]+)("?\s*# \{"\$imagepolicy": "([^":]+):([^":]+):tag"\})\s*$`)
 
 // automate is image-automation-controller: it moves marked lines to the
 // policy's latest tag and pushes.
@@ -595,6 +867,18 @@ func (p *pretend) automate(ctx context.Context) {
 			if latest := pol.Status.LatestRef.Tag; latest != m[3] {
 				what = append(what, fmt.Sprintf("- %s:%s: %s:%s -> %s:%s", m[5], m[6], m[2], m[3], m[2], latest))
 				return m[1] + m[2] + ":" + latest + m[4]
+			}
+			return line
+		})
+		next = markedTag.ReplaceAllStringFunc(next, func(line string) string {
+			m := markedTag.FindStringSubmatch(line)
+			var pol imagev1.ImagePolicy
+			if err := p.c.Get(ctx, types.NamespacedName{Namespace: m[4], Name: m[5]}, &pol); err != nil || pol.Status.LatestRef == nil {
+				return line
+			}
+			if latest := pol.Status.LatestRef.Tag; latest != m[2] {
+				what = append(what, fmt.Sprintf("- %s:%s:tag: %s -> %s", m[4], m[5], m[2], latest))
+				return m[1] + latest + m[3]
 			}
 			return line
 		})

@@ -16,6 +16,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -42,6 +43,9 @@ func Scheme() *runtime.Scheme {
 			panic(err)
 		}
 	}
+	// The Flux Operator's FluxInstance is read without its Go types.
+	s.AddKnownTypeWithName(flux.InstanceGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(flux.InstanceGVK.GroupVersion().WithKind(flux.KindInstance+"List"), &unstructured.UnstructuredList{})
 	return s
 }
 
@@ -118,6 +122,110 @@ func HelmRelease(t testing.TB, manifest string) *helmv2.HelmRelease {
 		Type: meta.ReadyCondition, Status: metav1.ConditionTrue, Reason: "UpgradeSucceeded", ObservedGeneration: 1,
 	}}
 	return &hr
+}
+
+// Chart decodes an OCIRepository manifest, labels it as applied by the
+// fixture Kustomization and reports it as fetched: source-controller has
+// seen its one generation, it is Ready and holds the tag it asks for.
+func Chart(t testing.TB, manifest string) *sourcev1.OCIRepository {
+	t.Helper()
+	var o sourcev1.OCIRepository
+	if err := yaml.Unmarshal([]byte(manifest), &o); err != nil {
+		t.Fatalf("bad manifest: %v", err)
+	}
+	if o.Namespace == "" {
+		o.Namespace = "default"
+	}
+	if o.Labels == nil {
+		o.Labels = map[string]string{}
+	}
+	o.Labels[flux.KustomizeNameLabel] = KustomizationKey.Name
+	o.Labels[flux.KustomizeNamespaceLabel] = KustomizationKey.Namespace
+	o.UID = types.UID("uid-oci-" + o.Name)
+	o.Generation = 1
+	o.Status.ObservedGeneration = 1
+	o.Status.Conditions = []metav1.Condition{{
+		Type: meta.ReadyCondition, Status: metav1.ConditionTrue, Reason: "Succeeded", ObservedGeneration: 1,
+	}}
+	if ref := o.Spec.Reference; ref != nil && ref.Tag != "" {
+		o.Status.Artifact = &meta.Artifact{Revision: ref.Tag + "@sha256:0000"}
+	}
+	return &o
+}
+
+// Instance decodes a FluxInstance manifest, labels it as applied by the
+// fixture Kustomization and reports it as installed: the operator has seen
+// its one generation, it is Ready and running is the Flux version applied
+// (such as "v2.6.1").
+func Instance(t testing.TB, manifest, running string) *unstructured.Unstructured {
+	t.Helper()
+	u := &unstructured.Unstructured{}
+	if err := yaml.Unmarshal([]byte(manifest), &u.Object); err != nil {
+		t.Fatalf("bad manifest: %v", err)
+	}
+	if u.GetNamespace() == "" {
+		u.SetNamespace("default")
+	}
+	labels := u.GetLabels()
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	labels[flux.KustomizeNameLabel] = KustomizationKey.Name
+	labels[flux.KustomizeNamespaceLabel] = KustomizationKey.Namespace
+	u.SetLabels(labels)
+	u.SetUID(types.UID("uid-flux-" + u.GetName()))
+	u.SetGeneration(1)
+	status := map[string]any{
+		"conditions": []any{map[string]any{
+			"type": meta.ReadyCondition, "status": "True", "reason": "ReconciliationSucceeded", "observedGeneration": int64(1),
+		}},
+	}
+	if running != "" {
+		status["lastAppliedRevision"] = running + "@sha256:0000"
+	}
+	u.Object["status"] = status
+	return u
+}
+
+// SyncChart plays Flux's part after a commit that changes an OCIRepository:
+// the live object takes the manifest's annotations and spec, and
+// source-controller fetches what it now asks for.
+func SyncChart(t testing.TB, c client.Client, sha, manifest string) {
+	t.Helper()
+	ctx := context.Background()
+	want := Chart(t, manifest)
+	var live sourcev1.OCIRepository
+	if err := c.Get(ctx, client.ObjectKeyFromObject(want), &live); err != nil {
+		t.Fatal(err)
+	}
+	live.Annotations = want.Annotations
+	live.Spec = want.Spec
+	live.Status = want.Status
+	if err := c.Update(ctx, &live); err != nil {
+		t.Fatal(err)
+	}
+	Sync(t, c, sha)
+}
+
+// SyncInstance plays Flux's and the operator's part after a commit that
+// changes a FluxInstance: the live object takes the manifest's annotations
+// and spec, and the operator installs running.
+func SyncInstance(t testing.TB, c client.Client, sha, manifest, running string) {
+	t.Helper()
+	ctx := context.Background()
+	want := Instance(t, manifest, running)
+	live := &unstructured.Unstructured{}
+	live.SetGroupVersionKind(flux.InstanceGVK)
+	if err := c.Get(ctx, client.ObjectKeyFromObject(want), live); err != nil {
+		t.Fatal(err)
+	}
+	live.SetAnnotations(want.GetAnnotations())
+	live.Object["spec"] = want.Object["spec"]
+	live.Object["status"] = want.Object["status"]
+	if err := c.Update(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	Sync(t, c, sha)
 }
 
 // Rendered decodes a Deployment manifest and labels it the way

@@ -19,19 +19,28 @@ rules:
   - apiGroups: ["source.toolkit.fluxcd.io"]
     resources: ["gitrepositories"]
     verbs: ["get", "list", "watch", "patch"]
+  # A chart's version is the tag of the OCIRepository it is pulled from (DSC-10).
+  - apiGroups: ["source.toolkit.fluxcd.io"]
+    resources: ["ocirepositories"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["image.toolkit.fluxcd.io"]
     resources: ["imagerepositories", "imagepolicies", "imageupdateautomations"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # Read-only, and only used to tailor the setup instructions (WEB-15).
+  # Read-only: Flux's own version is a FluxInstance's (DSC-12), and the setup
+  # instructions are worded for it (WEB-15).
   - apiGroups: ["fluxcd.controlplane.io"]
     resources: ["fluxinstances"]
-    verbs: ["get", "list"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["authorization.k8s.io"]
     resources: ["subjectaccessreviews"]
     verbs: ["create"]
   - apiGroups: ["", "events.k8s.io"]
     resources: ["events"]
     verbs: ["create", "patch"]
+  # The Flux Operator says in an Event which Flux it can install (FLX-19).
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

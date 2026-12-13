@@ -203,10 +203,11 @@ spec:
   image, so an `ImageRepository` on `spec.url` without the `oci://` lists its
   versions, using the OCIRepository's `secretRef`. Default policy `semver:*`.
 - **Annotations** go on the OCIRepository: it is the object whose line
-  changes, and one may feed several HelmReleases. The dashboard shows the
-  chart as a row of each release that uses it.
-- **In the dashboard** a release then has up to two kinds of thing to follow:
-  its chart version and its images. Each has its own policy, lock and history.
+  changes, and one may feed several HelmReleases.
+- **In the dashboard** the chart is a row of its own, `namespace:chart/name`,
+  that names the releases installing it. A release then has up to two kinds
+  of thing to follow, its chart version and its images, each with its own
+  policy, lock and history.
 
 ### C. Flux itself: the Flux Operator's release and the FluxInstance
 
@@ -226,9 +227,9 @@ on the test cluster and with the operator's own tools:
 - **The catch is the order.** An operator release installs only the Flux
   versions it ships. Asked for 2.10.2, operator 0.64.1 answers "no match
   found" and the FluxInstance stops reconciling; 0.65.0 installs it. A
-  marker on the Flux version can therefore run ahead of the operator. Either
-  flux-retro holds the Flux version back until the operator that carries it
-  is running, or it leaves the exact version alone and offers the range.
+  marker on the Flux version can therefore run ahead of the operator, so
+  flux-retro must hold the Flux version back until the operator that
+  carries it is running.
 - **The simpler automation is a range, and Flux has it built in.**
   `version: "2.x"` on the FluxInstance and `ref.semver: "0.x"` on the chart's
   OCIRepository follow new releases with no `ImageRepository`, `ImagePolicy`
@@ -236,13 +237,40 @@ on the test cluster and with the operator's own tools:
   order by construction: the operator upgrades, then brings Flux to the
   newest version it ships. The price is that Git no longer says which
   version runs and nobody reviews a bump.
-- **What flux-retro does with that.** A line that already follows a range is
-  shown as automated by Flux itself, with the version running now (from the
-  OCIRepository's artifact, or the FluxInstance's `lastAppliedRevision`),
-  and is left alone. Asked to automate a chart version or the Flux version,
-  it offers both ways: one commit that turns the pin into a range, or the
-  marker and the three objects for those who want every bump in Git.
-  Recommended first for Flux itself, where the order matters.
+- **What flux-retro does with that: it recognises a range, and does not
+  write one.** `ImageUpdateAutomation` stays the way flux-retro offers, for
+  everything: it is the one that leaves Git saying what ran when. A range is
+  another mode of automation, not a lesser one, so a line that already
+  follows a range (`ref.semver` on an OCIRepository, a range in the
+  FluxInstance's version, anywhere Flux takes one) is shown as automated by
+  Flux itself, with the version running now (from the OCIRepository's
+  artifact, or the FluxInstance's `lastAppliedRevision`), and flux-retro does
+  not press "Automate" on it. The guide names the range as easy mode. It is
+  a one-line change and needs no training wheels, so there is no button
+  that makes it.
+- **Flux is one thing to automate, not two.** Nobody should have to know
+  that the operator's release and the FluxInstance must both move, and in
+  which order. The dashboard shows a row, Flux, and automating it sets up
+  both lines in one commit: the chart version of the operator's release and
+  the Flux version, with the Flux version held until the operator that ships
+  it runs. The operator's chart keeps its own row as well, as any chart has.
+- **It depends on how Flux got there**, which flux-retro can tell:
+  - *No Flux Operator* (no FluxInstance; `flux bootstrap` or plain
+    manifests). Nothing of this part applies; the row says how Flux is
+    installed and that flux-retro does not upgrade it.
+  - *The operator's release and the FluxInstance are both applied from Git*
+    (each carries the labels of a Flux Kustomization). Their lines are where
+    Git has them. Automate in place; never suggest putting them elsewhere.
+  - *The FluxInstance is in Git, the operator was installed by hand* (a Helm
+    release with no HelmRelease, or bare manifests). Suggest a HelmRelease
+    and its OCIRepository for the operator, in the path the FluxInstance is
+    applied from, adopting the release that is there, and show the files.
+  - *Neither is in Git.* Offer to track both: the same two objects and the
+    FluxInstance as it is on the cluster, written to a path a Flux
+    Kustomization applies.
+
+  "In Git" means the object carries `kustomize.toolkit.fluxcd.io/name` and
+  `/namespace`, the same test as for every other workload (DSC-1).
 - **Discovery.** The controllers' Deployments carry
   `fluxcd.controlplane.io/name` and `/namespace`; the FluxInstance carries
   the Kustomization labels like anything else Flux applies. Today they are
@@ -254,6 +282,51 @@ on the test cluster and with the operator's own tools:
   ships the Flux version asked for. So this is also the first real case of
   open question 2.
 
+**Where B and C stand.** Written and tested on the branch `helm-releases`,
+and run in the demo (`make demo`), which now has two charts, a Flux Operator
+release and a FluxInstance. Not yet in a candidate, and not yet run on a
+cluster.
+
+- *Charts.* An OCIRepository that a HelmRelease installs from, or that is
+  marked as a Helm chart, is a row. Track, automate, lock, set a version and
+  the history work as for an image; the marker goes on `spec.ref.tag`.
+- *Ranges.* A row whose line already follows a range reads "Flux follows
+  2.x", counts as automated, and has no "Automate". flux-retro never writes
+  a range and never writes over one.
+- *Flux.* A FluxInstance is one row, with the controllers it installs listed
+  inside it instead of being rows that nothing applies. Its version is held
+  to what the running operator installs: the range of the policy is narrowed
+  to that version, and widens when the operator is upgraded. The limit is
+  read from what the operator has installed and from the event it writes
+  when a newer Flux is out, never from a registry. A newer Flux is shown as
+  out of reach, with the reason, and is not offered.
+- *The pair.* Automating the Flux row automates the operator's chart in the
+  same commit when both are in the same repository and branch, and the
+  review says so. Where they are not, or one already follows a range, the
+  row says what is missing.
+- *How Flux got there.* Where there is a FluxInstance, the cases above are
+  told apart, and the two that lack something in Git show the manifests to
+  add. They are shown, not written: flux-retro does not create files in Git
+  yet. A cluster with no FluxInstance has no Flux row: its controllers stay
+  ordinary rows (see 0.4.0).
+
+Not done:
+
+1. Trying it on the cluster. The Podinfo fixture can show a chart; the
+   cluster's own Flux lines are on a branch that takes pull requests only,
+   so they wait for the branch push below.
+2. Writing the suggested manifests to Git.
+3. The operator's Deployment is still a row beside its chart's row. Its
+   image comes from the chart's default, so the row has nothing to automate
+   and should say that the chart is the row to use.
+4. A Flux version written in Git without the `v` (`2.10.1`) gains one at the
+   first automated commit, because the tags have it. The operator accepts
+   both.
+5. The limit is found only for the Flux distribution from `ghcr.io/fluxcd`.
+   Another registry in the FluxInstance is shown and not automated.
+6. flux-retro looks for the OCIRepository and FluxInstance APIs when it
+   starts. An operator installed afterwards is seen at the next restart.
+
 ### Needed by both
 
 - **Push to a branch other than the one Flux deploys.** With a protected
@@ -262,8 +335,9 @@ on the test cluster and with the operator's own tools:
   `flux-retro/updates`) and a person merges the pull request. A change that is
   pushed and not yet merged gets its own state, in place of today's
   `WaitingForSync`. Opening the pull request itself is not in this release.
-- **Permissions.** Read `HelmRelease` and `OCIRepository` cluster-wide. No new
-  write access to the cluster.
+- **Permissions.** Read `HelmRelease`, `OCIRepository` and `FluxInstance`
+  cluster-wide, and list Events (the operator's word on which Flux it
+  installs). No new write access to the cluster.
 - **Spec first.** New requirements in `docs/spec` for discovery, location and
   refusals, each cited by a test, before the code; the kind end-to-end run
   gains a HelmRelease and an OCIRepository.
@@ -346,6 +420,33 @@ and not a release before it, is where the project states its purpose plainly.
 - **Leaving.** The guide ends with how to remove flux-retro and keep the
   automation: the objects and markers it made are plain Flux and go on
   working without it.
+
+## 0.4.0
+
+**From `flux bootstrap` to the Flux Operator.** Part C of 0.1.0 starts from a
+FluxInstance. A cluster that was bootstrapped has none, so it has no Flux row
+and nothing to automate Flux with. The Flux Operator can take such a cluster
+over without downtime, and its
+[migration guide](https://fluxoperator.dev/docs/guides/migration/) says how in
+a page. flux-retro would walk through that page with the cluster's own
+values filled in. The number may change; it comes after writing new files to
+Git, which the suggestions of part C need first.
+
+- **Which Flux is running**, read from the labels and annotations of the
+  controllers' Deployments, so there is a Flux row with a version before
+  there is a FluxInstance to ask.
+- **The FluxInstance that matches what runs**: the same version and
+  components, the sync source, branch and path of the bootstrap, and the
+  patches from `flux-system/kustomization.yaml`, as the guide asks. With the
+  operator's release beside it, the way part C suggests one.
+- **The clean-up, last and as its own commit**: deleting the bootstrap's
+  `flux-system` directory from the repository, the long
+  `gotk-components.yaml` with Flux's CRDs in it. Only after the guide's
+  check holds: the FluxInstance is ready and the operator, not the
+  bootstrap's Kustomization, owns Flux. flux-retro does not offer the commit
+  before that.
+- **After it**, the cluster is in the paired case of part C and Flux is
+  automated like anything else.
 
 ## Not scheduled
 

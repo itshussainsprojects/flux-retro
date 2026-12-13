@@ -92,3 +92,12 @@ Enabled with `--legacy-annotations`.
   Deployment are the chart's, are lost at the next upgrade, and are never
   read. They hold for every Deployment the release renders, and a container
   name in them selects that container in each.
+
+## Charts and FluxInstances
+
+- **ANN-19** For a chart (DSC-10) and for a FluxInstance (DSC-12) the
+  annotations are the object's own: those of the OCIRepository or of the
+  FluxInstance, read in the cluster and written to its document in Git. The
+  object has one version line, named `chart` for a chart and `flux` for a
+  FluxInstance, and that name stands where a container's name does: in
+  `P/containers`, and in the per-container forms of the policy annotations.

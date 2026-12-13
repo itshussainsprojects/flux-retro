@@ -18,7 +18,6 @@ import (
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -164,7 +163,10 @@ func run(o options) error {
 	}
 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
-		Scheme:                 scheme,
+		Scheme: scheme,
+		// FluxInstances are read as unstructured objects; without this every
+		// such read would go to the API server.
+		Client:                 client.Options{Cache: &client.CacheOptions{Unstructured: true}},
 		Metrics:                metricsserver.Options{BindAddress: o.metricsAddr},
 		HealthProbeBindAddress: o.probeAddr,
 	})
@@ -206,7 +208,7 @@ func run(o options) error {
 	defer stop()
 	controllerRunning := apis.Complete()
 	if controllerRunning {
-		reconciler.Helm = apis.Helm
+		reconciler.Helm, reconciler.Charts, reconciler.Instances = apis.Helm, apis.Charts, apis.Instances
 		if err := reconciler.SetupWithManager(mgr); err != nil {
 			return err
 		}
@@ -372,10 +374,10 @@ func splitList(s string) []string {
 // eventSink adapts the manager's recorder to the controller's needs.
 type eventSink struct{ recorder events.EventRecorder }
 
-func (s eventSink) Event(d *appsv1.Deployment, warning bool, reason, message string) {
+func (s eventSink) Event(o client.Object, warning bool, reason, message string) {
 	eventType := corev1.EventTypeNormal
 	if warning {
 		eventType = corev1.EventTypeWarning
 	}
-	s.recorder.Eventf(d, nil, eventType, reason, "Reconcile", "%s", message)
+	s.recorder.Eventf(o, nil, eventType, reason, "Reconcile", "%s", message)
 }

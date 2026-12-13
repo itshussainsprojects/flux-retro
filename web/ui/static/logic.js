@@ -20,6 +20,9 @@ const SOURCE_REASONS = {
   UnsupportedSource: "Source is not a GitRepository",
   UnsupportedRef: "GitRepository does not track a branch",
   UnsupportedProvider: "Git provider is not supported",
+  DigestPinned: "Pinned by digest: there is no version in Git to follow",
+  VersionUnset: "No version is pinned in Git",
+  UnsupportedRegistry: "Flux is installed from a registry whose releases flux-retro does not follow",
 };
 
 export function shortSHA(sha) {
@@ -47,14 +50,52 @@ export function repoShort(url) {
 
 // ---- the Deploy table (UI-1) ----
 
+// ---- kinds of row (UI-18) ----
+
+// A row is a Deployment, or something with one version line: a chart (the
+// OCIRepository a HelmRelease takes it from) or a FluxInstance.
+const KIND_WORDS = { Deployment: "deployment", OCIRepository: "chart", FluxInstance: "flux" };
+
+export function kindOf(w) {
+  return (w && w.kind) || "Deployment";
+}
+
 // workloadId is how a workload is named in the table: the namespace and kind
 // are context, the name is what the eye looks for.
 export function workloadId(w) {
-  return { prefix: `${w.namespace}:deployment/`, name: w.name, text: `${w.namespace}:deployment/${w.name}` };
+  const prefix = `${w.namespace}:${KIND_WORDS[kindOf(w)] || "deployment"}/`;
+  return { prefix, name: w.name, text: prefix + w.name };
 }
 
+// workloadKey tells rows apart. A chart and the Deployment it renders often
+// share a name, so other kinds carry theirs; a name holds no colon.
 export function workloadKey(w) {
-  return `${w.namespace}/${w.name}`;
+  const kind = kindOf(w);
+  return kind === "Deployment" ? `${w.namespace}/${w.name}` : `${w.namespace}/${KIND_WORDS[kind]}:${w.name}`;
+}
+
+// workloadLabel names a workload in a sentence, the way commits do.
+export function workloadLabel(w) {
+  const name = `${w.namespace}/${w.name}`;
+  return { OCIRepository: "chart " + name, FluxInstance: "Flux " + name }[kindOf(w)] || name;
+}
+
+// versionLine says what a row's version is and where Git keeps it.
+function versionLine(w) {
+  return (
+    { OCIRepository: "the chart version (spec.ref.tag)", FluxInstance: "the Flux version (spec.distribution.version)" }[kindOf(w)] ||
+    "the image line"
+  );
+}
+
+// followsNote explains a row that follows a range by itself (UI-19). That is
+// automation already, of a simpler kind: nothing to set up, and no commit
+// per upgrade. flux-retro shows it and does not offer to replace it.
+export function followsNote(w) {
+  return (
+    `Follows the range ${w.follows}: Flux installs each new version in it by itself, with no commit. ` +
+    "That is automation in its simplest form. For a Git history of what ran when, pin one version in Git and automate it here."
+  );
 }
 
 // imageShort drops the registry host, which is rarely what tells two images
@@ -106,6 +147,15 @@ export function credentialsNote(c) {
 export function newerNote(w, c) {
   if (!w.tracked || !c.selected || !c.newest) return null;
   const policy = c.policy || "the policy";
+  const cap = w.flux && w.flux.cap;
+  if (kindOf(w) === "FluxInstance" && cap && laterVersion(c.newest, cap)) {
+    // Not the range but the operator holds Flux back (UI-20).
+    return {
+      tag: c.newest,
+      text: `newer: ${c.newest}`,
+      title: `Flux ${c.newest} is out, and the Flux Operator that runs installs up to ${cap}. Upgrade the operator first.`,
+    };
+  }
   return {
     tag: c.newest,
     text: `newer: ${c.newest}`,
@@ -119,10 +169,11 @@ export function workloadKinds(w) {
   const kinds = new Set();
   const problems = (w.reasons || []).some((r) => !r.waiting);
   if (w.invalid || problems || w.containers.some((c) => c.status === "error")) kinds.add("problems");
-  if (w.automated) kinds.add("automated");
+  // Following a range is automation too, done by Flux alone (UI-19).
+  if (w.automated || w.follows) kinds.add("automated");
   if (w.locked) kinds.add("locked");
-  if (w.containers.some((c) => c.status === "update-available")) kinds.add("updates");
-  if (!w.tracked && !w.invalid) kinds.add("untracked");
+  if (!w.follows && w.containers.some((c) => c.status === "update-available")) kinds.add("updates");
+  if (!w.tracked && !w.invalid && !w.follows) kinds.add("untracked");
   return kinds;
 }
 
@@ -150,7 +201,7 @@ export function filterWorkloads(workloads, { text = "", kind = "all" } = {}) {
   const terms = text.toLowerCase().split(/\s+/).filter(Boolean);
   return workloads.filter((w) => {
     if (kind !== "all" && !workloadKinds(w).has(kind)) return false;
-    const hay = [w.namespace, w.name, ...w.containers.flatMap((c) => [c.name, c.image, c.tag])]
+    const hay = [w.namespace, w.name, KIND_WORDS[kindOf(w)], ...w.containers.flatMap((c) => [c.name, c.image, c.tag])]
       .join(" ")
       .toLowerCase();
     return terms.every((t) => hay.includes(t));
@@ -171,7 +222,8 @@ export function lockNote(w) {
 export function writeBlock(w) {
   if (w.blocked) return w.blocked;
   if (!w.source.writable) return SOURCE_REASONS[w.source.reason] || w.source.message || "No writable Git source";
-  if (!w.canWrite) return "Read-only: you may not patch this Deployment";
+  if (w.follows) return followsNote(w);
+  if (!w.canWrite) return `Read-only: you may not patch this ${kindOf(w)}`;
   if (w.pending) return "A change is waiting for Flux to apply it";
   return "";
 }
@@ -207,6 +259,7 @@ export function controls(w) {
 // updateCell is what the "Update" column offers for a container.
 export function updateCell(w, c) {
   const ctl = controls(w).update[c.name];
+  if (w.follows && w.source.writable) return { kind: "text", label: "Upgraded by Flux", title: followsNote(w) };
   if (w.automated && !w.locked) {
     if (c.latest && c.latest !== c.tag) return { kind: "text", label: "Updating…", title: `Flux is moving this to ${c.latest}` };
     return { kind: "text", label: c.latest ? "Up to date" : "Automated" };
@@ -226,6 +279,9 @@ export function updateCell(w, c) {
 // button that turns automation on, or the mark that it is on. Turning it off
 // is in the detail, where it cannot be hit by accident (UI-14).
 export function automateCell(w) {
+  // A range in Git is automation that is already there: no button, and no
+  // suggestion that something is missing (UI-19).
+  if (w.follows) return { kind: "follows", label: `Flux follows ${w.follows}`, title: followsNote(w) };
   if (w.automated) return { kind: "on", label: "Automated: Flux releases new tags that match the policy" };
   if (!w.source.writable) return { kind: "none" };
   const ctl = controls(w).automate;
@@ -244,10 +300,19 @@ export function canPick(w) {
   return releaseCandidates([w]).length > 0;
 }
 
+// beyondCap says a version of Flux is newer than the Flux Operator that runs
+// installs: the operator would refuse it, so it is shown and not offered
+// (UI-20).
+export function beyondCap(w, tag) {
+  const cap = w && w.flux && w.flux.cap;
+  return kindOf(w) === "FluxInstance" && !!cap && laterVersion(tag, cap);
+}
+
 // tagChoices lists the tags offered by "update": Flux's candidates, without
-// the tag already running.
-export function tagChoices(c) {
-  return (c.candidates || []).filter((t) => t && t !== c.tag);
+// the tag already running, and for Flux without what its operator would
+// refuse.
+export function tagChoices(c, w) {
+  return (c.candidates || []).filter((t) => t && t !== c.tag && !beyondCap(w, t));
 }
 
 // ---- workload detail (UI-7) ----
@@ -259,6 +324,9 @@ export function detailView(w, history = []) {
   const key = workloadKey(w);
   return {
     id: workloadId(w),
+    kind: kindOf(w),
+    lineHeading: kindOf(w) === "Deployment" ? (w.containers.length === 1 ? "Container" : "Containers") : "Version",
+    usedBy: w.usedBy || [],
     source: w.source.writable
       ? {
           repository: repoLabel(w.source.url),
@@ -292,10 +360,10 @@ export function detailView(w, history = []) {
       update: ctl.update[c.name],
       releases: [
         ...(c.tag ? [{ tag: c.tag, running: true, latest: c.tag === c.latest }] : []),
-        ...tagChoices(c).map((t) => ({ tag: t, running: false, latest: t === c.latest })),
+        ...tagChoices(c).map((t) => ({ tag: t, running: false, latest: t === c.latest, ...(beyondCap(w, t) ? { beyond: true } : {}) })),
       ],
     })),
-    history: history.filter((e) => (e.workloads || []).some((x) => `${x.namespace}/${x.name}` === key)),
+    history: history.filter((e) => (e.workloads || []).some((x) => workloadKey(x) === key)),
   };
 }
 
@@ -331,19 +399,21 @@ export function refreshDelay(workloads, setup) {
 export function confirmation(action, w, me, detail = {}) {
   const where = `${repoLabel(w.source.url)} (branch ${w.source.branch})`;
   const who = me && (me.name || me.username) ? ` as ${me.name || me.username}` : "";
-  const target = `${w.namespace}/${w.name}`;
+  const target = workloadLabel(w);
   const commit = `This commits to ${where}${who}.`;
+  const line = versionLine(w);
+  const what = kindOf(w) === "Deployment" ? "tags" : "versions";
   switch (action) {
-    case "automate":
-      return {
-        title: `Automate ${target}?`,
-        lines: [
-          commit,
-          "The commit adds the automation annotation and a setter marker on the image line. " +
-            "Flux will then push new tags that match the policy to the same branch, without asking.",
-        ],
-        confirm: "Commit and automate",
-      };
+    case "automate": {
+      const lines = [
+        commit,
+        `The commit adds the automation annotation and a setter marker on ${line}. ` +
+          `Flux will then push new ${what} that match the policy to the same branch, without asking.`,
+      ];
+      const pair = detail.pair;
+      if (pair) lines.push(pair);
+      return { title: `Automate ${target}?`, lines, confirm: "Commit and automate" };
+    }
     case "deautomate":
       return {
         title: `Stop automating ${target}?`,
@@ -371,7 +441,12 @@ export function confirmation(action, w, me, detail = {}) {
     case "update":
       return {
         title: `Release ${target}`,
-        lines: [commit, `The commit sets the tag of container ${detail.container}. Flux applies it on its next sync.`],
+        lines: [
+          commit,
+          kindOf(w) === "Deployment"
+            ? `The commit sets the tag of container ${detail.container}. Flux applies it on its next sync.`
+            : `The commit sets ${line}. Flux applies it on its next sync.`,
+        ],
         confirm: "Release",
       };
     case "lock":
@@ -415,8 +490,11 @@ export function releaseConfirmation(items, me) {
 
 // ---- requests ----
 
+// workloadPath is the API path of a workload. A row that is not a
+// Deployment names its kind (WEB-17).
 function workloadPath(w, leaf) {
-  return `/api/v1/workloads/${encodeURIComponent(w.namespace)}/${encodeURIComponent(w.name)}/${leaf}`;
+  const kind = kindOf(w) === "Deployment" ? "" : `?kind=${encodeURIComponent(kindOf(w))}`;
+  return `/api/v1/workloads/${encodeURIComponent(w.namespace)}/${encodeURIComponent(w.name)}/${leaf}${kind}`;
 }
 
 // currentPolicy is the workload-wide policy as the user would edit it.
@@ -484,6 +562,7 @@ export function planView(res) {
       subject: p.subject,
       author: p.author && p.author.name ? `${p.author.name} <${p.author.email}>` : "",
       changed: !!p.changed,
+      notes: p.notes || [],
       rollout: rolloutLines(p.rollout),
       files: (p.files || []).map((f) => ({
         path: f.path,
@@ -560,7 +639,15 @@ export function releaseRequest(items) {
   return {
     method: "POST",
     path: "/api/v1/releases",
-    body: { updates: items.map(({ w, c, tag }) => ({ namespace: w.namespace, name: w.name, container: c.name, tag })) },
+    body: {
+      updates: items.map(({ w, c, tag }) => ({
+        ...(kindOf(w) === "Deployment" ? {} : { kind: kindOf(w) }),
+        namespace: w.namespace,
+        name: w.name,
+        container: c.name,
+        tag,
+      })),
+    },
   };
 }
 
@@ -578,6 +665,129 @@ export function notices(w) {
   for (const c of w.containers) {
     if (c.needsCredentials) out.push({ level: "error", text: `${c.name}: ${credentialsNote(c)}`, link: FLUX_IMAGE_GUIDE });
     else if (c.status === "error" && c.message) out.push({ level: "error", text: `${c.name}: ${c.message}` });
+  }
+  return out;
+}
+
+// ---- the Flux row (UI-20) ----
+
+// Where the Flux Operator's own documentation explains what flux-retro only
+// points at.
+export const OPERATOR_INSTALL_DOCS = "https://fluxoperator.dev/docs/guides/install/";
+
+// laterVersion reports whether version a is later than version b. A leading
+// "v" does not count. Anything that is not two plain versions is not later.
+export function laterVersion(a, b) {
+  const parse = (v) => /^v?(\d+)\.(\d+)\.(\d+)$/.exec(v || "");
+  const x = parse(a);
+  const y = parse(b);
+  if (!x || !y) return false;
+  for (let i = 1; i <= 3; i++) {
+    if (+x[i] !== +y[i]) return +x[i] > +y[i];
+  }
+  return false;
+}
+
+// operatorChart finds the row whose version is the Flux Operator's: the
+// chart its HelmRelease installs.
+export function operatorChart(w, workloads = []) {
+  const ref = w.flux && w.flux.operator && w.flux.operator.chart;
+  if (!ref) return null;
+  return workloads.find((x) => kindOf(x) === "OCIRepository" && x.namespace === ref.namespace && x.name === ref.name) || null;
+}
+
+// pairNote is the line a confirmation adds when automating Flux also
+// automates its operator's chart (UI-20). "" when it does not.
+export function pairNote(w, workloads = []) {
+  if (kindOf(w) !== "FluxInstance" || !w.flux || w.flux.install !== "paired") return "";
+  const chart = operatorChart(w, workloads);
+  if (!chart || chart.automated || chart.follows) return "";
+  return (
+    `The same commit automates the Flux Operator's chart, ${chart.namespace}/${chart.name}. ` +
+    "Flux is upgraded only as far as the operator that runs installs, so the two go together: the operator first, then Flux."
+  );
+}
+
+// fluxNotes is what the Flux row's detail says beyond its version: how Flux
+// is upgraded here, and what stands in the way of automating it (UI-20).
+// Each note has a level and text; some carry manifests to add to Git, and a
+// link to where the Flux Operator's documentation takes over.
+export function fluxNotes(w, workloads = []) {
+  const f = w.flux;
+  if (kindOf(w) !== "FluxInstance" || !f) return [];
+  const out = [];
+  const op = f.operator;
+  const line = w.containers[0] || {};
+  const chart = operatorChart(w, workloads);
+  const where = f.path ? ` under ${f.path}` : "";
+
+  if (f.cap && line.newest && laterVersion(line.newest, f.cap)) {
+    const upgrade = chart && chart.containers[0] && chart.containers[0].status === "update-available"
+      ? ` Its chart, ${chart.namespace}/${chart.name}, has ${chart.containers[0].latest} available.`
+      : "";
+    out.push({
+      level: "warn",
+      text:
+        `Flux ${line.newest} is out. The Flux Operator that runs${op && op.version ? ` (${op.version})` : ""} installs up to ${f.cap}, ` +
+        `and would refuse a newer one, so flux-retro does not offer it. Upgrade the operator first.${upgrade}`,
+    });
+  }
+
+  switch (f.install) {
+    case "paired":
+      if (chart && chart.follows) {
+        out.push({ level: "info", text: `The Flux Operator's chart, ${chart.namespace}/${chart.name}, follows the range ${chart.follows}: Flux keeps the operator current by itself.` });
+      } else if (chart && w.automated && !chart.automated) {
+        out.push({
+          level: "warn",
+          text: `Flux is automated and its operator is not. Flux will stop at ${f.cap || "what the operator installs"} until the operator's chart, ${chart.namespace}/${chart.name}, is upgraded: automate that row too.`,
+        });
+      } else if (chart && !w.automated) {
+        out.push({
+          level: "info",
+          text: `Flux is upgraded by two versions: this one, and the Flux Operator's chart, ${chart.namespace}/${chart.name}. Automating this row automates both.`,
+        });
+      }
+      break;
+    case "chart-not-followed":
+      out.push({
+        level: "info",
+        text: `The Flux Operator is installed by HelmRelease ${op.helmRelease}, which does not take its chart from an OCIRepository with a pinned tag, so flux-retro cannot follow the operator's version. Flux is upgraded only as far as the operator that runs installs.`,
+      });
+      break;
+    case "operator-not-in-git":
+      out.push({
+        level: "warn",
+        text:
+          "The Flux Operator was installed by hand, so its version is not in Git and nothing can upgrade it there. " +
+          `Flux is upgraded only as far as the operator that runs installs. To have Flux manage its own operator, add these manifests${where}, next to the FluxInstance. flux-retro does not add files; the operator's documentation covers the move.`,
+        code: f.suggest,
+        link: OPERATOR_INSTALL_DOCS,
+      });
+      break;
+    case "instance-not-in-git":
+      out.push({
+        level: "warn",
+        text:
+          "This FluxInstance was applied by hand: no Flux Kustomization applies it, so there is no line in Git to change. " +
+          "To manage Flux's version here, commit it to a path that a Kustomization applies.",
+        code: f.suggest,
+        link: OPERATOR_INSTALL_DOCS,
+      });
+      break;
+    case "neither-in-git":
+      out.push({
+        level: "warn",
+        text:
+          "Neither this FluxInstance nor the Flux Operator is in Git: both were set up by hand, so there is nothing in Git to change. " +
+          "To track them, commit these manifests to a path that a Flux Kustomization applies. flux-retro does not add files; the operator's documentation covers the move.",
+        code: f.suggest,
+        link: OPERATOR_INSTALL_DOCS,
+      });
+      break;
+  }
+  if ((f.components || []).length) {
+    out.push({ level: "info", text: `Installs ${f.components.join(", ")}. They are upgraded together, by this one version, and are not rows of their own.` });
   }
   return out;
 }
@@ -612,7 +822,7 @@ export function historyRows(entries, now = Date.now()) {
     who: e.action === "automation" ? "Flux" : e.author || "",
     what: ACTION_LABELS[e.action] || ACTION_LABELS.other,
     action: e.action,
-    workloads: (e.workloads || []).map((w) => (w.name ? `${w.namespace}:deployment/${w.name}` : `${w.namespace} (${"workload no longer exists"})`)),
+    workloads: (e.workloads || []).map((w) => (w.name ? workloadId(w).text : `${w.namespace} (${"workload no longer exists"})`)),
     changes: (e.changes || []).map((c) => ({
       label: c.container || c.setter || "",
       old: c.old,

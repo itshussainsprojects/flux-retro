@@ -152,12 +152,20 @@ func Discover(ctx context.Context, c client.Reader, d *appsv1.Deployment) (Sourc
 		s.HelmRelease = client.ObjectKeyFromObject(hr)
 		labels = hr.Labels
 	}
+	return trace(ctx, c, s, labels, hr == nil || released(hr))
+}
+
+// trace follows the labels of an object Flux applied to its Kustomization
+// and GitRepository. settled says whether whatever acts on the object after
+// the Kustomization has applied it (helm-controller, source-controller, the
+// Flux Operator) has finished (DSC-9, DSC-13).
+func trace(ctx context.Context, c client.Reader, s Source, labels map[string]string, settled bool) (Source, error) {
 	s.Kustomization = types.NamespacedName{
 		Namespace: labels[KustomizeNamespaceLabel],
 		Name:      labels[KustomizeNameLabel],
 	}
 	if s.Kustomization.Name == "" || s.Kustomization.Namespace == "" {
-		if hr != nil {
+		if s.HelmRelease.Name != "" {
 			return refuse(s, ReasonUnmanaged, "HelmRelease %s is not applied by a Flux Kustomization", s.HelmRelease), nil
 		}
 		return refuse(s, ReasonUnmanaged, "not applied by a Flux Kustomization"), nil
@@ -215,7 +223,7 @@ func Discover(ctx context.Context, c client.Reader, d *appsv1.Deployment) (Sourc
 	if a := gr.Status.Artifact; a != nil {
 		s.Revision = a.Revision
 		s.SHA = RevisionSHA(a.Revision)
-		s.InSync = a.Revision != "" && ks.Status.LastAppliedRevision == a.Revision && (hr == nil || released(hr))
+		s.InSync = a.Revision != "" && ks.Status.LastAppliedRevision == a.Revision && settled
 	}
 	return s, nil
 }

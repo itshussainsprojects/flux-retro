@@ -47,7 +47,7 @@ func (s *Server) rollout(ctx context.Context, ch change) []Rollout {
 	out := []Rollout{}
 	for _, it := range ch.items {
 		sub := it.sub
-		name := sub.d.Namespace + "/" + sub.d.Name
+		name := sub.w.Label()
 		entry := func(container, by string) Rollout {
 			ref := imageref.Parse(sub.images[container])
 			return Rollout{Workload: name, Container: container, Image: ref.Name, From: ref.Tag, By: by}
@@ -94,12 +94,16 @@ func (s *Server) rollout(ctx context.Context, ch change) []Rollout {
 // evaluated since it last changed says nothing.
 func (s *Server) selects(ctx context.Context, sub *subject, container string, p annotations.Policy) string {
 	builder := flux.Builder{Annotations: s.Annotations}
-	for _, name := range []string{flux.ImagePolicyName(sub.d.Name, container), flux.NewestPolicyName(sub.d.Name, container)} {
+	for _, name := range []string{sub.w.PolicyName(container), sub.w.NewestPolicyName(container)} {
 		var have imagev1.ImagePolicy
-		if err := s.Reader.Get(ctx, types.NamespacedName{Namespace: sub.d.Namespace, Name: name}, &have); err != nil {
+		if err := s.Reader.Get(ctx, types.NamespacedName{Namespace: sub.w.Namespace(), Name: name}, &have); err != nil {
 			continue
 		}
-		want := builder.ImagePolicy(sub.d, container, have.Spec.ImageRepositoryRef.Name, p)
+		// A capped policy is compared as capped: the cap is how far Flux's
+		// automation will go, whatever the range allows (FLX-19).
+		as := *sub.w
+		as.Cap = have.Annotations[builder.CapKey()]
+		want := builder.Policy(&as, container, have.Spec.ImageRepositoryRef.Name, p)
 		if !equality.Semantic.DeepEqual(have.Spec.Policy, want.Spec.Policy) ||
 			!equality.Semantic.DeepEqual(have.Spec.FilterTags, want.Spec.FilterTags) {
 			continue

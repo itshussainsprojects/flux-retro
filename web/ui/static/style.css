@@ -358,6 +358,10 @@ ul.notices { list-style: none; margin: 1rem 0 0; padding: 0; font-size: 0.88rem;
 ul.notices li { padding: 0.5rem 0.75rem; border-radius: 3px; margin-bottom: 0.35rem; word-break: break-word; }
 ul.notices li.error { background: var(--bad-bg); color: var(--bad); }
 ul.notices li.info { background: var(--info-bg); color: var(--ink-2); }
+ul.notices li.warn { background: var(--warn-bg); color: var(--warn-ink); }
+ul.notices li pre { margin-top: 0.5rem; }
+.follows { display: inline-flex; align-items: center; gap: 0.3rem; color: var(--ink-2); font-size: 0.88rem; white-space: nowrap; }
+.plan .plan-note { background: var(--warn-bg); color: var(--warn-ink); padding: 0.4rem 0.6rem; border-radius: 3px; margin: 0 0 0.8rem; }
 
 .container { border: 1px solid var(--line); border-radius: 3px; margin-bottom: 0.9rem; }
 .container-head { padding: 0.7rem 0.9rem; border-bottom: 1px solid var(--line); }

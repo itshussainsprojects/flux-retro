@@ -217,12 +217,13 @@ func TestChart(t *testing.T) {
 			"kustomize.toolkit.fluxcd.io/kustomizations":     {"get", "list", "watch"},
 			"helm.toolkit.fluxcd.io/helmreleases":            {"get", "list", "watch"},
 			"source.toolkit.fluxcd.io/gitrepositories":       {"get", "list", "patch", "watch"},
+			"source.toolkit.fluxcd.io/ocirepositories":       {"get", "list", "watch"},
 			"image.toolkit.fluxcd.io/imagerepositories":      all,
 			"image.toolkit.fluxcd.io/imagepolicies":          all,
 			"image.toolkit.fluxcd.io/imageupdateautomations": all,
-			"fluxcd.controlplane.io/fluxinstances":           {"get", "list"},
+			"fluxcd.controlplane.io/fluxinstances":           {"get", "list", "watch"},
 			"authorization.k8s.io/subjectaccessreviews":      {"create"},
-			"/events":              {"create", "patch"},
+			"/events":              {"create", "list", "patch"},
 			"events.k8s.io/events": {"create", "patch"},
 		}
 		cr := one(t, objs, "ClusterRole")

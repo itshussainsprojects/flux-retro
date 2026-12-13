@@ -311,7 +311,7 @@ func TestHistory(t *testing.T) {
 			got.Subject != "update default/behind app to 6.7.1" || got.Repository != e.remote.URL() || got.Branch != "main" || got.Time.IsZero() {
 			t.Fatalf("entry = %+v", got)
 		}
-		if len(got.Workloads) != 1 || got.Workloads[0] != (WorkloadRef{"default", "behind"}) {
+		if len(got.Workloads) != 1 || got.Workloads[0] != (WorkloadRef{Namespace: "default", Name: "behind"}) {
 			t.Fatalf("workloads = %+v", got.Workloads)
 		}
 		if len(got.Changes) != 1 || got.Changes[0] != (HistoryChange{Namespace: "default", Name: "behind", Container: "app", Old: "6.5.0", New: "6.7.1"}) {
@@ -334,7 +334,7 @@ func TestHistory(t *testing.T) {
 			t.Fatalf("history = %+v", h)
 		}
 		got := h.Entries[0]
-		if got.Action != "automation" || got.Applied || len(got.Workloads) != 1 || got.Workloads[0] != (WorkloadRef{"default", "auto"}) {
+		if got.Action != "automation" || got.Applied || len(got.Workloads) != 1 || got.Workloads[0] != (WorkloadRef{Namespace: "default", Name: "auto"}) {
 			t.Fatalf("entry = %+v", got)
 		}
 		want := HistoryChange{Namespace: "default", Name: "auto", Container: "app", Setter: "default:auto-app", Old: "1.0.0", New: "1.2.0"}

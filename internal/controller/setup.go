@@ -7,7 +7,9 @@ import (
 	autov1 "github.com/fluxcd/image-automation-controller/api/v1"
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -47,6 +49,16 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// A HelmRelease carries the annotations of the workloads it renders,
 		// and its status is the other half of their sync signal (DSC-9).
 		b = b.Watches(&helmv2.HelmRelease{}, handler.EnqueueRequestsFromMapFunc(r.forHelmRelease))
+	}
+	// A chart and a FluxInstance are workloads themselves, and their status
+	// says whether their controller is done with them (CTL-16, DSC-13).
+	if r.Charts {
+		b = b.Watches(&sourcev1.OCIRepository{}, sameNamespace)
+	}
+	if r.Instances {
+		instance := &unstructured.Unstructured{}
+		instance.SetGroupVersionKind(flux.InstanceGVK)
+		b = b.Watches(instance, sameNamespace)
 	}
 	return b.Complete(r)
 }
@@ -98,13 +110,39 @@ func (r *Reconciler) forKustomization(ctx context.Context, o client.Object) []re
 			}
 		}
 	}
+	if r.Charts {
+		var repos sourcev1.OCIRepositoryList
+		if err := r.Client.List(ctx, &repos, applied); err == nil {
+			for i := range repos.Items {
+				namespaces = append(namespaces, repos.Items[i].Namespace)
+			}
+		}
+	}
+	if r.Instances {
+		instances := &unstructured.UnstructuredList{}
+		instances.SetGroupVersionKind(flux.InstanceGVK.GroupVersion().WithKind(flux.KindInstance + "List"))
+		if err := r.Client.List(ctx, instances, applied); err == nil {
+			for i := range instances.Items {
+				namespaces = append(namespaces, instances.Items[i].GetNamespace())
+			}
+		}
+	}
 	return r.requestsFor(namespaces...)
 }
 
 // forHelmRelease maps a HelmRelease to the namespaces of the Deployments its
-// chart renders.
+// chart renders, and to that of the OCIRepository it takes its chart from:
+// being used by a HelmRelease is what makes that a chart (DSC-10).
 func (r *Reconciler) forHelmRelease(ctx context.Context, o client.Object) []reconcile.Request {
-	return r.requestsFor(r.renderedBy(ctx, o)...)
+	namespaces := r.renderedBy(ctx, o)
+	if hr, ok := o.(*helmv2.HelmRelease); ok && hr.Spec.ChartRef != nil {
+		ns := hr.Spec.ChartRef.Namespace
+		if ns == "" {
+			ns = hr.Namespace
+		}
+		namespaces = append(namespaces, ns)
+	}
+	return r.requestsFor(namespaces...)
 }
 
 func (r *Reconciler) renderedBy(ctx context.Context, release client.Object) []string {

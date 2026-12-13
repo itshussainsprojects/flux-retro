@@ -14,7 +14,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 
 	"github.com/kingdonb/flux-retro/internal/annotations"
 	"github.com/kingdonb/flux-retro/internal/gitops"
@@ -44,6 +43,9 @@ type Builder struct {
 func (b Builder) WorkloadKey() string  { return b.Annotations.Key("workload") }
 func (b Builder) ContainerKey() string { return b.Annotations.Key("container") }
 func (b Builder) MarkedKey() string    { return b.Annotations.Key("marked") }
+
+// CapKey is the annotation that keeps the cap a policy was narrowed to.
+func (b Builder) CapKey() string { return b.Annotations.Key("cap") }
 
 var nonDNS = regexp.MustCompile(`[^a-z0-9]+`)
 
@@ -133,22 +135,23 @@ func (b Builder) ImageRepository(namespace, image string, auth RegistryAuth) *im
 
 // ImagePolicy builds the policy for one container (FLX-5, FLX-6, FLX-7).
 func (b Builder) ImagePolicy(d *appsv1.Deployment, container, repository string, p annotations.Policy) *imagev1.ImagePolicy {
+	return b.Policy(ForDeployment(d), container, repository, p)
+}
+
+// Policy builds the policy for one version line of a workload (FLX-5,
+// FLX-6, FLX-7, FLX-18).
+func (b Builder) Policy(w *Workload, line, repository string, p annotations.Policy) *imagev1.ImagePolicy {
+	p = Capped(p, w.Cap) // FLX-19
 	ip := &imagev1.ImagePolicy{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: d.Namespace,
-			Name:      ImagePolicyName(d.Name, container),
+			Namespace: w.Namespace(),
+			Name:      w.PolicyName(line),
 			Labels:    map[string]string{ManagedByLabel: ManagedByValue},
 			Annotations: map[string]string{
-				b.WorkloadKey():  d.Name,
-				b.ContainerKey(): container,
+				b.WorkloadKey():  w.ID(),
+				b.ContainerKey(): line,
 			},
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: appsv1.SchemeGroupVersion.String(),
-				Kind:       "Deployment",
-				Name:       d.Name,
-				UID:        d.UID,
-				Controller: ptr.To(true),
-			}},
+			OwnerReferences: []metav1.OwnerReference{w.owner()},
 		},
 		Spec: imagev1.ImagePolicySpec{
 			ImageRepositoryRef: meta.NamespacedObjectReference{Name: repository},
@@ -165,6 +168,9 @@ func (b Builder) ImagePolicy(d *appsv1.Deployment, container, repository string,
 	if p.Filter != "" {
 		ip.Spec.FilterTags = &imagev1.TagFilter{Pattern: p.Filter, Extract: p.Extract}
 	}
+	if w.Cap != "" {
+		ip.Annotations[b.CapKey()] = w.Cap
+	}
 	return ip
 }
 
@@ -172,12 +178,20 @@ func (b Builder) ImagePolicy(d *appsv1.Deployment, container, repository string,
 // repository and tag filter with the range opened to every version. It is
 // nil when the container's policy has no range to look past (FLX-17).
 func (b Builder) NewestPolicy(d *appsv1.Deployment, container, repository string, p annotations.Policy) *imagev1.ImagePolicy {
-	if p.SemVer == "" || strings.TrimSpace(p.SemVer) == "*" {
+	return b.Newest(ForDeployment(d), container, repository, p)
+}
+
+// Newest is NewestPolicy for one version line of any workload.
+func (b Builder) Newest(w *Workload, line, repository string, p annotations.Policy) *imagev1.ImagePolicy {
+	// A capped policy has something to look past whatever its range.
+	if p.SemVer == "" || (strings.TrimSpace(p.SemVer) == "*" && w.Cap == "") {
 		return nil
 	}
 	p.SemVer = "*"
-	ip := b.ImagePolicy(d, container, repository, p)
-	ip.Name = NewestPolicyName(d.Name, container)
+	open := *w
+	open.Cap = ""
+	ip := b.Policy(&open, line, repository, p)
+	ip.Name = w.NewestPolicyName(line)
 	return ip
 }
 

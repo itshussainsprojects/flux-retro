@@ -97,6 +97,11 @@ func (tableAuthz) CanWriteRelease(_ context.Context, u auth.User, ns, name strin
 	return u.Username == "jane@example.com"
 }
 
+// Jane may patch every chart and FluxInstance; Dana none.
+func (tableAuthz) CanWriteKind(_ context.Context, u auth.User, kind, ns, name string) bool {
+	return u.Username == "jane@example.com"
+}
+
 type env struct {
 	t      *testing.T
 	remote *gittest.Remote

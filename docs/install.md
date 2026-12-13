@@ -492,17 +492,34 @@ the generated `ImageRepository` uses the workload's own image pull secret
 
 ### What flux-retro can manage
 
-A workload can be changed when all of this is true:
+A row can be changed when all of this is true:
 
-- it is an `apps/v1` Deployment;
-- a Flux `Kustomization` applies it (Flux labels it with
-  `kustomize.toolkit.fluxcd.io/name` and `/namespace`);
+- it is an `apps/v1` Deployment, an `OCIRepository` that holds a Helm chart,
+  or a Flux Operator `FluxInstance`;
+- a Flux `Kustomization` applies it, or the `HelmRelease` that renders it
+  (Flux labels what it applies with `kustomize.toolkit.fluxcd.io/name` and
+  `/namespace`);
 - that Kustomization's source is a `GitRepository` tracking a branch;
-- its image tag is written in a manifest, a kustomize overlay, a
-  strategic-merge patch file or an `images:` entry.
+- its version is one line in Git: an image tag in a manifest, a kustomize
+  overlay, a strategic-merge patch file, an `images:` entry or the inline
+  values of a `HelmRelease`; `spec.ref.tag` of the `OCIRepository`; or
+  `spec.distribution.version` of the `FluxInstance`.
 
-Everything else is still listed, read-only, with the reason. Workloads that a
-`HelmRelease` renders are the common case: their tags live in chart values.
+Everything else is still listed, read-only, with the reason.
+
+A line that follows a range (`ref.semver`, or `version: "2.x"` in a
+`FluxInstance`) is listed as following it. Flux upgrades it without a commit,
+and flux-retro does not change it. Flux's
+[OCIRepository reference](https://fluxcd.io/flux/components/source/ocirepositories/)
+and the Flux Operator's
+[FluxInstance reference](https://fluxoperator.dev/docs/crd/fluxinstance/)
+describe the ranges.
+
+The Flux row never offers a Flux version that the running Flux Operator does
+not install. Upgrade the operator first, or automate the row, which sets up
+both. The operator's own
+[installation guide](https://fluxoperator.dev/docs/guides/install/) covers
+keeping the operator in Git.
 The README lists [when it will not write](../README.md#when-it-will-not-write)
 and the [limitations](../README.md#limitations).
 
@@ -612,10 +629,12 @@ Deployment (`kubectl describe deploy <name>`).
 | Signed in, but with no groups | The token has no `groups` claim. Ask for the scope your provider needs for it, set `oidc.groupsClaim`, or bind roles to users instead. |
 | Everyone is signed out when the pod restarts | There is no fixed session key. Set `session.key`, or add `session-key` to your Secret. |
 | The `HTTPRoute` exists but the name does not answer | The Gateway did not accept it. `kubectl describe httproute flux-retro` says why; most often the listener's `allowedRoutes` does not include flux-retro's namespace, or `sectionName` names a listener that does not exist. |
-| Setup stays on the Git step and says no Deployment can be changed | Every workload it sees comes from a HelmRelease, or is not applied by Flux. flux-retro manages Deployments kept as plain manifests that a Flux Kustomization applies. See [what it can manage](#what-flux-retro-can-manage). |
+| Setup stays on the Git step and says no Deployment can be changed | Nothing it sees is applied by Flux from a Git branch, directly or through a HelmRelease. See [what it can manage](#what-flux-retro-can-manage). |
 | Deploy only shows a banner about setup | The image controllers are missing, so nothing is managed yet. See [Add Flux's image controllers](#add-fluxs-image-controllers). |
 | A workload says it is not applied by a Flux Kustomization | It was created by hand or by another tool, so there is no Git file to edit. |
-| A workload says it comes from a HelmRelease | Its tag lives in chart values, which flux-retro does not edit. |
+| A workload shows `ValuesImageNotFound` | The tag comes from the chart's default or from `valuesFrom`. Write the image's `repository` and the running `tag` into `spec.values` of the HelmRelease. |
+| A workload says it is rendered by a Helm release that is not a HelmRelease | It was installed with `helm install`. There is no object in Git whose line could change. |
+| A Flux version is shown as needing a newer operator | The Flux Operator that runs does not install that version. Upgrade the operator's chart first. |
 | Setup says the repository cannot be pushed to | The key or token is read-only. See [Git write access](#give-fluxs-git-credentials-write-access). |
 | An SSH repository fails with a message about `known_hosts` | The Secret needs a `known_hosts` entry for the Git host. `flux create secret git` writes one. |
 | Git fails for a `GitRepository` outside `flux-system` | Its Secret is in a namespace that is not in `gitSecretNamespaces`, so flux-retro may not read it. |

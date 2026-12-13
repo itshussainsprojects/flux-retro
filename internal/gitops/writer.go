@@ -27,6 +27,10 @@ type Target struct {
 	// HelmRelease, not the Deployment (LOC-12). Markers still name policies
 	// in the workload's namespace.
 	Release *Release
+	// Kind is the kind of document Git declares the workload with when it is
+	// not a Deployment: a chart's OCIRepository or a FluxInstance, which have
+	// one version line each (LOC-17, LOC-18).
+	Kind string
 }
 
 // Release is the HelmRelease that renders a workload.
@@ -41,7 +45,7 @@ type Release struct {
 // workload is what the locator is asked to find for the target.
 func (t Target) workload() locate.Workload {
 	if t.Release == nil {
-		return locate.Workload{Namespace: t.Namespace, Name: t.Name}
+		return locate.Workload{Kind: t.Kind, Namespace: t.Namespace, Name: t.Name}
 	}
 	return locate.Workload{
 		Kind: locate.KindHelmRelease, Namespace: t.Release.Namespace, Name: t.Release.Name, Images: t.Release.Images,

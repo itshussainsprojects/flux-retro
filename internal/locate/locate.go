@@ -37,15 +37,37 @@ const (
 	ReasonValuesImageNotFound = "ValuesImageNotFound"
 	ReasonValuesTagUnset      = "ValuesTagUnset"
 	ReasonPostRendered        = "PostRendered"
+
+	// An object with one version line of its own (LOC-17, LOC-18).
+	ReasonFollowsRange = "FollowsRange"
+	ReasonVersionUnset = "VersionUnset"
 )
 
 // Kinds of document a workload is declared by.
 const (
 	KindDeployment  = "Deployment"
 	KindHelmRelease = "HelmRelease"
-
-	helmGroup = "helm.toolkit.fluxcd.io/"
+	// KindOCIRepository is a chart: its version is the tag the OCIRepository
+	// pulls (LOC-17).
+	KindOCIRepository = "OCIRepository"
+	// KindFluxInstance is Flux itself, installed by the Flux Operator: its
+	// version is the one the FluxInstance asks for (LOC-18).
+	KindFluxInstance = "FluxInstance"
 )
+
+// The single version line of a chart and of a FluxInstance, named where a
+// Deployment names a container.
+const (
+	LineChart = "chart"
+	LineFlux  = "flux"
+)
+
+// apiGroups is the API group each kind of document must have.
+var apiGroups = map[string]string{
+	KindHelmRelease:   "helm.toolkit.fluxcd.io/",
+	KindOCIRepository: "source.toolkit.fluxcd.io/",
+	KindFluxInstance:  "fluxcd.controlplane.io/",
+}
 
 const maxDepth = 32
 
@@ -173,9 +195,12 @@ func Find(fsys fs.FS, src Source, w Workload) (*Result, *Error) {
 	for _, name := range w.Containers {
 		var site Site
 		var err *Error
-		if kind == KindHelmRelease {
+		switch kind {
+		case KindHelmRelease:
 			site, err = wk.valuesSite(c, name, w.Images[name])
-		} else {
+		case KindOCIRepository, KindFluxInstance:
+			site, err = wk.versionSite(c, kind, name)
+		default:
 			site, err = wk.site(c, name, overridden)
 		}
 		if err != nil {
@@ -371,11 +396,11 @@ func localPath(dir, entry string) (string, bool) {
 }
 
 // isKind reports whether a document declares the kind of workload looked for
-// (LOC-4, LOC-12).
+// (LOC-4, LOC-12, LOC-17, LOC-18).
 func isKind(root *yaml.Node, kind string) bool {
 	api := scalar(root, "apiVersion")
-	if kind == KindHelmRelease {
-		return scalar(root, "kind") == KindHelmRelease && strings.HasPrefix(api, helmGroup)
+	if group, ok := apiGroups[kind]; ok {
+		return scalar(root, "kind") == kind && strings.HasPrefix(api, group)
 	}
 	return scalar(root, "kind") == KindDeployment && api == "apps/v1"
 }

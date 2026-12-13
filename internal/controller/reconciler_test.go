@@ -74,8 +74,8 @@ type event struct {
 
 type sink struct{ events []event }
 
-func (s *sink) Event(d *appsv1.Deployment, warning bool, reason, message string) {
-	s.events = append(s.events, event{d.Name, warning, reason, message})
+func (s *sink) Event(o client.Object, warning bool, reason, message string) {
+	s.events = append(s.events, event{o.GetName(), warning, reason, message})
 }
 
 func (s *sink) reasons() []string {

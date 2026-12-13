@@ -57,6 +57,11 @@ model of its own.
   changing the HelmRelease, so the user must also be allowed to `patch` that
   `helmreleases.helm.toolkit.fluxcd.io` object. Otherwise `403`, and the
   workload is listed as one they cannot write.
+- **AUTHZ-6** A chart is changed by whoever may `patch` its
+  `ocirepositories.source.toolkit.fluxcd.io` object, a FluxInstance by
+  whoever may `patch` its `fluxinstances.fluxcd.controlplane.io` object.
+  Permission on a Deployment of the same name counts for nothing, and a
+  kind that is not a workload's is refused without asking.
 - **AUTHZ-3** Decisions are cached per user for at most 30 seconds.
 - **AUTHZ-4** A failed review (API error) denies.
 
@@ -67,7 +72,7 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
 - **WEB-1** `GET /api/v1/me` returns the user's name, email, groups, CSRF
   token, whether auth is disabled, and the mode: `oidc`, `lan` (AUTH-10) or
   `none` (AUTH-9).
-- **WEB-2** `GET /api/v1/workloads` returns every visible Deployment in the
+- **WEB-2** `GET /api/v1/workloads` returns every visible workload (WEB-17) in the
   watched namespaces with: namespace, name, source (managed, Kustomization,
   GitRepository, the HelmRelease when a chart renders it, URL, branch, path,
   writable, reason), tracked, automated,
@@ -134,6 +139,43 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   absent; flux-retro asks no registry. `older: true` marks a `to` that is an
   earlier version than `from`. A change that sets nothing running (track
   only, stop automating, lock, untrack) has an empty `rollout`.
+- **WEB-17** A workload in WEB-2 has a `kind`: `Deployment`,
+  `OCIRepository` (a chart) or `FluxInstance`. A chart or FluxInstance has
+  one entry in `containers`, its version line (ANN-19), with the name being
+  scanned as `image` and the version as `tag`; `follows` is the range it
+  follows by itself (DSC-11), in which case `tag` is the version in use; a
+  chart lists the HelmReleases that install it in `usedBy`; and one with no
+  version to change (DSC-11) is reported as not writable, with the reason.
+  Every write endpoint takes `?kind=` to name a workload that is not a
+  Deployment, and an update in WEB-13 takes `kind`; anything else there is
+  `400`. A workload that follows a range is refused with `409` and
+  `FollowsRange`. A change that is waiting (WEB-9), the history (WEB-14,
+  whose entries name the kind) and the commit lines tell a chart from a
+  Deployment of the same name. Versions of a FluxInstance are spelled as
+  Git spells its version: with a leading `v` or without.
+- **WEB-18** A FluxInstance carries `flux`: the version `running`; the `cap`
+  of FLX-19; the `components` that are not rows (DSC-12); whether it is
+  `inGit`; the `operator` (DSC-14) with its version, its HelmRelease,
+  whether that is in Git, and its chart's row; and `install`, which is
+  - `paired` when the FluxInstance and the OCIRepository of the operator's
+    chart are both in Git;
+  - `chart-not-followed` when both are in Git and the HelmRelease does not
+    take its chart from an OCIRepository;
+  - `operator-not-in-git`, `instance-not-in-git` or `neither-in-git` when
+    one or both were set up by hand, with `suggest`: the manifests that
+    would bring into Git what is missing (an OCIRepository pinned at the
+    operator's running version and a HelmRelease for it; the FluxInstance
+    as asked for, without what the cluster added) and `path`, the directory
+    of the Kustomization that applies the FluxInstance. flux-retro shows
+    them and adds no file to a repository;
+  - `operator-not-found` when no operator Deployment is found.
+
+  Automating a FluxInstance also automates the operator's chart, as a
+  second workload of the same commit, when that chart can be changed by the
+  user, is not automated already and is declared in the same repository and
+  branch. Otherwise the FluxInstance is automated alone and the plan's
+  `notes` say what was left out and why. Setting a FluxInstance's version
+  beyond the cap of FLX-19 is refused with `409` and `OperatorTooOld`.
 - **WEB-14** `GET /api/v1/history` returns flux-retro's commits — those whose
   subject starts with `flux-retro: ` — from the branches of the visible
   workloads' sources, newest first: SHA, time, author, action, the workloads
@@ -224,6 +266,28 @@ three views: Deploy, History and Setup.
   the version is not known yet and Flux will choose it without asking again,
   and when the version that will run is older than the one running. A plan
   that sets nothing running says that too.
+- **UI-18** A chart and a FluxInstance are rows like any other, named
+  `<namespace>:chart/<name>` and `<namespace>:flux/<name>`, each with its
+  own place in the address, its own detail and its own history. They are
+  tracked, automated, locked and updated with the same controls, in words
+  that fit them: the confirmation names the chart version
+  (`spec.ref.tag`) or the Flux version (`spec.distribution.version`). A
+  chart's detail names the HelmReleases that install it.
+- **UI-19** A row that follows a range (WEB-17) shows "Flux follows
+  <range>" where "Automate" would be, counts as automated in the summary
+  and never as untracked or as an update to release, and offers nothing to
+  change. Its note says that this is automation already, in its simplest
+  form, and that pinning a version and automating it here is the way to a
+  Git history of what ran when. No row suggests turning a pin into a range.
+- **UI-20** The Flux row's detail says how Flux is upgraded here (WEB-18):
+  that automating it automates its operator's chart too, which the
+  confirmation repeats; a warning when Flux is automated and its operator
+  is not; for each `install` in which something is not in Git, what is
+  missing, the manifests to add and where, as text to copy, with a link to
+  the Flux Operator's own install guide; and the components the one version
+  installs. When a newer Flux exists than the cap allows, the row and its
+  detail say that the operator must be upgraded first. Notes of a plan
+  (WEB-18) are shown with it.
 - **UI-13** When there is no sign-in the page says so next to the user's name
   on every view, `LAN mode` (AUTH-10) or `auth disabled` (AUTH-9), with what
   that means, and offers no sign-out.

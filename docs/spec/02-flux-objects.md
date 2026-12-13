@@ -42,6 +42,56 @@ How a Deployment is traced back to the Git repository that declares it.
   and its `Ready` condition is `True`. Until then the running image may still
   be the one from before the commit.
 
+### Charts and FluxInstances
+
+A workload is usually a Deployment. Two other objects are workloads too:
+each has one version that Git pins, and that version is what flux-retro
+follows.
+
+- **DSC-10** An `OCIRepository` is a *chart* when a HelmRelease names it in
+  `spec.chartRef` (from its own namespace or another), or when its
+  `spec.layerSelector.mediaType` is a Helm chart's. Its one version line is
+  `spec.ref.tag`, and the versions to choose from are those of `spec.url`
+  with `oci://` taken off. It is traced to its Kustomization and
+  GitRepository by the labels of DSC-1, and from there as DSC-3 to DSC-7. An
+  OCIRepository that is not a chart is not a workload. Where the cluster
+  does not serve `OCIRepository`, there are no charts.
+- **DSC-11** A chart with no pinned tag has nothing for flux-retro to
+  change, and nothing is written for it:
+  - `spec.ref.semver` set: the chart *follows a range*. Flux upgrades it by
+    itself, with no commit. That is automation already in use, in its
+    simplest form, and is shown as such; flux-retro never writes a range
+    and never offers to replace one. Asking for automation by annotation is
+    answered with reason `FollowsRange`.
+  - `spec.ref.digest` set: `DigestPinned`.
+  - neither a tag, a range nor a digest: `VersionUnset`.
+
+  As source-controller reads them, a digest wins over a range and a range
+  over a tag.
+- **DSC-12** A `FluxInstance` (`fluxcd.controlplane.io/v1`) is a workload.
+  Its one version line is `spec.distribution.version`, and the versions to
+  choose from are those of `<spec.distribution.registry>/flux-manifests`. A
+  version that is not one exact version (`2.x`, `2.6`) is a range as in
+  DSC-11; no version is `VersionUnset`; a registry other than
+  `ghcr.io/fluxcd` is `UnsupportedRegistry`, since flux-retro follows Flux's
+  public releases only. The Deployments its operator installed, which carry
+  `fluxcd.controlplane.io/name` and `fluxcd.controlplane.io/namespace`, are
+  not workloads: their version is the FluxInstance's. Where the cluster does
+  not serve `FluxInstance`, there are none, and those Deployments are
+  workloads like any other.
+- **DSC-13** For a chart, *in sync* (DSC-8) also requires that
+  source-controller is done with the OCIRepository as it now stands:
+  `status.observedGeneration` equals `metadata.generation` and the `Ready`
+  condition is `True`. For a FluxInstance it requires a `Ready` condition
+  that is `True` for the current generation.
+- **DSC-14** The Flux Operator is found as a Deployment labelled
+  `app.kubernetes.io/name: flux-operator`, and its version is its image's
+  tag. It was *installed by a HelmRelease* when DSC-2 finds one for it, and
+  the operator's chart is then the OCIRepository that HelmRelease names in
+  `spec.chartRef`, if it names one. An object is *in Git* when it carries
+  the labels of DSC-1: a Flux Kustomization applies it, so it is declared
+  somewhere already and is not to be created somewhere else.
+
 ## Generated objects
 
 All generated objects live in the workload's namespace, carry the label
@@ -117,6 +167,32 @@ All generated objects live in the workload's namespace, carry the label
   values (LOC-13) and names that policy, in the Deployment's namespace, in
   the form the site calls for (FLX-12). A marker Flux has already acted on,
   so that Git is ahead of what the chart has rolled out, is left as it is.
+
+### Charts and FluxInstances
+
+- **FLX-18** What is generated for a chart or a FluxInstance is as for a
+  Deployment's container, with these differences. The ImageRepository scans
+  the name of DSC-10 or DSC-12; for a chart it takes the OCIRepository's
+  `spec.secretRef`, or else its `spec.serviceAccountName`. The policies are
+  named `<object name>.chart` and `<object name>.flux` (and `….newest`,
+  FLX-17), names no Deployment's policy can have since a container's name
+  holds no dot, and are owned by the OCIRepository or the FluxInstance. The
+  policy's workload annotation is `<Kind>/<name>`. The marker is the
+  tag-only form of FLX-12. For what follows a range (DSC-11) the scanner
+  and policy are still generated when the object is tracked or the scan
+  mode is `all`, so that what is available can be shown; no marker is.
+- **FLX-19** An operator installs only the Flux versions it was built with,
+  and refuses any other, so a FluxInstance's policy is *capped*: its range
+  is narrowed, in every alternative, to versions no later than the newest
+  Flux the operator is known to install. That is the newest of: the version
+  the FluxInstance last applied, an exact version it asks for, the version
+  named by an `OutdatedVersion` Event of the operator on the FluxInstance
+  ("… the latest stable version is vX.Y.Z"), and the cap found before, which
+  is kept in an annotation on the policy so that what was learned outlives
+  the Event. The policy that looks past it (FLX-17) is always generated and
+  is not capped, so that a newer Flux is seen. A policy for a FluxInstance
+  must be a semver one. Nothing else may set a version beyond the cap
+  either (WEB-18).
 
 ### Scan mode
 

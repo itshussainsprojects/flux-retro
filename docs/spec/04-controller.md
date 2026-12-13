@@ -69,6 +69,23 @@ with annotations.
   `status.lastPushTime`. An `ImageUpdateAutomation` flux-retro does not
   manage is left alone.
 
+## Charts and FluxInstances
+
+- **CTL-16** Charts (DSC-10) and FluxInstances (DSC-12) in a namespace are
+  reconciled with its Deployments, by the same rules: objects (FLX-18,
+  FLX-19), the marker and its guards (CTL-4 to CTL-7), the automation
+  (CTL-8), status and events, which are recorded on the OCIRepository or
+  the FluxInstance. Their status is kept under `<Kind>/<name>`, apart from
+  a Deployment of the same name. A commit names them: its subject says
+  `chart <namespace>/<name>` or `Flux <namespace>/<name>`, its body
+  `Workload: <Kind> <namespace>/<name>`. A namespace is also reconciled
+  when an OCIRepository or a FluxInstance in it changes, when a HelmRelease
+  that takes its chart from an OCIRepository in it changes, and when a
+  Kustomization that applies one of them changes. A namespace with a
+  FluxInstance is looked at again every ten minutes, since the operator's
+  Event (FLX-19) is not watched. The kinds are watched only where the
+  cluster serves them.
+
 ## Locking
 
 - **CTL-12** A locked workload (ANN-16) is treated as not automated when

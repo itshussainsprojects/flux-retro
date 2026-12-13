@@ -92,6 +92,24 @@ and for each container the image it is running.
   hold (LOC-10), so a tag that Git and the cluster disagree on is caught by
   the same comparison as for a manifest (CTL-4).
 
+### Charts and FluxInstances
+
+- **LOC-17** For a chart (DSC-10) the document to find is the
+  `OCIRepository` of that namespace and name, and its one site, named
+  `chart`, is the scalar `spec.ref.tag`. The site is tag-only, and reports
+  the chart's name (DSC-10) and that tag. A document with `spec.ref.digest`
+  is refused with `DigestPinned`, one with `spec.ref.semver` with
+  `FollowsRange`, one with no tag with `VersionUnset`; LOC-9 and LOC-10
+  apply to the tag as they do to an image line.
+- **LOC-18** For a FluxInstance (DSC-12) the document to find is the
+  `FluxInstance` of that namespace and name, and its one site, named `flux`,
+  is the scalar `spec.distribution.version`. It is tag-only and reports
+  `<registry>/flux-manifests` and that version. A version that is not exact
+  is refused with `FollowsRange`, a missing one with `VersionUnset`. Flux's
+  releases are tagged with a leading `v` and a FluxInstance takes a version
+  with or without it. The marker writes the tag as published, so a version
+  written without the `v` gains it at the first automated commit.
+
 ## Editor
 
 Operates on the bytes of one file, addressed by document index and a path of
