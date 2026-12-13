@@ -32,10 +32,34 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # Keeps the Go module and build caches, keyed by go.sum.
       - uses: actions/setup-go@v7
+        id: go
         with:
           go-version-file: go.mod
+          # Its own cache has no fallback and is saved by every run, a tag's
+          # included. The steps below do both differently.
+          cache: false
+      - name: Where Go keeps its caches
+        id: go-paths
+        run: |
+          echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      # Go's module and build caches, one per go.sum. A run whose go.sum is
+      # new starts from the closest one it may read, so only what differs is
+      # downloaded and compiled.
+      - name: Go caches for the checks
+        id: go-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.go-paths.outputs.modules }}
+            ${{ steps.go-paths.outputs.build }}
+          key: check-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            check-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-
+            check-go-${{ runner.os }}-${{ runner.arch }}-
+
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -43,6 +67,17 @@ jobs:
       - run: make check
       - run: make helm-lint
       - run: make build
+
+      # A cache is read only by the ref that saved it and by refs that start
+      # from main. No other run starts from a tag, so a tag saves none.
+      - name: Keep the Go caches for the next run
+        if: github.ref_type != 'tag' && steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ steps.go-paths.outputs.modules }}
+            ${{ steps.go-paths.outputs.build }}
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
   image:
     needs: check
@@ -68,19 +103,37 @@ jobs:
         id: buildx
 
       # Two caches, both in the Actions cache. A run reads the caches of its
-      # own branch and of main, and writes to its own branch.
+      # own branch and of main, and writes to its own branch. A tag reads
+      # them and saves nothing: no other run could read what it saved.
       #
       # 1. BuildKit's layers (cache-from/cache-to below): an unchanged step
       #    is not run again.
       # 2. The Dockerfile's cache mounts, which layers do not hold: Go's
       #    module and build caches, so that when the source changes only the
-      #    changed packages are compiled. Saved once per go.sum.
+      #    changed packages are compiled. Saved once per go.sum; a new
+      #    go.sum starts from the closest one.
+      #
+      # The second is saved after the job's last step, when the builder has
+      # given the caches back, so it is one step that restores and saves,
+      # and a tag has a step of its own that only restores.
       - name: Go caches for the image build
         id: go-cache
+        if: github.ref_type != 'tag'
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/cache-mounts
           key: image-go-${{ hashFiles('go.sum', 'Dockerfile') }}
+          restore-keys: |
+            image-go-
+
+      - name: Go caches for the image build of a tag, read and not saved
+        if: github.ref_type == 'tag'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/cache-mounts
+          key: image-go-${{ hashFiles('go.sum', 'Dockerfile') }}
+          restore-keys: |
+            image-go-
 
       - name: Put the Go caches into the builder
         uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
@@ -89,7 +142,8 @@ jobs:
           dockerfile: Dockerfile
           cache-dir: ${{ runner.temp }}/cache-mounts
           scratch-dir: ${{ runner.temp }}/cache-scratch
-          skip-extraction: ${{ steps.go-cache.outputs.cache-hit }}
+          # Taking the caches back out of the builder is for saving them.
+          skip-extraction: ${{ github.ref_type == 'tag' || steps.go-cache.outputs.cache-hit }}
 
       - name: Build for this runner
         uses: docker/build-push-action@v7
@@ -137,7 +191,7 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.tag.outputs.tag }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max,ignore-error=true
+          cache-to: ${{ github.ref_type != 'tag' && 'type=gha,mode=max,ignore-error=true' || '' }}
 
       - name: Say what was built
         env:

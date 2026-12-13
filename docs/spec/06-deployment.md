@@ -40,8 +40,13 @@
   for `main` does not select. Every image build, whether or not it is pushed,
   starts the image once before the multi-platform build, and keeps two caches
   for the next build: BuildKit's layers, and the Go module and build caches
-  that the Dockerfile mounts. A newer push to a pull request cancels the run
-  before it; a run on `main` or on a tag is never cancelled once started.
+  that the Dockerfile mounts. The checks keep Go's caches too. A Go cache is
+  kept once per `go.sum`, and a run whose `go.sum` is new starts from the
+  closest one it may read. A run on a tag reads caches and saves none: a
+  cache is read only by the ref that saved it and by refs that start from
+  `main`, so nothing could read a tag's. A newer push to a pull request
+  cancels the run before it; a run on `main` or on a tag is never cancelled
+  once started.
 - **DEP-10** The chart's `version` and `appVersion` are the same semantic
   version, and a Git tag `vX.Y.Z` is refused unless both are `X.Y.Z`, so that
   the chart at a release tag installs the image built from that tag.
