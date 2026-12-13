@@ -23,3 +23,24 @@
 - **DEP-7** With no OIDC issuer configured the chart refuses to render unless
   `insecureNoAuth` is explicitly set, so an unauthenticated UI is never the
   accidental default.
+- **DEP-8** CI publishes the image to `ghcr.io/kingdonb/flux-retro` for
+  `linux/amd64` and `linux/arm64`, and only after the checks pass. A commit
+  on `main` is published as `main-<sha8>-<unix time>`, Flux's sortable-tag
+  convention, so the newest build is selected with the filter
+  `^main-[a-f0-9]+-(?P<ts>[0-9]+)`, extracting `$ts`, in ascending numerical
+  order. A Git tag `vX.Y.Z` is published as `X.Y.Z`. A tag that is not a
+  semantic version is refused. Published tags are never moved: there is no
+  `latest`, and a release that is already published is not replaced. One
+  workflow does all of it, so what is published is what was
+  tested.
+- **DEP-9** A pull request runs the same checks and builds the same image for
+  the same platforms, and pushes nothing: it does not log in to the registry,
+  and its image is named `pr-<number>-<sha8>-<unix time>`, which the filter
+  for `main` does not select. Every image build, whether or not it is pushed,
+  starts the image once before the multi-platform build, and keeps two caches
+  for the next build: BuildKit's layers, and the Go module and build caches
+  that the Dockerfile mounts. A newer push to a pull request cancels the run
+  before it; a run on `main` or on a tag is never cancelled once started.
+- **DEP-10** The chart's `version` and `appVersion` are the same semantic
+  version, and a Git tag `vX.Y.Z` is refused unless both are `X.Y.Z`, so that
+  the chart at a release tag installs the image built from that tag.

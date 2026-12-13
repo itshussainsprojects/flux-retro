@@ -1,0 +1,367 @@
+package ci
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+
+	"sigs.k8s.io/yaml"
+
+	"github.com/kingdonb/flux-retro/internal/annotations"
+)
+
+const commit = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d"
+
+// The filter Flux's guide gives for tags of the form <branch>-<sha>-<timestamp>.
+const (
+	canaryPattern = `^main-[a-f0-9]+-(?P<ts>[0-9]+)`
+	canaryExtract = `$ts`
+)
+
+// The chart in this repository, and what it says its version is.
+const chartFile = "../../charts/flux-retro/Chart.yaml"
+
+func chartVersions(t *testing.T) (version, appVersion string) {
+	t.Helper()
+	b, err := os.ReadFile(chartFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c struct {
+		Version    string `json:"version"`
+		AppVersion string `json:"appVersion"`
+	}
+	if err := yaml.Unmarshal(b, &c); err != nil {
+		t.Fatal(err)
+	}
+	return c.Version, c.AppVersion
+}
+
+// tag runs the script as CI does. env adds to, or overrides, its environment.
+func tag(t *testing.T, ref, sha, now string, env ...string) (string, error) {
+	t.Helper()
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is not installed")
+	}
+	cmd := exec.Command(bash, "image-tag.sh")
+	cmd.Env = append(os.Environ(), "GITHUB_REF="+ref, "GITHUB_SHA="+sha, "BUILD_TIME="+now)
+	cmd.Env = append(cmd.Env, env...)
+	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+// chartAt writes a chart of the given versions and returns the CHART setting
+// that points the script at it.
+func chartAt(t *testing.T, version, appVersion string) string {
+	t.Helper()
+	f := filepath.Join(t.TempDir(), "Chart.yaml")
+	body := "apiVersion: v2\nname: flux-retro\nversion: " + version + "\nappVersion: " + appVersion + "\n"
+	if err := os.WriteFile(f, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return "CHART=" + f
+}
+
+// Spec: DEP-8 — what CI calls the images it publishes.
+func TestImageTag(t *testing.T) {
+	t.Run("a commit on main is <branch>-<sha8>-<unix time>", func(t *testing.T) {
+		got, err := tag(t, "refs/heads/main", commit, "1797132276")
+		if err != nil || got != "main-1a2b3c4d-1797132276" {
+			t.Fatalf("tag = %q, %v", got, err)
+		}
+	})
+	t.Run("Flux's sortable-tag filter selects the newest build", func(t *testing.T) {
+		re := regexp.MustCompile(canaryPattern)
+		ts := func(now string) int {
+			got, err := tag(t, "refs/heads/main", commit, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := re.FindStringSubmatch(got)
+			if m == nil {
+				t.Fatalf("%q does not match %s", got, canaryPattern)
+			}
+			n, err := strconv.Atoi(m[re.SubexpIndex("ts")])
+			if err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		// Numerical order, so a longer number is newer: 999 < 1000.
+		if older, newer := ts("999999999"), ts("1000000000"); older >= newer {
+			t.Errorf("older build sorts as %d, newer as %d", older, newer)
+		}
+		if re.MatchString("0.2.0") {
+			t.Error("a release tag matches the canary filter")
+		}
+	})
+	t.Run("flux-retro's own annotations can follow the canary", func(t *testing.T) {
+		p, err := annotations.ParsePolicy("numerical:asc", canaryPattern, canaryExtract)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Filter != canaryPattern || p.Extract != canaryExtract {
+			t.Errorf("policy = %+v", p)
+		}
+	})
+	t.Run("a release tag is its version, without the v", func(t *testing.T) {
+		for ref, want := range map[string]string{
+			"refs/tags/v0.2.0":       "0.2.0",
+			"refs/tags/v1.10.3-rc.1": "1.10.3-rc.1",
+		} {
+			if got, err := tag(t, ref, commit, "1", chartAt(t, want, `"`+want+`"`)); err != nil || got != want {
+				t.Errorf("%s -> %q, %v; want %q", ref, got, err, want)
+			}
+		}
+	})
+	t.Run("a branch name is made safe for a tag", func(t *testing.T) {
+		got, err := tag(t, "refs/heads/feature/new ui", commit, "5")
+		if err != nil || got != "feature-new-ui-1a2b3c4d-5" {
+			t.Fatalf("tag = %q, %v", got, err)
+		}
+		if !regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`).MatchString(got) {
+			t.Errorf("%q is not a valid image tag", got)
+		}
+	})
+	t.Run("anything else is refused rather than guessed", func(t *testing.T) {
+		for _, c := range [][2]string{
+			{"refs/tags/vnext", commit},
+			{"refs/tags/v1.2", commit},
+			{"refs/tags/release-1", commit},
+			{"refs/pull/7/head", commit},
+			{"refs/pull/x/merge", commit},
+			{"refs/heads/main", "not-a-sha"},
+			{"refs/pull/7/merge", "not-a-sha"},
+		} {
+			if got, err := tag(t, c[0], c[1], "1"); err == nil || got != "" {
+				t.Errorf("%s %s -> %q, %v; want an error and no tag", c[0], c[1], got, err)
+			}
+		}
+	})
+}
+
+// Spec: DEP-9 — a pull request's image has a name of its own, which the
+// filter for main does not select.
+func TestPullRequestTag(t *testing.T) {
+	got, err := tag(t, "refs/pull/7/merge", commit, "1797132276")
+	if err != nil || got != "pr-7-1a2b3c4d-1797132276" {
+		t.Fatalf("tag = %q, %v", got, err)
+	}
+	if regexp.MustCompile(canaryPattern).MatchString(got) {
+		t.Errorf("%q matches the filter for builds of main", got)
+	}
+}
+
+// Spec: DEP-10 — a release is the chart's version, or it is refused.
+func TestReleaseMatchesChart(t *testing.T) {
+	version, appVersion := chartVersions(t)
+	if version != appVersion {
+		t.Errorf("chart version %q and appVersion %q differ", version, appVersion)
+	}
+	if !regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`).MatchString(version) {
+		t.Errorf("chart version %q is not MAJOR.MINOR.PATCH", version)
+	}
+	t.Run("the chart in this repository can be released as it is", func(t *testing.T) {
+		if got, err := tag(t, "refs/tags/v"+version, commit, "1"); err != nil || got != version {
+			t.Errorf("v%s -> %q, %v", version, got, err)
+		}
+	})
+	t.Run("a tag the chart does not agree with is refused", func(t *testing.T) {
+		for _, c := range []struct{ ref, version, appVersion string }{
+			{"refs/tags/v0.0.2", "0.0.1", `"0.0.1"`},
+			{"refs/tags/v0.0.2", "0.0.2", `"0.0.1"`},
+			{"refs/tags/v0.0.2", "0.0.1", `"0.0.2"`},
+			{"refs/tags/v0.0.2", "0.0.20", `"0.0.20"`},
+		} {
+			if got, err := tag(t, c.ref, commit, "1", chartAt(t, c.version, c.appVersion)); err == nil || got != "" {
+				t.Errorf("%s with chart %s/%s -> %q, %v; want an error and no tag", c.ref, c.version, c.appVersion, got, err)
+			}
+		}
+	})
+	t.Run("quoting in the chart does not matter", func(t *testing.T) {
+		for _, c := range [][2]string{{"0.0.2", "0.0.2"}, {`"0.0.2"`, `'0.0.2'`}} {
+			if got, err := tag(t, "refs/tags/v0.0.2", commit, "1", chartAt(t, c[0], c[1])); err != nil || got != "0.0.2" {
+				t.Errorf("chart %s/%s -> %q, %v", c[0], c[1], got, err)
+			}
+		}
+	})
+}
+
+type step struct {
+	ID   string            `json:"id"`
+	If   string            `json:"if"`
+	Uses string            `json:"uses"`
+	Run  string            `json:"run"`
+	With map[string]string `json:"with"`
+}
+
+type job struct {
+	Needs       string            `json:"needs"`
+	Permissions map[string]string `json:"permissions"`
+	Steps       []step            `json:"steps"`
+}
+
+// find returns the index of the first step for which match holds, or fails.
+func (j job) find(t *testing.T, what string, match func(step) bool) int {
+	t.Helper()
+	for i, s := range j.Steps {
+		if match(s) {
+			return i
+		}
+	}
+	t.Fatalf("the job has no step that %s", what)
+	return -1
+}
+
+func uses(action string) func(step) bool {
+	return func(s step) bool { return strings.HasPrefix(s.Uses, action+"@") }
+}
+
+const (
+	workflowFile   = "../../.github/workflows/ci.yaml"
+	notPullRequest = "github.event_name != 'pull_request'"
+)
+
+func workflow(t *testing.T) (text string, jobs map[string]job) {
+	t.Helper()
+	b, err := os.ReadFile(workflowFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wf struct {
+		Jobs map[string]job `json:"jobs"`
+	}
+	if err := yaml.Unmarshal(b, &wf); err != nil {
+		t.Fatalf("ci.yaml is not valid YAML: %v", err)
+	}
+	return string(b), wf.Jobs
+}
+
+// The step that builds every platform: the only one that may push.
+func publishing(t *testing.T, image job) step {
+	t.Helper()
+	return image.Steps[image.find(t, "builds for every platform", func(s step) bool {
+		return uses("docker/build-push-action")(s) && strings.Contains(s.With["platforms"], ",")
+	})]
+}
+
+// Spec: DEP-8 — the workflow publishes from main and from version tags, only
+// after the checks, and never moves a tag.
+func TestWorkflowPublishes(t *testing.T) {
+	text, jobs := workflow(t)
+	for _, want := range []string{"branches: [main]", `tags: ["v*"]`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("ci.yaml is not triggered by %s", want)
+		}
+	}
+	image := jobs["image"]
+	if image.Needs != "check" {
+		t.Errorf("image job needs %q: nothing may be published before the checks pass", image.Needs)
+	}
+	if image.Permissions["packages"] != "write" || image.Permissions["contents"] != "read" {
+		t.Errorf("image job permissions = %v", image.Permissions)
+	}
+	image.find(t, "runs hack/ci/image-tag.sh", func(s step) bool {
+		return s.ID == "tag" && strings.Contains(s.Run, "hack/ci/image-tag.sh")
+	})
+	build := publishing(t, image)
+	if build.With["tags"] != "${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}" {
+		t.Errorf("published tags = %q: exactly one, immutable tag is expected", build.With["tags"])
+	}
+	for _, p := range []string{"linux/amd64", "linux/arm64"} {
+		if !strings.Contains(build.With["platforms"], p) {
+			t.Errorf("platforms %q lack %s", build.With["platforms"], p)
+		}
+	}
+	// A release that exists is not replaced.
+	guard := image.find(t, "refuses to replace a release", func(s step) bool {
+		return s.If == "startsWith(github.ref, 'refs/tags/')" &&
+			strings.Contains(s.Run, `imagetools inspect "$IMAGE:$TAG"`) && strings.Contains(s.Run, "exit 1")
+	})
+	login := image.find(t, "logs in to the registry", uses("docker/login-action"))
+	push := image.find(t, "builds for every platform", func(s step) bool { return s.With["tags"] == build.With["tags"] })
+	if !(login < guard && guard < push) {
+		t.Errorf("steps out of order: login %d, guard %d, push %d", login, guard, push)
+	}
+	// Only one workflow may publish, or the tags of two could disagree.
+	others, err := filepath.Glob("../../.github/workflows/*")
+	if err != nil || len(others) != 1 {
+		t.Errorf("workflows = %v, %v; want only ci.yaml", others, err)
+	}
+}
+
+// Spec: DEP-9 — a pull request builds and starts the same image, pushes
+// nothing, and every build keeps the caches the next one needs.
+func TestWorkflowBuildsPullRequests(t *testing.T) {
+	text, jobs := workflow(t)
+	if !strings.Contains(text, "\n  pull_request:\n") {
+		t.Error("ci.yaml is not triggered by pull requests")
+	}
+	if !strings.Contains(text, "cancel-in-progress: ${{ github.event_name == 'pull_request' }}") {
+		t.Error("a run on main could be cancelled, or a superseded pull request run is not")
+	}
+	image := jobs["image"]
+
+	build := publishing(t, image)
+	if build.With["push"] != "${{ "+notPullRequest+" }}" {
+		t.Errorf("push = %q: a pull request must not push", build.With["push"])
+	}
+	login := image.Steps[image.find(t, "logs in to the registry", uses("docker/login-action"))]
+	if login.If != notPullRequest {
+		t.Errorf("login runs if %q: a pull request must not log in", login.If)
+	}
+	for _, s := range image.Steps {
+		if uses("docker/build-push-action")(s) && s.With["push"] != "" && s.With["push"] != build.With["push"] {
+			t.Errorf("a second step pushes: %v", s.With)
+		}
+	}
+
+	// The image is started before anything is pushed.
+	smoke := image.find(t, "starts the image", func(s step) bool {
+		return strings.HasPrefix(s.Run, "docker run ")
+	})
+	loaded := image.find(t, "loads the image it built", func(s step) bool {
+		return uses("docker/build-push-action")(s) && s.With["load"] == "true"
+	})
+	pushed := image.find(t, "builds for every platform", func(s step) bool { return s.With["tags"] == build.With["tags"] })
+	if !(loaded < smoke && smoke < pushed) {
+		t.Errorf("steps out of order: load %d, start %d, push %d", loaded, smoke, pushed)
+	}
+	if tag := image.Steps[loaded].With["tags"]; !strings.Contains(image.Steps[smoke].Run, tag) {
+		t.Errorf("the image started is not the one built (%s): %s", tag, image.Steps[smoke].Run)
+	}
+
+	// Layers.
+	if !strings.HasPrefix(build.With["cache-from"], "type=gha") || !strings.HasPrefix(build.With["cache-to"], "type=gha,mode=max") {
+		t.Errorf("layer cache: from %q, to %q", build.With["cache-from"], build.With["cache-to"])
+	}
+	// The Dockerfile's cache mounts: restored before they are put into the
+	// builder, and that before anything is built.
+	saved := image.find(t, "keeps the Go caches", uses("actions/cache"))
+	dance := image.find(t, "puts the Go caches into the builder", uses("reproducible-containers/buildkit-cache-dance"))
+	if !(saved < dance && dance < loaded) {
+		t.Errorf("steps out of order: cache %d, into the builder %d, build %d", saved, dance, loaded)
+	}
+	if dir := image.Steps[saved].With["path"]; dir == "" || dir != image.Steps[dance].With["cache-dir"] {
+		t.Errorf("cache path %q is not the builder's %q", dir, image.Steps[dance].With["cache-dir"])
+	}
+	if !strings.Contains(image.Steps[saved].With["key"], "hashFiles('go.sum'") {
+		t.Errorf("Go cache key %q does not follow go.sum", image.Steps[saved].With["key"])
+	}
+	dockerfile, err := os.ReadFile("../../Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mount := range []string{"/go/pkg/mod", "/root/.cache/go-build"} {
+		if !strings.Contains(string(dockerfile), "--mount=type=cache,target="+mount) {
+			t.Errorf("the Dockerfile has no cache mount at %s for CI to keep", mount)
+		}
+	}
+	// Go's caches for the checks.
+	jobs["check"].find(t, "sets up Go and its caches", uses("actions/setup-go"))
+}

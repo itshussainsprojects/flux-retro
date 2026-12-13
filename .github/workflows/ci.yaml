@@ -1,24 +1,146 @@
+# One workflow, so that what is published is exactly what was tested
+# (DEP-8, DEP-9; docs/releasing.md).
+#
+#   a pull request    ->  checks; builds the image and starts it; pushes nothing
+#   a commit on main  ->  the same, then pushes  ghcr.io/<owner>/<repo>:main-<sha8>-<unix time>
+#   a tag vX.Y.Z      ->  the same, then pushes  ghcr.io/<owner>/<repo>:X.Y.Z
+#
+# Tags are never moved: there is no "latest" and no "canary". Flux picks the
+# newest build of main by the timestamp in its tag; see hack/ci/image-tag.sh.
 name: ci
 on:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
+    tags: ["v*"]
 
 permissions:
   contents: read
+
+# A newer push to a pull request cancels the run before it. Runs on main are
+# never cancelled once started and go one at a time, in the order of the
+# pushes, so the newest commit always gets the highest timestamp. If several
+# are waiting, only the newest of them runs.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      # Keeps the Go module and build caches, keyed by go.sum.
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - run: make check
       - run: make helm-lint
       - run: make build
+
+  image:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Work out the tag
+        id: tag
+        run: echo "tag=$(hack/ci/image-tag.sh)" >> "$GITHUB_OUTPUT"
+
+      # No QEMU: the Dockerfile cross-compiles on the build platform and the
+      # final stage only copies the binary.
+      - uses: docker/setup-buildx-action@v4
+        id: buildx
+
+      # Two caches, both in the Actions cache. A run reads the caches of its
+      # own branch and of main, and writes to its own branch.
+      #
+      # 1. BuildKit's layers (cache-from/cache-to below): an unchanged step
+      #    is not run again.
+      # 2. The Dockerfile's cache mounts, which layers do not hold: Go's
+      #    module and build caches, so that when the source changes only the
+      #    changed packages are compiled. Saved once per go.sum.
+      - name: Go caches for the image build
+        id: go-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/cache-mounts
+          key: image-go-${{ hashFiles('go.sum', 'Dockerfile') }}
+
+      - name: Put the Go caches into the builder
+        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          dockerfile: Dockerfile
+          cache-dir: ${{ runner.temp }}/cache-mounts
+          scratch-dir: ${{ runner.temp }}/cache-scratch
+          skip-extraction: ${{ steps.go-cache.outputs.cache-hit }}
+
+      - name: Build for this runner
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: flux-retro:smoke
+          cache-from: type=gha
+
+      - name: Start the image
+        run: docker run --rm flux-retro:smoke --help
+
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # A timestamped tag is new every time; a release tag is not, so running
+      # a release again must not replace what people already pulled.
+      - name: Refuse to replace a release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+            echo "::error::$IMAGE:$TAG is already published, and tags are never moved. Release a new version instead."
+            exit 1
+          fi
+
+      - name: Build for every platform, and push unless this is a pull request
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}
+          # The source label is what ties the package to this repository.
+          labels: |
+            org.opencontainers.image.title=flux-retro
+            org.opencontainers.image.description=Flux v1-style image automation for Flux v2
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.tag.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
+
+      - name: Say what was built
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          PUSHED: ${{ github.event_name != 'pull_request' }}
+        run: |
+          if [ "$PUSHED" = true ]; then
+            echo "Published \`$IMAGE:$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Built \`$IMAGE:$TAG\` and did not push it" >> "$GITHUB_STEP_SUMMARY"
+          fi
