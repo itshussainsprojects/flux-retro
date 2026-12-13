@@ -106,6 +106,21 @@ If the image is published and the chart job then fails, run the failed job
 again from the workflow run's page. Only that job runs, so the image is not
 touched.
 
+### Release candidates
+
+A release that has to be tried on a real cluster first gets a candidate:
+`vX.Y.Z-rc.N`. It is made the same way, with two differences.
+
+- It may be tagged on a pull request's branch, before anything merges: set
+  `version` and `appVersion` to `X.Y.Z-rc.N` on the branch, push, and tag
+  that commit. The next candidate is `rc.N+1`; a published one is final like
+  any other version.
+- Nobody gets it by accident. A semver range such as `>=0.0.1`, in Helm or
+  in a Flux `OCIRepository` or `ImagePolicy`, does not select a pre-release;
+  it has to be asked for by its exact version.
+
+Before the release itself, set the chart back to `X.Y.Z`.
+
 Between releases, the chart on `main` names the last release. To run `main`
 itself, set `image.tag` to a canary tag, or let Flux follow the canaries; the
 [README](../README.md#install) has the annotations.
