@@ -19,9 +19,14 @@ How a Deployment is traced back to the Git repository that declares it.
 - **DSC-3** The Kustomization's `spec.sourceRef` must be a `GitRepository`
   (namespace defaulting to the Kustomization's). Anything else is reason
   `UnsupportedSource`.
-- **DSC-4** The GitRepository must track a branch: `spec.ref.branch`, or no
-  `spec.ref` at all (Flux's default branch, `master`). A tag, semver, commit or
-  ref name is reason `UnsupportedRef`, since there is nothing to push to.
+- **DSC-4** The GitRepository must track a branch, read the way Flux
+  resolves `spec.ref`: of the fields that are set, the last of `branch`,
+  `tag`, `semver`, `name` and `commit` decides. A branch is one however it
+  is written: `branch: main`, or `name: refs/heads/main`, which is what the
+  Flux Operator's sync writes. No `spec.ref`, or an empty one, is Flux's
+  default branch, `master`. A tag, a semver range, a commit, or a name that
+  is not under `refs/heads/` is reason `UnsupportedRef`, since there is
+  nothing to push to, and the message says what is tracked instead.
 - **DSC-5** A GitRepository with `spec.provider` other than empty or `generic`
   is reason `UnsupportedProvider`.
 - **DSC-6** Git credentials are read from the GitRepository's `spec.secretRef`

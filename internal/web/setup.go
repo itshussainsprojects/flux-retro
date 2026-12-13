@@ -368,8 +368,8 @@ func (s *Server) bootstrapInfo(ctx context.Context) *bootstrapInfo {
 	var gr sourcev1.GitRepository
 	if err := s.Reader.Get(ctx, key, &gr); err == nil {
 		info.URL = gr.Spec.URL
-		if gr.Spec.Reference != nil && gr.Spec.Reference.Branch != "" {
-			info.Branch = gr.Spec.Reference.Branch
+		if branch, _ := flux.TrackedBranch(gr.Spec.Reference); branch != "" && gr.Spec.Reference != nil {
+			info.Branch = branch
 		}
 	}
 	return info

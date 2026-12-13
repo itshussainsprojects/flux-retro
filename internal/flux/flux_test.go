@@ -282,11 +282,28 @@ func TestDiscover(t *testing.T) {
 		if !src.Writable() || src.Branch != "master" {
 			t.Errorf("no ref: %+v", src)
 		}
+		// A branch is one however it is written. The Flux Operator's sync
+		// writes it as a reference name, and that outranks `branch`.
+		for name, c := range map[string]struct {
+			ref  sourcev1.GitRepositoryRef
+			want string
+		}{
+			"by name":             {sourcev1.GitRepositoryRef{Name: "refs/heads/main"}, "main"},
+			"a name with slashes": {sourcev1.GitRepositoryRef{Name: "refs/heads/release/1.x"}, "release/1.x"},
+			"name over branch":    {sourcev1.GitRepositoryRef{Branch: "old", Name: "refs/heads/main"}, "main"},
+			"an empty reference":  {sourcev1.GitRepositoryRef{}, "master"},
+		} {
+			src := discover(t, d, gr(func(g *sourcev1.GitRepository) { g.Spec.Reference = &c.ref }), ks())
+			if !src.Writable() || src.Branch != c.want {
+				t.Errorf("%s: %+v", name, src)
+			}
+		}
 		for name, ref := range map[string]sourcev1.GitRepositoryRef{
 			"tag": {Tag: "v1"}, "semver": {SemVer: ">=1"}, "commit": {Branch: "main", Commit: sha}, "name": {Name: "refs/pull/1/head"},
+			"a tag by name": {Name: "refs/tags/v1"}, "tag over branch": {Branch: "main", Tag: "v1"}, "heads alone": {Name: "refs/heads/"},
 		} {
 			src := discover(t, d, gr(func(g *sourcev1.GitRepository) { g.Spec.Reference = &ref }), ks())
-			if src.Reason != flux.ReasonUnsupportedRef {
+			if src.Reason != flux.ReasonUnsupportedRef || !strings.Contains(src.Message, "not a branch") {
 				t.Errorf("%s: %+v", name, src)
 			}
 		}

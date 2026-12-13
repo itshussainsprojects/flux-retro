@@ -211,14 +211,11 @@ func trace(ctx context.Context, c client.Reader, s Source, labels map[string]str
 	if p := gr.Spec.Provider; p != "" && p != "generic" {
 		return refuse(s, ReasonUnsupportedProvider, "GitRepository uses provider %q; only generic credentials are supported", p), nil
 	}
-	switch r := gr.Spec.Reference; {
-	case r == nil:
-		s.Branch = "master" // Flux's default
-	case r.Branch != "" && r.Tag == "" && r.SemVer == "" && r.Name == "" && r.Commit == "":
-		s.Branch = r.Branch
-	default:
-		return refuse(s, ReasonUnsupportedRef, "GitRepository does not track a plain branch, so there is nothing to push to"), nil
+	branch, what := TrackedBranch(gr.Spec.Reference)
+	if branch == "" {
+		return refuse(s, ReasonUnsupportedRef, "GitRepository tracks %s, not a branch, so there is nothing to push to", what), nil
 	}
+	s.Branch = branch
 
 	if a := gr.Status.Artifact; a != nil {
 		s.Revision = a.Revision
@@ -226,6 +223,33 @@ func trace(ctx context.Context, c client.Reader, s Source, labels map[string]str
 		s.InSync = a.Revision != "" && ks.Status.LastAppliedRevision == a.Revision && settled
 	}
 	return s, nil
+}
+
+// TrackedBranch is the branch a GitRepository's reference follows (DSC-4),
+// read the way Flux resolves it: of the fields that are set, the last of
+// branch, tag, semver, name and commit decides. A branch is one however it
+// is written, as `branch: main` or as `name: refs/heads/main`. When the
+// reference follows something else, branch is "" and what says which.
+func TrackedBranch(r *sourcev1.GitRepositoryRef) (branch, what string) {
+	const heads = "refs/heads/"
+	switch {
+	case r == nil:
+		return "master", "" // Flux's default
+	case r.Commit != "":
+		return "", "the commit " + r.Commit
+	case r.Name != "":
+		if b, ok := strings.CutPrefix(r.Name, heads); ok && b != "" {
+			return b, ""
+		}
+		return "", "the reference " + r.Name
+	case r.SemVer != "":
+		return "", "tags in the range " + r.SemVer
+	case r.Tag != "":
+		return "", "the tag " + r.Tag
+	case r.Branch != "":
+		return r.Branch, ""
+	}
+	return "master", ""
 }
 
 // RevisionSHA extracts the commit SHA from a Flux revision such as
