@@ -160,6 +160,33 @@ namespace in `gitSecretNamespaces`.
 The Setup page asks the Git server whether the credentials may push, without
 pushing anything.
 
+### What write access to that branch means
+
+A key that may push to a branch Flux deploys can do whatever Flux does with
+that branch. flux-retro writes annotations, markers and tags, but the key
+does not know that: whoever holds it, and anyone who may push to the branch,
+can commit any manifest there, and Flux applies it.
+
+On a protected branch a pull request stands in between. On a branch that
+deploys without one (a branch set aside for flux-retro, say) the usual fence
+is `spec.serviceAccountName` on the Flux `Kustomization`: an account that may
+edit one namespace and nothing else. Know where that fence stops. Flux adds
+its own kinds to the `edit` role, so such an account may also create a
+`HelmRelease`, a Flux `Kustomization` or a Flux Operator `ResourceSet`, and
+one of those that names no service account is carried out by its controller
+with the controller's own account, which is normally cluster-admin. The fence
+holds plain manifests. It does not hold Flux objects.
+
+Flux's [multi-tenancy lockdown](https://fluxcd.io/flux/installation/configuration/multitenancy/)
+closes this: the controllers get a default service account
+(`cluster.multitenant` in a `FluxInstance`) and no longer act as themselves
+for an object that names none. It changes how every release on the cluster is
+applied, so it is a decision about the cluster, not about flux-retro. Without
+it, treat write access to such a branch as access to the cluster, and give it
+only to people who have that anyway. Setting `serviceAccountName` on each
+`HelmRelease` in the branch is worth doing, but nothing keeps a later commit
+from taking it out.
+
 ## A real installation
 
 ### 1. Register flux-retro with your OIDC provider

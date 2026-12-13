@@ -138,9 +138,15 @@ spec:
 **Where A stands.** Written and tested on the branch `helm-releases`:
 discovery through the HelmRelease, the values search, the marker and tag
 edits, the controller, the API and its permission check, the ClusterRole.
-Not done: it has not run on a cluster; the demo and the kind end-to-end run
-have no HelmRelease yet; the README and the install guide still describe
-0.0.2, where such workloads are read-only; and three known rough edges:
+Published as the candidate `0.1.0-rc.1` and run on the cluster against
+Podinfo installed from its chart: the row is traced through the HelmRelease,
+"Automate" wrote the annotations onto the HelmRelease and the marker onto the
+`tag` line of its values, Flux raised the tag from 6.14.0 to the newest 6.x,
+the release upgraded, and the row reports 7.0.0 as outside the policy. From
+the click to the new pod took about a quarter of a minute.
+Not done: the demo and the kind end-to-end run have no HelmRelease yet; the
+README and the install guide still describe 0.0.2, where such workloads are
+read-only; and three known rough edges:
 
 1. Two Deployments of one release that run the same image share one values
    line. The first by name gets the marker and both are updated by it, but
@@ -161,6 +167,15 @@ have no HelmRelease yet; the README and the install guide still describe
   published, the row now says so. flux-retro asks no registry: it keeps a
   second `ImagePolicy` on the same `ImageRepository` with the range `*`, and
   Flux reports the newest version with the credentials it already has.
+- *What will roll out.* The review of a change showed the lines of the
+  commit and stopped there. For "Automate" those lines are an annotation and
+  a marker; the version Flux then writes was not on the page. The review now
+  says it first: the version running, the version that will run, and whether
+  the commit brings it or Flux's automation does, without asking again. It
+  comes from a policy the workload already has (its own, or the second one
+  above), never from a registry; where no policy has an answer yet, it says
+  Flux will choose and that the version is not known. A step back to an
+  older version is marked. (After rc.1.)
 - *Images that need credentials.* flux-retro sets up scanning for public
   images. It passes on the Deployment's first `imagePullSecret`, as it
   always has, and goes no further: no workload identity, no secret named by
@@ -192,6 +207,52 @@ spec:
   chart as a row of each release that uses it.
 - **In the dashboard** a release then has up to two kinds of thing to follow:
   its chart version and its images. Each has its own policy, lock and history.
+
+### C. Flux itself: the Flux Operator's release and the FluxInstance
+
+Wanted before 0.2.0, and tried before 0.1.0 if there is time. What was found,
+on the test cluster and with the operator's own tools:
+
+- **The Flux Operator's release is part B, exactly.** It is a HelmRelease
+  whose chart is an `OCIRepository` pinned with `ref.tag`. The chart's
+  versions are plain tags (`0.65.0`) of
+  `ghcr.io/controlplaneio-fluxcd/charts/flux-operator`, and an
+  `ImageRepository` with an `ImagePolicy` on that name resolved the newest
+  one on the cluster. Nothing special is needed beyond B.
+- **The FluxInstance has one line too**: `spec.distribution.version`. Flux's
+  releases are tags (`v2.10.2`) of `ghcr.io/fluxcd/flux-manifests`, which
+  the same pair of objects resolved. The line takes the tag as it is: the
+  operator accepts `v2.10.2` as well as `2.10.2`, so a `:tag` marker fits.
+- **The catch is the order.** An operator release installs only the Flux
+  versions it ships. Asked for 2.10.2, operator 0.64.1 answers "no match
+  found" and the FluxInstance stops reconciling; 0.65.0 installs it. A
+  marker on the Flux version can therefore run ahead of the operator. Either
+  flux-retro holds the Flux version back until the operator that carries it
+  is running, or it leaves the exact version alone and offers the range.
+- **The simpler automation is a range, and Flux has it built in.**
+  `version: "2.x"` on the FluxInstance and `ref.semver: "0.x"` on the chart's
+  OCIRepository follow new releases with no `ImageRepository`, `ImagePolicy`
+  or `ImageUpdateAutomation`, no commit and no deploy key, and in the right
+  order by construction: the operator upgrades, then brings Flux to the
+  newest version it ships. The price is that Git no longer says which
+  version runs and nobody reviews a bump.
+- **What flux-retro does with that.** A line that already follows a range is
+  shown as automated by Flux itself, with the version running now (from the
+  OCIRepository's artifact, or the FluxInstance's `lastAppliedRevision`),
+  and is left alone. Asked to automate a chart version or the Flux version,
+  it offers both ways: one commit that turns the pin into a range, or the
+  marker and the three objects for those who want every bump in Git.
+  Recommended first for Flux itself, where the order matters.
+- **Discovery.** The controllers' Deployments carry
+  `fluxcd.controlplane.io/name` and `/namespace`; the FluxInstance carries
+  the Kustomization labels like anything else Flux applies. Today they are
+  seven rows that say "not applied by a Flux Kustomization"; they become one
+  row, Flux, with one version.
+- **Trying it on the test cluster needs the branch push below.** Both lines
+  are on `main`, which takes pull requests only, and Renovate already
+  proposes the two together there, with a check in CI that the operator
+  ships the Flux version asked for. So this is also the first real case of
+  open question 2.
 
 ### Needed by both
 
