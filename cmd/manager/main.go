@@ -1,0 +1,351 @@
+// Command manager runs flux-retro: the controller that turns Deployment
+// annotations into Flux image automation, and the web UI in front of it.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	autov1 "github.com/fluxcd/image-automation-controller/api/v1"
+	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
+	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/discovery"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+
+	"github.com/kingdonb/flux-retro/internal/annotations"
+	"github.com/kingdonb/flux-retro/internal/auth"
+	"github.com/kingdonb/flux-retro/internal/authz"
+	"github.com/kingdonb/flux-retro/internal/controller"
+	"github.com/kingdonb/flux-retro/internal/flux"
+	"github.com/kingdonb/flux-retro/internal/gitops"
+	"github.com/kingdonb/flux-retro/internal/status"
+	"github.com/kingdonb/flux-retro/internal/web"
+	"github.com/kingdonb/flux-retro/web/ui"
+)
+
+type options struct {
+	metricsAddr, probeAddr, webAddr string
+
+	watchNamespaces, excludeNamespaces string
+	annotationPrefix                   string
+	legacyAnnotations                  bool
+	scanMode                           string
+	scanInterval, automationInterval   time.Duration
+
+	gitAuthorName, gitAuthorEmail string
+	workDir                       string
+
+	oidc           auth.Config
+	oidcScopes     string
+	insecureNoAuth bool
+	devUser        string
+}
+
+func main() {
+	var o options
+	flag.StringVar(&o.metricsAddr, "metrics-bind-address", ":8080", "Address for Prometheus metrics.")
+	flag.StringVar(&o.probeAddr, "health-probe-bind-address", ":8081", "Address for /healthz and /readyz.")
+	flag.StringVar(&o.webAddr, "web-bind-address", ":9080", "Address for the web UI and API.")
+
+	flag.StringVar(&o.watchNamespaces, "watch-namespaces", "", "Comma-separated namespaces to manage; empty means all.")
+	flag.StringVar(&o.excludeNamespaces, "exclude-namespaces", "kube-system,kube-public,kube-node-lease", "Comma-separated namespaces to ignore.")
+	flag.StringVar(&o.annotationPrefix, "annotation-prefix", annotations.DefaultPrefix, "Prefix of the annotations flux-retro reads and writes.")
+	flag.BoolVar(&o.legacyAnnotations, "legacy-annotations", false, "Also read Flux v1 annotations (fluxcd.io/automated, fluxcd.io/tag.<container>).")
+	flag.StringVar(&o.scanMode, "scan-mode", "annotated", `Which workloads get image scanners: "annotated" or "all".`)
+	flag.DurationVar(&o.scanInterval, "scan-interval", 5*time.Minute, "Interval of generated ImageRepositories.")
+	flag.DurationVar(&o.automationInterval, "automation-interval", 5*time.Minute, "Interval of generated ImageUpdateAutomations.")
+
+	flag.StringVar(&o.gitAuthorName, "git-author-name", "flux-retro", "Committer name, and author of controller commits.")
+	flag.StringVar(&o.gitAuthorEmail, "git-author-email", "flux-retro@users.noreply.github.com", "Committer email.")
+	flag.StringVar(&o.workDir, "work-dir", "/work", "Directory for Git clones.")
+
+	flag.StringVar(&o.oidc.IssuerURL, "oidc-issuer-url", "", "OIDC issuer URL.")
+	flag.StringVar(&o.oidc.ClientID, "oidc-client-id", "", "OIDC client ID. The secret is read from OIDC_CLIENT_SECRET.")
+	flag.StringVar(&o.oidc.RedirectURL, "oidc-redirect-url", "", "OIDC redirect URL, ending in /auth/callback.")
+	flag.StringVar(&o.oidcScopes, "oidc-scopes", "openid,profile,email,groups", "Comma-separated OIDC scopes.")
+	flag.StringVar(&o.oidc.UsernameClaim, "oidc-username-claim", "email", "ID token claim used as the Kubernetes username.")
+	flag.StringVar(&o.oidc.GroupsClaim, "oidc-groups-claim", "groups", "ID token claim used as the Kubernetes groups.")
+	flag.StringVar(&o.oidc.UsernamePrefix, "oidc-username-prefix", "", "Prefix added to usernames, as configured on the API server.")
+	flag.StringVar(&o.oidc.GroupsPrefix, "oidc-groups-prefix", "", "Prefix added to groups, as configured on the API server.")
+	flag.DurationVar(&o.oidc.SessionTTL, "session-ttl", 8*time.Hour, "Session lifetime.")
+	flag.BoolVar(&o.oidc.InsecureCookies, "insecure-cookies", false, "Allow cookies over plain HTTP (local development).")
+	flag.BoolVar(&o.insecureNoAuth, "insecure-no-auth", false, "Disable login. Requires a loopback --web-bind-address.")
+	flag.StringVar(&o.devUser, "dev-user", "dev@localhost", "Identity used with --insecure-no-auth.")
+
+	zapOpts := zap.Options{}
+	zapOpts.BindFlags(flag.CommandLine)
+	flag.Parse()
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
+
+	if err := run(o); err != nil {
+		ctrl.Log.WithName("setup").Error(err, "flux-retro cannot start")
+		os.Exit(1)
+	}
+}
+
+func run(o options) error {
+	log := ctrl.Log.WithName("setup")
+
+	if o.scanMode != "annotated" && o.scanMode != "all" {
+		return fmt.Errorf(`--scan-mode must be "annotated" or "all", not %q`, o.scanMode)
+	}
+	switch {
+	case o.insecureNoAuth:
+		if err := auth.CheckNoAuthBind(o.webAddr); err != nil {
+			return err
+		}
+	case o.oidc.IssuerURL == "":
+		return errors.New("--oidc-issuer-url is required (or --insecure-no-auth for local development)")
+	}
+	if err := prepareWorkDir(o.workDir); err != nil {
+		return err
+	}
+
+	scheme := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(sourcev1.AddToScheme(scheme))
+	utilruntime.Must(kustomizev1.AddToScheme(scheme))
+	utilruntime.Must(imagev1.AddToScheme(scheme))
+	utilruntime.Must(autov1.AddToScheme(scheme))
+
+	restConfig := ctrl.GetConfigOrDie()
+	disco, err := discovery.NewDiscoveryClientForConfig(restConfig)
+	if err != nil {
+		return err
+	}
+	detect := func() (flux.APIs, error) { return flux.DetectAPIs(disco) }
+	apis, err := detect()
+	if err != nil {
+		return fmt.Errorf("cannot discover the cluster's APIs: %w", err)
+	}
+
+	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
+		Scheme:                 scheme,
+		Metrics:                metricsserver.Options{BindAddress: o.metricsAddr},
+		HealthProbeBindAddress: o.probeAddr,
+	})
+	if err != nil {
+		return err
+	}
+	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
+		return err
+	}
+	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+		return err
+	}
+
+	ann := annotations.Config{Prefix: o.annotationPrefix, Legacy: o.legacyAnnotations}
+	bot := gitops.Identity{Name: o.gitAuthorName, Email: o.gitAuthorEmail}
+	writer := &gitops.Writer{Repos: &gitops.Repos{WorkDir: o.workDir, Bot: bot}, Annotations: ann}
+	store := &status.Store{}
+	cfg := controller.Config{
+		ScanAll:           o.scanMode == "all",
+		WatchNamespaces:   splitList(o.watchNamespaces),
+		ExcludeNamespaces: splitList(o.excludeNamespaces),
+	}
+
+	reconciler := &controller.Reconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Builder: flux.Builder{
+			Annotations: ann, ScanInterval: o.scanInterval, AutomationInterval: o.automationInterval, Bot: bot,
+		},
+		Config: cfg,
+		Writer: writer,
+		Status: store,
+		Events: eventSink{mgr.GetEventRecorder("flux-retro")},
+	}
+	// CTL-13: without the Flux kinds there is nothing to watch. Serve the UI,
+	// which explains what is missing, and leave once the kinds appear so the
+	// process is restarted with its controller.
+	ctx, stop := context.WithCancel(ctrl.SetupSignalHandler())
+	defer stop()
+	controllerRunning := apis.Complete()
+	if controllerRunning {
+		if err := reconciler.SetupWithManager(mgr); err != nil {
+			return err
+		}
+	} else {
+		log.Info("SETUP MODE: Flux's image controllers are not installed; serving the setup guide only", "flux", apis.Flux, "images", apis.Images)
+		err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+			if flux.WaitForAPIs(ctx, detect, apiPollInterval) {
+				log.Info("the Flux APIs flux-retro needs are now served; exiting to restart with the controller running")
+				stop()
+			}
+			return nil
+		}))
+		if err != nil {
+			return err
+		}
+	}
+
+	server := &web.Server{
+		Reader:      mgr.GetClient(),
+		Client:      mgr.GetClient(),
+		APIReader:   mgr.GetAPIReader(),
+		Annotations: ann,
+		Watches:     cfg.Watches,
+		Status:      store,
+		Writer:      writer,
+		UI:          ui.FS(),
+		Log:         ctrl.Log.WithName("web"),
+
+		APIs:              cachedAPIs(apis, detect),
+		ControllerRunning: func() bool { return controllerRunning },
+		FluxInstances:     fluxInstances(mgr.GetAPIReader()),
+	}
+	if o.insecureNoAuth {
+		log.Info("AUTHENTICATION IS DISABLED: every request acts as " + o.devUser + " with full access")
+		server.Authn = auth.NewNoAuth(o.devUser)
+		server.Authz = authz.AllowAll{}
+	} else {
+		server.Authz = &authz.RBAC{Review: authz.ClientReviewer(mgr.GetClient())}
+	}
+
+	// The web server starts once the cache is ready, so it never serves an
+	// empty inventory as if it were the truth.
+	err = mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		if !mgr.GetCache().WaitForCacheSync(ctx) {
+			return errors.New("cache did not sync")
+		}
+		if server.Authn == nil {
+			authn, err := newOIDC(ctx, o)
+			if err != nil {
+				return err
+			}
+			server.Authn = authn
+		}
+		log.Info("serving the web UI", "address", o.webAddr)
+		return server.Serve(ctx, o.webAddr)
+	}))
+	if err != nil {
+		return err
+	}
+
+	log.Info("starting", "scanMode", o.scanMode, "annotationPrefix", ann.Key(""))
+	return mgr.Start(ctx)
+}
+
+const apiPollInterval = 15 * time.Second
+
+// cachedAPIs re-detects the served kinds at most every few seconds while
+// something is missing, and rarely once everything is there.
+func cachedAPIs(first flux.APIs, detect func() (flux.APIs, error)) func(context.Context) flux.APIs {
+	var mu sync.Mutex
+	current, at := first, time.Now()
+	return func(context.Context) flux.APIs {
+		mu.Lock()
+		defer mu.Unlock()
+		ttl := 5 * time.Second
+		if current.Complete() {
+			ttl = 5 * time.Minute
+		}
+		if time.Since(at) > ttl {
+			if apis, err := detect(); err == nil {
+				current = apis
+			}
+			at = time.Now()
+		}
+		return current
+	}
+}
+
+// fluxInstances lists flux-operator's FluxInstances, which flux-retro only
+// reads to word its setup instructions.
+func fluxInstances(reader client.Reader) func(context.Context) []web.FluxInstance {
+	return func(ctx context.Context) []web.FluxInstance {
+		var list unstructured.UnstructuredList
+		list.SetGroupVersionKind(schema.GroupVersionKind{Group: "fluxcd.controlplane.io", Version: "v1", Kind: "FluxInstanceList"})
+		if err := reader.List(ctx, &list); err != nil {
+			return nil
+		}
+		var out []web.FluxInstance
+		for _, item := range list.Items {
+			components, _, _ := unstructured.NestedStringSlice(item.Object, "spec", "components")
+			out = append(out, web.FluxInstance{Namespace: item.GetNamespace(), Name: item.GetName(), Components: components})
+		}
+		return out
+	}
+}
+
+func newOIDC(ctx context.Context, o options) (*auth.OIDC, error) {
+	cfg := o.oidc
+	cfg.Scopes = splitList(o.oidcScopes)
+	cfg.ClientSecret = os.Getenv("OIDC_CLIENT_SECRET") // DEP-4: never a flag
+
+	key := auth.RandomKey()
+	if raw := os.Getenv("SESSION_KEY"); raw != "" {
+		parsed, err := auth.ParseKey(raw)
+		if err != nil {
+			return nil, fmt.Errorf("SESSION_KEY: %w", err)
+		}
+		key = parsed
+	} else {
+		ctrl.Log.WithName("setup").Info("SESSION_KEY is not set; sessions will not survive a restart")
+	}
+	sealer, err := auth.NewSealer(key)
+	if err != nil {
+		return nil, err
+	}
+	return auth.NewOIDC(ctx, cfg, sealer)
+}
+
+// prepareWorkDir makes sure the clone directory exists and is empty: clones
+// left by a previous process are not trusted.
+func prepareWorkDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("--work-dir: %w", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("--work-dir: %w", err)
+	}
+	for _, e := range entries {
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			return fmt.Errorf("--work-dir: %w", err)
+		}
+	}
+	return nil
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// eventSink adapts the manager's recorder to the controller's needs.
+type eventSink struct{ recorder events.EventRecorder }
+
+func (s eventSink) Event(d *appsv1.Deployment, warning bool, reason, message string) {
+	eventType := corev1.EventTypeNormal
+	if warning {
+		eventType = corev1.EventTypeWarning
+	}
+	s.recorder.Eventf(d, nil, eventType, reason, "Reconcile", "%s", message)
+}

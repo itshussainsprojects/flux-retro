@@ -1,0 +1,497 @@
+# Installing flux-retro
+
+This guide takes a cluster that runs Flux v2 to the point where a person signs
+in, ticks a checkbox, and Flux starts updating an image. It has two halves:
+
+- [A first look](#a-first-look), in five minutes, with no login and nothing to
+  prepare. Do this first; flux-retro then tells you what your cluster is
+  missing.
+- [A real installation](#a-real-installation), with single sign-on, for a
+  cluster other people use.
+
+## What is installed
+
+One Deployment with one pod, a Service, a ServiceAccount and its RBAC, a
+Secret, and an Ingress if you ask for one. There are no custom resource
+definitions. Everything comes from a Helm chart:
+
+| | |
+| --- | --- |
+| Chart | `oci://ghcr.io/kingdonb/flux-retro/chart` |
+| Image | `ghcr.io/kingdonb/flux-retro`, for `linux/amd64` and `linux/arm64` |
+| Versions | The chart and the image share a version. Chart `X.Y.Z` installs image `X.Y.Z`. |
+
+Both are public: no registry login or pull secret is needed.
+
+## What you need
+
+| | Needed for | Notes |
+| --- | --- | --- |
+| Kubernetes 1.28 or newer | everything | |
+| Helm 3.8 or newer, or Flux's helm-controller | installing | |
+| Flux v2 | everything but the Setup page | However it was installed: `flux bootstrap`, `flux install` or the Flux Operator. |
+| Flux's image-reflector-controller and image-automation-controller | tracking images | Optional parts of Flux, and often absent. [Adding them](#add-fluxs-image-controllers) is one command. |
+| Deployments that Flux applies from Git | something to manage | A Flux `Kustomization` whose source is a `GitRepository` that tracks a branch. See [what it can manage](#what-flux-retro-can-manage). |
+| Git credentials that may push | automating and releasing | Flux's own credentials are used, and they are usually read-only. See [Git write access](#give-fluxs-git-credentials-write-access). |
+| An OpenID Connect provider | signing in | Dex, Keycloak, Okta, Entra ID, GitLab and so on. Not needed for a first look. |
+| A hostname with a TLS certificate | signing in | The session cookie is only sent over HTTPS. |
+
+The pod must be able to reach your Git server and your OIDC provider. It does
+not talk to container registries; Flux does that.
+
+You do not have to get all of this right before installing. flux-retro starts
+on whatever is there, and its **Setup** page checks each point and shows the
+fix for your kind of Flux installation.
+
+## A first look
+
+This installs flux-retro with login switched off. Nobody but you can reach it:
+with login off, the web listener is bound to loopback inside the pod, so a
+Service or an Ingress cannot serve it and `kubectl port-forward` is the only
+way in.
+
+```bash
+helm install flux-retro oci://ghcr.io/kingdonb/flux-retro/chart \
+  --namespace flux-retro --create-namespace \
+  --set insecureNoAuth=true
+```
+
+```bash
+kubectl -n flux-retro rollout status deploy/flux-retro
+```
+
+```bash
+kubectl -n flux-retro port-forward deploy/flux-retro 9080:9080
+```
+
+Open <http://localhost:9080>.
+
+- **Setup** shows four checks: Flux is installed, the image controllers are
+  installed, the Git credentials can push, and a workload is tracked. It stops
+  at the first one that is not true and shows the command or the key to fix
+  it. The page refreshes by itself.
+- **Deploy** lists every Deployment, with a reason on each one that cannot be
+  changed.
+
+Anyone who can port-forward to the pod acts with flux-retro's full access in
+this mode, and commits are authored as one made-up user. Use it to look, then
+move on to the real installation; `helm upgrade` with the values below
+switches it over in place.
+
+## Prepare Flux
+
+The Setup page tailors these steps to your cluster. They are here for people
+who want to prepare first, or who keep everything in Git.
+
+### Add Flux's image controllers
+
+Check whether they are there:
+
+```bash
+kubectl -n flux-system get deploy image-reflector-controller image-automation-controller
+```
+
+If they are not, add them the way Flux was installed.
+
+**Flux Operator.** Add both to `spec.components` of your `FluxInstance`, in
+Git if that is where it is kept:
+
+```yaml
+spec:
+  components:
+    - source-controller
+    - kustomize-controller
+    - helm-controller
+    - notification-controller
+    - image-reflector-controller
+    - image-automation-controller
+```
+
+**`flux bootstrap`.** Run your bootstrap command again with two more flags.
+Bootstrap is idempotent: it upgrades Flux in place. `--read-write-key` also
+takes care of the next section.
+
+```bash
+flux bootstrap github --owner=<owner> --repository=<repository> --branch=main --path=<path> \
+  --components-extra=image-reflector-controller,image-automation-controller \
+  --read-write-key
+```
+
+**`flux install`.**
+
+```bash
+flux install --components-extra=image-reflector-controller,image-automation-controller
+```
+
+Until the image controllers exist flux-retro runs in setup mode: the pages
+work, nothing is managed, and it restarts by itself once they appear.
+
+### Give Flux's Git credentials write access
+
+flux-retro has no Git credentials of its own. To commit, it uses the Secret
+that each `GitRepository` already names in `spec.secretRef`. Flux only reads,
+so that key or token is usually read-only, and it has to be allowed to push.
+
+- **A deploy key (SSH).** Give the existing key write access in your Git
+  host's deploy key settings. On GitHub a key's access cannot be changed:
+  delete it and add the same public key again with **Allow write access**
+  ticked. The Setup page shows the public key to paste. For the repository
+  Flux was bootstrapped from, `flux bootstrap … --read-write-key` does all of
+  this.
+- **A token (HTTPS).** Replace it with one that may write to the repository.
+- **No `secretRef` at all** (a public repository read anonymously). Create a
+  Secret with a key or token that may write, and reference it from the
+  `GitRepository`.
+
+The Secret is read in Flux's own format:
+
+| Git URL | Keys in the Secret |
+| --- | --- |
+| `ssh://…` | `identity` (the private key) and `known_hosts`. Both are required: flux-retro refuses to push to a host it cannot verify. |
+| `https://…` | `username` and `password`, or `bearerToken`. Optionally `ca.crt` for a private certificate authority. |
+
+By default flux-retro may read Secrets only in `flux-system`. If a
+`GitRepository` and its Secret live in another namespace, list every such
+namespace in `gitSecretNamespaces`.
+
+The Setup page asks the Git server whether the credentials may push, without
+pushing anything.
+
+## A real installation
+
+### 1. Register flux-retro with your OIDC provider
+
+Create a confidential client (one with a client secret) with:
+
+| Setting | Value |
+| --- | --- |
+| Redirect URL | `https://<your host>/auth/callback` |
+| Flow | Authorization code. PKCE is used and may be required. |
+| Scopes | `openid`, `profile`, `email`, `groups` |
+
+Note the issuer URL, the client ID and the client secret.
+
+Some providers reject a scope they do not know, and some put groups in a
+claim with another name. Adjust `oidc.scopes` and `oidc.groupsClaim` to match
+yours.
+
+### 2. Create the Secret
+
+Keeping the client secret out of Helm values means it is in neither your shell
+history nor Git. The session key encrypts login cookies; with a fixed key,
+people stay signed in when the pod restarts.
+
+```bash
+kubectl create namespace flux-retro
+```
+
+```bash
+kubectl -n flux-retro create secret generic flux-retro-oidc \
+  --from-literal=oidc-client-secret='<the client secret>' \
+  --from-literal=session-key="$(openssl rand -base64 32)"
+```
+
+If you manage Secrets in Git (SOPS, External Secrets, Sealed Secrets), create
+the same two keys that way instead.
+
+### 3. Write the values
+
+```yaml
+# values.yaml
+oidc:
+  issuerURL: https://dex.example.com
+  clientID: flux-retro
+  redirectURL: https://flux-retro.example.com/auth/callback
+  existingSecret: flux-retro-oidc
+
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: flux-retro.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: flux-retro-tls
+      hosts:
+        - flux-retro.example.com
+```
+
+The host in `redirectURL` must be the host people open. The Ingress is an
+ordinary one, so certificates work as they do for your other applications
+(cert-manager annotations go in `ingress.annotations`). If you expose the
+Service another way, leave `ingress.enabled` off and point your gateway at
+Service `flux-retro`, port 80.
+
+[Settings](#settings) lists everything else.
+
+### 4. Install
+
+With Helm:
+
+```bash
+helm upgrade --install flux-retro oci://ghcr.io/kingdonb/flux-retro/chart \
+  --namespace flux-retro --create-namespace \
+  --values values.yaml
+```
+
+That installs the newest release. Add `--version X.Y.Z` to pin one.
+
+Or with Flux, in the repository Flux applies:
+
+```yaml
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: flux-retro
+  namespace: flux-retro
+spec:
+  interval: 10m
+  url: oci://ghcr.io/kingdonb/flux-retro/chart
+  layerSelector:
+    mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
+    operation: copy
+  ref:
+    semver: "0.x"
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: flux-retro
+  namespace: flux-retro
+spec:
+  interval: 30m
+  releaseName: flux-retro
+  chartRef:
+    kind: OCIRepository
+    name: flux-retro
+  values:
+    oidc:
+      issuerURL: https://dex.example.com
+      clientID: flux-retro
+      redirectURL: https://flux-retro.example.com/auth/callback
+      existingSecret: flux-retro-oidc
+    ingress:
+      enabled: true
+      # … as in values.yaml above
+```
+
+`ref.semver` decides which releases Flux moves to by itself: `"0.x"` follows
+every `0` release, `"0.0.1"` stays on one. Keep a `Namespace` named
+`flux-retro` in Git next to these, and create the Secret from step 2 in it.
+
+### 5. Check it
+
+```bash
+kubectl -n flux-retro rollout status deploy/flux-retro
+```
+
+```bash
+kubectl -n flux-retro logs deploy/flux-retro
+```
+
+Open `https://<your host>`. You are sent to your provider and back. If the
+page then lists no workloads, that is the next section.
+
+## Give people access
+
+flux-retro has no users, roles or permissions of its own. It asks Kubernetes
+what the signed-in person may do:
+
+| To | The person needs, in that namespace |
+| --- | --- |
+| see a workload | `list` on `deployments.apps` |
+| change one (automate, lock, release, set a policy) | `patch` on that `deployments.apps` object |
+
+So the built-in `view` and `edit` roles are enough:
+
+```bash
+kubectl create rolebinding flux-retro-view -n apps --clusterrole=view --group=developers
+```
+
+```bash
+kubectl create rolebinding flux-retro-edit -n apps --clusterrole=edit --user=jane@example.com
+```
+
+The names Kubernetes is asked about come from the login:
+
+| | Comes from | Default |
+| --- | --- | --- |
+| User name | the claim named by `oidc.usernameClaim`, after `oidc.usernamePrefix` | the `email` claim, no prefix |
+| Groups | the claim named by `oidc.groupsClaim`, each after `oidc.groupsPrefix` | the `groups` claim, no prefix |
+
+These settings mirror the kube-apiserver flags of the same names. If your API
+server already uses OIDC, set them to the same values and the RBAC you have
+applies unchanged. If it does not, nothing needs to change on the API server:
+flux-retro only asks it whether a user of that name would be allowed, so role
+bindings for those names are all it takes.
+
+To check what a person will be able to do:
+
+```bash
+kubectl auth can-i patch deployment/<name> -n apps --as jane@example.com --as-group developers
+```
+
+Nobody is given access to the cluster by this. flux-retro never patches a
+Deployment; `patch` is only the question it asks. What a person can do through
+it is commit to Git, as themselves: their name and email are the commit's
+author.
+
+## Automate the first workload
+
+Either tick **Automate** on a workload in the dashboard, or add the
+annotations to its Deployment in Git yourself:
+
+```yaml
+metadata:
+  annotations:
+    image-automation.fluxcd.io/automated: "true"
+    image-automation.fluxcd.io/policy: semver:^1.2.0
+```
+
+Both end in the same Git commit. Within a few minutes:
+
+1. Flux applies the annotation.
+2. flux-retro creates an `ImageRepository` and an `ImagePolicy` for each
+   container, commits a setter marker onto the line in Git that decides the
+   image tag, and creates an `ImageUpdateAutomation`.
+3. Flux scans the registry and, when the policy selects a newer tag, commits
+   it and applies it.
+
+`automated: "false"` tracks without changing anything: the dashboard shows
+what is available and you release by hand. The
+[annotation contract](../README.md#the-annotation-contract) has every
+annotation and policy expression, and
+[the dashboard](../README.md#the-dashboard) describes the rest of the UI.
+
+Private registries need nothing from flux-retro: Flux does the scanning, and
+the generated `ImageRepository` uses the workload's own image pull secret
+(the first one it lists).
+
+### What flux-retro can manage
+
+A workload can be changed when all of this is true:
+
+- it is an `apps/v1` Deployment;
+- a Flux `Kustomization` applies it (Flux labels it with
+  `kustomize.toolkit.fluxcd.io/name` and `/namespace`);
+- that Kustomization's source is a `GitRepository` tracking a branch;
+- its image tag is written in a manifest, a kustomize overlay, a
+  strategic-merge patch file or an `images:` entry.
+
+Everything else is still listed, read-only, with the reason. Workloads that a
+`HelmRelease` renders are the common case: their tags live in chart values.
+The README lists [when it will not write](../README.md#when-it-will-not-write)
+and the [limitations](../README.md#limitations).
+
+## Settings
+
+Set these with `--set`, in a values file, or under `values:` in a HelmRelease.
+
+| Value | Default | What it does |
+| --- | --- | --- |
+| `oidc.issuerURL`, `oidc.clientID`, `oidc.redirectURL` | none | Sign-in. All three are required unless `insecureNoAuth` is set. |
+| `oidc.clientSecret` | none | The client secret, stored in the chart's own Secret. Prefer `oidc.existingSecret`. |
+| `oidc.existingSecret` | none | A Secret you made, with the key `oidc-client-secret` and optionally `session-key`. |
+| `oidc.scopes` | `openid`, `profile`, `email`, `groups` | Scopes asked for at login. |
+| `oidc.usernameClaim`, `oidc.usernamePrefix` | `email`, none | The Kubernetes user name. |
+| `oidc.groupsClaim`, `oidc.groupsPrefix` | `groups`, none | The Kubernetes groups. |
+| `session.ttl` | `8h` | How long a login lasts. |
+| `session.key` | generated | Cookie encryption key, `openssl rand -base64 32`. Generated on install and kept across upgrades when empty. Ignored with `oidc.existingSecret`. |
+| `ingress.*` | off | An ordinary Ingress: `enabled`, `className`, `annotations`, `hosts`, `tls`. |
+| `service.type`, `service.port` | `ClusterIP`, `80` | The Service in front of the web listener. |
+| `watchNamespaces` | all | Manage only these namespaces. |
+| `excludeNamespaces` | `kube-system`, `kube-public`, `kube-node-lease` | Never manage these. |
+| `gitSecretNamespaces` | `flux-system` | Where flux-retro may read Git credentials. |
+| `scanMode` | `annotated` | `all` also scans workloads nobody annotated, so the dashboard shows updates for everything. Mind registry rate limits. |
+| `scanInterval`, `automationInterval` | `5m`, `5m` | How often Flux scans registries and looks for tags to commit. |
+| `annotationPrefix` | `image-automation.fluxcd.io` | The prefix of the annotations. Use a domain you own if you prefer. |
+| `legacyAnnotations` | `false` | Also read Flux v1's `fluxcd.io/automated` and `fluxcd.io/tag.<container>`. |
+| `git.authorName`, `git.authorEmail` | `flux-retro`, a no-reply address | The committer of every commit, and the author of the ones no person asked for. |
+| `image.repository`, `image.tag`, `image.pullPolicy`, `imagePullSecrets` | the published image, at the chart's version | For a mirror or a private copy of the image. |
+| `resources`, `nodeSelector`, `tolerations`, `affinity`, `podAnnotations`, `podLabels` | modest requests | The usual pod settings. |
+| `insecureNoAuth`, `devUser` | `false` | No login; reachable by port-forward only. For a first look. |
+| `insecureCookies` | `false` | Send the session cookie over plain HTTP. For test setups without TLS. |
+| `extraArgs` | none | Extra command-line flags. |
+
+flux-retro runs one replica, on purpose. Do not scale it.
+
+Prometheus metrics are on port 8080 at `/metrics`.
+
+## Upgrading
+
+```bash
+helm upgrade flux-retro oci://ghcr.io/kingdonb/flux-retro/chart \
+  --namespace flux-retro --values values.yaml --version X.Y.Z
+```
+
+Leave `--version` out for the newest release.
+
+With Flux, a new release that matches `ref.semver` is installed by itself.
+
+Nothing is stored in the pod. What flux-retro knows is in Git and in the
+cluster, so an upgrade or a restart only costs the few seconds it takes to
+read them again.
+
+Published tags are never moved, and there is no `latest`. Besides releases,
+every commit on `main` is published as an image tagged
+`main-<sha8>-<unix time>`. To try one, set `image.tag` to it; to follow them,
+see [Install](../README.md#install) in the README. The chart itself is only
+published for releases.
+
+## Uninstalling
+
+What flux-retro set up keeps working without it: the image objects and the
+markers in Git are plain Flux, and Flux goes on updating images. Decide which
+you want.
+
+**To remove the automation as well**, do that first, while flux-retro is still
+running: choose **Untrack** on each workload, or delete the annotations in
+Git. flux-retro then removes the markers from Git and deletes the image
+objects it made. Wait for the dashboard to show the workloads as untracked.
+
+**Then, or to keep the automation:**
+
+```bash
+helm uninstall flux-retro --namespace flux-retro
+```
+
+```bash
+kubectl delete namespace flux-retro
+```
+
+A Secret you created yourself is not removed by `helm uninstall`; deleting the
+namespace removes it.
+
+## When something is wrong
+
+Start with the **Setup** page, then the pod's log:
+
+```bash
+kubectl -n flux-retro logs deploy/flux-retro
+```
+
+A workload's own problems are shown on its row, and as Events on the
+Deployment (`kubectl describe deploy <name>`).
+
+| What you see | Why, and what to do |
+| --- | --- |
+| `helm install` fails with "oidc.issuerURL is required" | An installation without login must be asked for. Configure `oidc.*`, or set `insecureNoAuth=true` for a first look. |
+| The pod is in `ImagePullBackOff` | The cluster cannot pull `ghcr.io/kingdonb/flux-retro:<version>`. Check that the node can reach `ghcr.io`, and that `image.tag`, if you set it, is a tag that exists. |
+| With `insecureNoAuth`, the Service or Ingress gives a connection error | Intended. In that mode only `kubectl port-forward` reaches the UI. |
+| The provider reports a redirect URL mismatch | `oidc.redirectURL` must be exactly a redirect URL registered for the client, and must be the address people open, ending in `/auth/callback`. |
+| The provider reports an invalid scope | It does not know one of `oidc.scopes`. Remove that one. |
+| Signing in fails, or asks again, on an `http://` address | Login cookies are only sent over HTTPS. Serve the UI over TLS, or set `insecureCookies=true` on a test setup. |
+| Signed in, but no workloads | Your user may not `list` Deployments anywhere. Ask Kubernetes the same question flux-retro asks, with the user name and groups from your login, including any prefix: `kubectl auth can-i list deployments -n <namespace> --as <user> --as-group <group>`. See [Give people access](#give-people-access). |
+| Signed in, but with no groups | The token has no `groups` claim. Ask for the scope your provider needs for it, set `oidc.groupsClaim`, or bind roles to users instead. |
+| Everyone is signed out when the pod restarts | There is no fixed session key. Set `session.key`, or add `session-key` to your Secret. |
+| Deploy only shows a banner about setup | The image controllers are missing, so nothing is managed yet. See [Add Flux's image controllers](#add-fluxs-image-controllers). |
+| A workload says it is not applied by a Flux Kustomization | It was created by hand or by another tool, so there is no Git file to edit. |
+| A workload says it comes from a HelmRelease | Its tag lives in chart values, which flux-retro does not edit. |
+| Setup says the repository cannot be pushed to | The key or token is read-only. See [Git write access](#give-fluxs-git-credentials-write-access). |
+| An SSH repository fails with a message about `known_hosts` | The Secret needs a `known_hosts` entry for the Git host. `flux create secret git` writes one. |
+| Git fails for a `GitRepository` outside `flux-system` | Its Secret is in a namespace that is not in `gitSecretNamespaces`, so flux-retro may not read it. |
+| A workload shows `ImageMismatch` | The image in the cluster is not the image in Git, so someone changed it by hand or Flux has not caught up. flux-retro waits rather than guess. |
+| An `ImageUpdateAutomation` is not ready, with a message about cross-namespace references | Flux runs with `--no-cross-namespace-refs`. flux-retro's automation refers to the `GitRepository` from the workload's namespace, which that setting forbids. |
+| A change stays pending | Flux has not applied the commit yet. It is applied at the Kustomization's next sync; `flux reconcile kustomization <name> --with-source` does it now. |

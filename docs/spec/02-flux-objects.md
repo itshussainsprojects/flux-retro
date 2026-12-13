@@ -1,0 +1,104 @@
+# 02 — Source discovery and generated Flux objects
+
+## Source discovery
+
+How a Deployment is traced back to the Git repository that declares it.
+
+- **DSC-1** A Deployment is *Flux-managed* when it carries both
+  `kustomize.toolkit.fluxcd.io/name` and `kustomize.toolkit.fluxcd.io/namespace`
+  labels and the Kustomization they name exists. Otherwise it has no source:
+  it can be tracked (scanned) but never written back, with reason `Unmanaged`.
+- **DSC-2** A Deployment carrying `helm.toolkit.fluxcd.io/name` is reported with
+  reason `HelmManaged` and is never written back.
+- **DSC-3** The Kustomization's `spec.sourceRef` must be a `GitRepository`
+  (namespace defaulting to the Kustomization's). Anything else is reason
+  `UnsupportedSource`.
+- **DSC-4** The GitRepository must track a branch: `spec.ref.branch`, or no
+  `spec.ref` at all (Flux's default branch, `master`). A tag, semver, commit or
+  ref name is reason `UnsupportedRef`, since there is nothing to push to.
+- **DSC-5** A GitRepository with `spec.provider` other than empty or `generic`
+  is reason `UnsupportedProvider`.
+- **DSC-6** Git credentials are read from the GitRepository's `spec.secretRef`
+  in the GitRepository's namespace, at the moment of use and never cached.
+  Understood keys: `username` + `password`, `bearerToken`, `ca.crt` (HTTPS);
+  `identity`, `known_hosts`, optional `password` as key passphrase (SSH).
+  An SSH secret without `known_hosts` is refused.
+- **DSC-7** The resolved source carries what the locator needs from the
+  Kustomization: `spec.path`, `spec.targetNamespace`, `spec.namePrefix`,
+  `spec.nameSuffix`, the image names overridden by `spec.images`, and whether
+  `spec.postBuild` substitution is in use.
+- **DSC-8** *In sync* means the Kustomization's `status.lastAppliedRevision`
+  equals the GitRepository's `status.artifact.revision`. The commit SHA of a
+  revision is the part after the last `:` (`main@sha1:<sha>`).
+
+## Generated objects
+
+All generated objects live in the workload's namespace, carry the label
+`app.kubernetes.io/managed-by: flux-retro`, and use `image.toolkit.fluxcd.io/v1`.
+
+### ImageRepository
+
+- **FLX-1** One `ImageRepository` exists per distinct image name per namespace,
+  shared by every tracked container in that namespace using that image. The
+  image name is the reference as written in the pod spec with tag and digest
+  removed; it is not normalised (`nginx` stays `nginx`).
+- **FLX-2** Its name is a DNS-label-safe slug of the image name followed by a
+  short hash of the exact image name, at most 63 characters, stable across
+  reconciles.
+- **FLX-3** `spec.image` is the image name and `spec.interval` is
+  `--scan-interval`.
+- **FLX-4** Registry credentials are inherited from the workload: the first
+  entry of `spec.template.spec.imagePullSecrets` becomes `spec.secretRef`;
+  otherwise an explicit `serviceAccountName` becomes `spec.serviceAccountName`.
+  When several workloads share the repository, the one whose name sorts first
+  decides.
+
+### ImagePolicy
+
+- **FLX-5** One `ImagePolicy` exists per selected container of a tracked
+  workload, named `<deployment>-<container>`, falling back to a truncated name
+  plus hash when that exceeds 253 characters.
+- **FLX-6** It references the container's `ImageRepository` and carries the
+  policy from the annotations: `semver.range`, `numerical.order`,
+  `alphabetical.order`, and `filterTags` when a filter applies.
+- **FLX-7** It is owned by the Deployment (controller owner reference) so that
+  it is garbage-collected with the workload even if flux-retro is gone.
+- **FLX-8** An existing `ImagePolicy`, `ImageRepository` or
+  `ImageUpdateAutomation` of the desired name that lacks the managed-by label
+  belongs to someone else. flux-retro does not modify it and reports
+  `NameConflict`.
+
+### ImageUpdateAutomation
+
+- **FLX-9** One `ImageUpdateAutomation` exists per namespace per GitRepository
+  that has at least one automated workload in that namespace. It is removed
+  when the last such workload stops being automated.
+- **FLX-10** It checks out and pushes to the GitRepository's branch, references
+  the GitRepository across namespaces via `spec.sourceRef.namespace`, uses the
+  `Setters` strategy over the whole repository, the bot identity as commit
+  author, and `--automation-interval`.
+- **FLX-11** Its `spec.policySelector` matches only flux-retro's managed
+  policies, so it never acts on markers that reference hand-written policies.
+- **FLX-15** Its commit message has the subject `flux-retro: update images`
+  and one body line per change of the form
+  `- <namespace>:<policy>: <old> -> <new>`, so a release can be attributed to
+  a workload from the Git log alone (WEB-14).
+
+### Markers
+
+- **FLX-12** The setter marker for a container is
+  `{"$imagepolicy": "<namespace>:<policy name>"}` on a full image reference and
+  `{"$imagepolicy": "<namespace>:<policy name>:tag"}` on a tag-only field.
+
+### Scan mode
+
+- **FLX-13** With `--scan-mode=annotated` (default) objects are generated for
+  tracked workloads only. With `--scan-mode=all` an `ImageRepository` and a
+  default-policy `ImagePolicy` are also generated for untracked workloads so
+  the UI can show available updates for everything.
+
+### Pruning
+
+- **FLX-14** Managed objects in a namespace that are no longer desired are
+  deleted, with one exception: an `ImagePolicy` recorded as having a marker in
+  Git (CTL-6) is kept until that marker has been removed.

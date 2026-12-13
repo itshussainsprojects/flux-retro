@@ -1,0 +1,82 @@
+# 04 — Controller
+
+The controller reconciles one **namespace** at a time: it computes the full set
+of Flux image objects the namespace's Deployments call for, applies it, prunes
+what is no longer wanted, and converges markers in Git.
+
+## Triggers
+
+- **CTL-1** A namespace is reconciled when a Deployment in it changes, when a
+  managed image object in it changes, and when a Kustomization that a
+  Deployment in it traces back to changes status. GitRepository objects are
+  not watched: a new artifact matters only once the Kustomization has applied
+  it, and that is a Kustomization status change.
+- **CTL-2** Namespaces are filtered by `--watch-namespaces` (empty means all)
+  and `--exclude-namespaces` (default `kube-system,kube-public,kube-node-lease`).
+
+## Object reconciliation
+
+- **CTL-3** Desired objects are computed per 02-flux-objects and applied
+  idempotently: reconciling twice without input changes performs no writes.
+
+## Git convergence and its guards
+
+The controller writes to Git for exactly one purpose: making markers agree
+with annotations.
+
+- **CTL-4** *Live equals Git.* Before setting a marker the controller requires
+  that the image name and tag Git produces at the located site (LOC-10) equal
+  the live container's image. Otherwise something the locator does not model
+  decides the image; it writes nothing and reports `ImageMismatch`.
+- **CTL-5** *Sync guard.* The controller writes to Git for a workload only
+  while its source is in sync (DSC-8) and the local clone's head is the synced
+  revision. Otherwise the live annotations may not reflect Git yet; it waits
+  and reports `WaitingForSync`. The guard also holds at commit time: the
+  commit is made only as a child of the synced revision, so if the branch
+  moved after the check nothing is pushed and the controller waits again.
+- **CTL-6** When a marker is confirmed present in Git for a container, the
+  controller records that on the `ImagePolicy` with the annotation
+  `P/marked: "true"`. The record is cleared once the marker is confirmed
+  absent.
+- **CTL-7** Markers are converged for automated workloads (ensure present) and
+  for any container whose policy is recorded as marked but whose workload is
+  no longer automated (ensure absent). Workloads that are neither are never
+  looked up in Git.
+- **CTL-8** The `ImageUpdateAutomation` for a source is created only after at
+  least one marker for it is confirmed present, so automation never runs
+  against a repository with nothing to update.
+- **CTL-9** A failure for one workload does not stop reconciliation of the
+  others in the namespace.
+
+## Status
+
+- **CTL-10** Per-workload results (state, reasons, last commit) are kept in an
+  in-memory status store read by the web layer, and each change of reason is
+  emitted as a Kubernetes Event on the Deployment (`Warning` for refusals,
+  `Normal` for commits).
+- **CTL-11** After pushing a commit the controller requests a reconcile of the
+  GitRepository by setting `reconcile.fluxcd.io/requestedAt`, so the change is
+  picked up without waiting for the source interval.
+
+## Locking
+
+- **CTL-12** A locked workload (ANN-16) is treated as not automated when
+  markers are converged: markers recorded as present are removed, and no
+  `ImageUpdateAutomation` is kept on its account. Its scanners remain, so the
+  UI keeps showing what is available.
+
+## Retrying
+
+- **CTL-14** When a Git operation fails (clone, fetch, push, credentials) the
+  failure is reported on the workload as `GitError` and the namespace is
+  reconciled again after 30 seconds. A failed Git operation changes nothing
+  in the cluster, so no watch event would otherwise retry it.
+
+## Setup mode
+
+- **CTL-13** flux-retro needs the API server to serve `Kustomization`,
+  `GitRepository` and, at `image.toolkit.fluxcd.io/v1`, `ImageRepository`,
+  `ImagePolicy` and `ImageUpdateAutomation`. If any is missing the controller
+  does not start: the web layer runs alone, lists workloads without image
+  data, and reports what is missing (WEB-15). When the missing kinds appear
+  the process exits so that it is restarted with the controller running.

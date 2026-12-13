@@ -1,0 +1,582 @@
+// Run with: node --test web/ui/
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  ago,
+  automationRequest,
+  confirmation,
+  controls,
+  currentPolicy,
+  detailView,
+  dryRun,
+  filterWorkloads,
+  historyRows,
+  imageShort,
+  latestCell,
+  lockNote,
+  lockRequest,
+  notices,
+  parseRoute,
+  pendingLabel,
+  planView,
+  refreshDelay,
+  releaseCandidates,
+  releaseConfirmation,
+  releaseLabel,
+  releaseRequest,
+  repoLabel,
+  repoShort,
+  routeTo,
+  setupView,
+  withSetup,
+  summary,
+  tagChoices,
+  tagState,
+  untrackRequest,
+  updateCell,
+  updateRequest,
+  validLockMessage,
+  validTag,
+  workloadId,
+  workloadKinds,
+} from "./static/logic.js";
+
+function workload(over = {}) {
+  return {
+    namespace: "default",
+    name: "podinfo",
+    source: { writable: true, url: "https://github.com/acme/fleet.git", branch: "main", path: "./apps", kustomization: "flux-system/apps" },
+    tracked: true,
+    automated: false,
+    locked: false,
+    canWrite: true,
+    inSync: true,
+    containers: [
+      {
+        name: "app",
+        image: "ghcr.io/stefanprodan/podinfo",
+        tag: "6.5.0",
+        selected: true,
+        policy: "semver:^6.0.0",
+        latest: "6.7.1",
+        candidates: ["6.7.1", "6.7.0", "6.5.0"],
+        status: "update-available",
+      },
+    ],
+    ...over,
+  };
+}
+
+const current = (over = {}) =>
+  workload({ containers: [{ name: "app", image: "redis", tag: "7.2.4", selected: true, latest: "7.2.4", status: "up-to-date" }], ...over });
+
+const me = { name: "Jane Doe", username: "jane@example.com" };
+
+// ---- UI-1 ----
+
+test("UI-1 a workload is identified as namespace:deployment/name", () => {
+  assert.deepEqual(workloadId(workload({ namespace: "sock-shop", name: "carts" })), {
+    prefix: "sock-shop:deployment/",
+    name: "carts",
+    text: "sock-shop:deployment/carts",
+  });
+});
+
+test("UI-1 the image is shown without its registry host", () => {
+  assert.equal(imageShort("ghcr.io/stefanprodan/podinfo"), "stefanprodan/podinfo");
+  assert.equal(imageShort("registry.example.com:5000/team/api"), "team/api");
+  assert.equal(imageShort("localhost/api"), "api");
+  assert.equal(imageShort("weaveworksdemos/carts"), "weaveworksdemos/carts");
+  assert.equal(imageShort("redis"), "redis");
+});
+
+test("UI-1 a tag is current when it is the latest, behind otherwise", () => {
+  assert.equal(tagState({ tag: "6.5.0", latest: "6.7.1" }), "behind");
+  assert.equal(tagState({ tag: "6.7.1", latest: "6.7.1" }), "current");
+  assert.equal(tagState({ tag: "6.7.1" }), "plain");
+  assert.equal(tagState({ tag: "", latest: "1" }), "plain");
+});
+
+test("UI-1 the latest column shows a newer tag, or why there is none", () => {
+  const w = workload();
+  assert.deepEqual(latestCell(w, w.containers[0]), { kind: "tag", text: "6.7.1" });
+  const c = current();
+  assert.equal(latestCell(c, c.containers[0]).kind, "none");
+  assert.equal(latestCell(workload({ tracked: false }), w.containers[0]).kind, "none");
+  assert.deepEqual(latestCell(w, { selected: true, status: "scanning" }), { kind: "note", text: "Scanning…" });
+  // In setup mode nothing scans, and the cell does not pretend otherwise.
+  assert.equal(latestCell(w, { selected: true, status: "scanning" }, { controllerRunning: false }).text, "Waiting for setup");
+  assert.equal(latestCell(w, { selected: true, status: "scanning" }, { controllerRunning: true }).text, "Scanning…");
+  assert.deepEqual(latestCell(w, { selected: false }), { kind: "note", text: "not selected" });
+  assert.deepEqual(latestCell(w, { selected: true, status: "error", message: "401" }), { kind: "error", text: "Scan failed", title: "401" });
+});
+
+test("UI-1 text filter matches namespace, name, container, image and tag", () => {
+  const list = [
+    workload(),
+    workload({ namespace: "staging", name: "api", containers: [{ name: "srv", image: "acme/api", tag: "1.0", status: "untracked" }] }),
+  ];
+  const names = (text) => filterWorkloads(list, { text }).map((w) => w.name);
+  assert.deepEqual(names(""), ["podinfo", "api"]);
+  assert.deepEqual(names("STAGING"), ["api"]);
+  assert.deepEqual(names("podinfo 6.5"), ["podinfo"]);
+  assert.deepEqual(names("srv"), ["api"]);
+  assert.deepEqual(names("acme default"), []);
+});
+
+test("UI-1 the summary counts each bucket, and the buckets filter", () => {
+  const list = [
+    workload(),
+    workload({ name: "auto", automated: true, containers: [{ name: "a", image: "x", status: "automated" }] }),
+    workload({ name: "frozen", automated: true, locked: true }),
+    workload({ name: "plain", tracked: false, containers: [{ name: "a", image: "x", status: "untracked" }] }),
+    workload({ name: "broken", containers: [{ name: "a", image: "x", status: "error", message: "401" }] }),
+    workload({ name: "bad", tracked: false, invalid: "nope", containers: [{ name: "a", image: "x", status: "untracked" }] }),
+    workload({ name: "waiting", reasons: [{ reason: "WaitingForSync", message: "…", waiting: true }] }),
+  ];
+  assert.deepEqual(summary(list), { all: 7, automated: 2, locked: 1, updates: 3, problems: 2, untracked: 1 });
+  assert.deepEqual(filterWorkloads(list, { kind: "problems" }).map((w) => w.name), ["broken", "bad"]);
+  assert.deepEqual(filterWorkloads(list, { kind: "locked" }).map((w) => w.name), ["frozen"]);
+  assert.deepEqual([...workloadKinds(list[2])].sort(), ["automated", "locked", "updates"]);
+});
+
+// ---- UI-2 ----
+
+test("UI-2 confirmations name the repository, the branch and the user", () => {
+  for (const action of ["automate", "deautomate", "track", "untrack", "policy", "update", "lock", "unlock"]) {
+    const c = confirmation(action, workload(), me, { container: "app" });
+    assert.match(c.lines[0], /github\.com\/acme\/fleet \(branch main\)/, action);
+    assert.match(c.lines[0], /as Jane Doe/, action);
+    assert.ok(c.title.includes("default/podinfo"), action);
+    assert.ok(c.confirm, action);
+  }
+  assert.throws(() => confirmation("explode", workload(), me));
+});
+
+test("UI-2 a repository URL is never shown with credentials", () => {
+  assert.equal(repoLabel("https://user:hunter2@github.com/acme/fleet.git"), "github.com/acme/fleet");
+  assert.equal(repoLabel("ssh://git@github.com/acme/fleet"), "github.com/acme/fleet");
+  assert.equal(repoLabel("file:///tmp/remote.git"), "/tmp/remote");
+  assert.equal(repoLabel(""), "");
+  const c = confirmation("automate", workload({ source: { writable: true, url: "https://bot:s3cret@git.example.com/x.git", branch: "main" } }), me);
+  assert.ok(!c.lines.join(" ").includes("s3cret"));
+  assert.equal(repoShort("file:///var/folders/ab/cd/T/demo/remote.git"), "…/demo/remote");
+  assert.equal(repoShort("https://github.com/acme/fleet"), "github.com/acme/fleet");
+});
+
+test("UI-2 names are escaped in request paths", () => {
+  const w = workload({ namespace: "a/b", name: "c d" });
+  assert.equal(untrackRequest(w).path, "/api/v1/workloads/a%2Fb/c%20d/automation");
+});
+
+// ---- UI-3 ----
+
+test("UI-3 update offers Flux's candidates and accepts a free-text tag", () => {
+  const w = workload();
+  assert.deepEqual(tagChoices(w.containers[0]), ["6.7.1", "6.7.0"]);
+  assert.deepEqual(tagChoices({ tag: "1" }), []);
+  assert.deepEqual(updateRequest(w, "app", " 6.7.1 "), {
+    method: "POST",
+    path: "/api/v1/workloads/default/podinfo/image",
+    body: { container: "app", tag: "6.7.1" },
+  });
+  assert.ok(validTag("v1.2.3-rc.1"));
+  assert.ok(validTag(" main-abc123 "));
+  for (const bad of ["", "a b", "-x", "x # y", "a/b", "x".repeat(129)]) assert.ok(!validTag(bad), bad);
+});
+
+test("UI-3 the update column offers what makes sense for the container", () => {
+  const w = workload();
+  assert.deepEqual(updateCell(w, w.containers[0]), { kind: "button", label: "Update", tag: "6.7.1", enabled: true, reason: "" });
+  const c = current();
+  assert.deepEqual(updateCell(c, c.containers[0]), { kind: "text", label: "Up to date" });
+  const u = workload({ tracked: false, containers: [{ name: "app", image: "x", tag: "1", status: "untracked" }] });
+  assert.equal(updateCell(u, u.containers[0]).kind, "link");
+});
+
+test("UI-3 update is unavailable for automated and for locked workloads, and says why", () => {
+  const auto = workload({ automated: true, containers: [{ name: "app", image: "x", tag: "1", latest: "2", selected: true, status: "automated" }] });
+  assert.equal(controls(auto).update.app.enabled, false);
+  assert.match(controls(auto).update.app.reason, /turn it off/);
+  assert.deepEqual(updateCell(auto, auto.containers[0]), { kind: "text", label: "Updating…", title: "Flux is moving this to 2" });
+
+  const locked = workload({ locked: true, lockedBy: "jane@example.com", lockedMessage: "release freeze" });
+  const cell = updateCell(locked, locked.containers[0]);
+  assert.equal(cell.kind, "button");
+  assert.equal(cell.enabled, false);
+  assert.match(cell.reason, /Locked by jane@example.com: release freeze/);
+
+  // Locked wins over automated: the lock is what stops the update.
+  const both = workload({ automated: true, locked: true });
+  assert.match(updateCell(both, both.containers[0]).reason, /Locked/);
+});
+
+// ---- UI-4 ----
+
+test("UI-4 controls that cannot work are disabled with the reason", () => {
+  const cases = [
+    [{ source: { writable: false, reason: "HelmManaged", message: "x" } }, /HelmRelease/],
+    [{ source: { writable: false, reason: "Unmanaged" } }, /Kustomization/],
+    [{ source: { writable: false, reason: "Weird", message: "odd source" } }, /odd source/],
+    [{ canWrite: false }, /Read-only/],
+    [{ pending: { action: "update", commit: "abc" } }, /waiting for Flux/],
+  ];
+  for (const [over, why] of cases) {
+    const ctl = controls(workload(over));
+    for (const c of [ctl.automate, ctl.track, ctl.untrack, ctl.policy, ctl.lock, ctl.update.app]) {
+      assert.equal(c.enabled, false);
+      assert.match(c.reason, why);
+    }
+  }
+  const fine = controls(workload());
+  assert.ok(fine.automate.enabled && fine.update.app.enabled && fine.policy.enabled && fine.lock.enabled);
+  assert.equal(controls(workload({ tracked: false })).policy.enabled, false);
+  // A locked workload can still be unlocked, automated and untracked.
+  const locked = controls(workload({ locked: true }));
+  assert.ok(locked.lock.enabled && locked.automate.enabled && !locked.update.app.enabled);
+});
+
+test("UI-4 notices carry the controller's reasons and scan failures", () => {
+  const w = workload({
+    invalid: "bad value",
+    reasons: [
+      { reason: "ForeignMarker", container: "app", message: "already marked" },
+      { reason: "WaitingForSync", message: "not applied yet", waiting: true },
+    ],
+    containers: [{ name: "app", image: "x", status: "error", message: "401 Unauthorized" }],
+  });
+  assert.deepEqual(notices(w), [
+    { level: "error", text: "Invalid annotations: bad value" },
+    { level: "error", text: "ForeignMarker (app): already marked" },
+    { level: "info", text: "WaitingForSync: not applied yet" },
+    { level: "error", text: "app: 401 Unauthorized" },
+  ]);
+  assert.deepEqual(notices(workload()), []);
+});
+
+// ---- UI-5 ----
+
+test("UI-5 a pending change shows its action and short commit", () => {
+  assert.equal(pendingLabel({ action: "automate", commit: "0123456789abcdef" }), "Automating · 0123456 · waiting for Flux");
+  assert.equal(pendingLabel({ action: "lock", commit: "0123456789abcdef" }), "Locking · 0123456 · waiting for Flux");
+  assert.match(pendingLabel({ action: "something", commit: "ab" }), /^Changing · ab/);
+  assert.equal(controls(workload({ pending: { action: "automate", commit: "a" } })).automate.checked, true);
+  assert.equal(controls(workload({ automated: true, pending: { action: "deautomate", commit: "a" } })).automate.checked, false);
+});
+
+test("UI-5 UI-12 the page reloads sooner while something is on its way", () => {
+  assert.equal(refreshDelay([workload()]), 15000);
+  assert.equal(refreshDelay([workload({ pending: { action: "update", commit: "a" } })]), 3000);
+  assert.equal(refreshDelay([workload({ reasons: [{ reason: "WaitingForSync", message: "", waiting: true }] })]), 3000);
+  assert.equal(refreshDelay([workload({ containers: [{ name: "a", image: "x", status: "scanning" }] })]), 5000);
+  assert.equal(refreshDelay([workload()], { ready: false }), 5000);
+  assert.equal(refreshDelay([workload()], { ready: true }), 15000);
+});
+
+// ---- UI-6 ----
+
+test("UI-6 the policy is sent only when the user edited it", () => {
+  const w = workload();
+  assert.equal(currentPolicy(w), "semver:^6.0.0");
+  assert.deepEqual(automationRequest(w, true, "semver:^6.0.0").body, { automated: true });
+  assert.deepEqual(automationRequest(w, true, "  ").body, { automated: true });
+  assert.deepEqual(automationRequest(w, false).body, { automated: false });
+  assert.deepEqual(automationRequest(w, true, " glob:main-* ").body, { automated: true, policy: "glob:main-*" });
+  assert.equal(currentPolicy(workload({ tracked: false, containers: [{ name: "a", image: "x" }] })), "semver:*");
+  const req = automationRequest(w, true);
+  assert.equal(req.method, "PUT");
+  assert.equal(req.path, "/api/v1/workloads/default/podinfo/automation");
+});
+
+// ---- UI-7 ----
+
+test("UI-7 the detail shows the source, the controls and each container's releases", () => {
+  const d = detailView(workload());
+  assert.equal(d.id.text, "default:deployment/podinfo");
+  assert.deepEqual(d.source, { repository: "github.com/acme/fleet", branch: "main", path: "./apps", kustomization: "flux-system/apps", inSync: true });
+  assert.equal(d.block, "");
+  assert.deepEqual(
+    [d.actions.automate, d.actions.lock, d.actions.track].map((a) => [a.label, a.action, a.enabled]),
+    [
+      ["Automate", "automate", true],
+      ["Lock", "lock", true],
+      ["Untrack", "untrack", true],
+    ],
+  );
+  assert.equal(d.containers.length, 1);
+  assert.deepEqual(d.containers[0].releases, [
+    { tag: "6.5.0", running: true, latest: false },
+    { tag: "6.7.1", running: false, latest: true },
+    { tag: "6.7.0", running: false, latest: false },
+  ]);
+  assert.equal(d.containers[0].tagState, "behind");
+  assert.equal(d.containers[0].update.enabled, true);
+});
+
+test("UI-7 the detail's controls follow the workload's state", () => {
+  const auto = detailView(workload({ automated: true }));
+  assert.deepEqual([auto.actions.automate.label, auto.actions.automate.action, auto.actions.automate.on], ["Stop automating", "deautomate", true]);
+  assert.equal(auto.containers[0].update.enabled, false);
+
+  const untracked = detailView(workload({ tracked: false }));
+  assert.deepEqual([untracked.actions.track.label, untracked.actions.track.action], ["Track only", "track"]);
+  assert.equal(untracked.actions.policy.enabled, false);
+
+  const helm = detailView(workload({ source: { writable: false, reason: "HelmManaged" } }));
+  assert.equal(helm.source, null);
+  assert.match(helm.block, /HelmRelease/);
+  assert.equal(helm.actions.automate.enabled, false);
+});
+
+test("UI-7 the detail lists the workload's own history only", () => {
+  const history = [
+    { commit: "a", workloads: [{ namespace: "default", name: "podinfo" }] },
+    { commit: "b", workloads: [{ namespace: "default", name: "other" }] },
+    { commit: "c", workloads: [{ namespace: "default", name: "other" }, { namespace: "default", name: "podinfo" }] },
+    { commit: "d", workloads: [{ namespace: "prod", name: "podinfo" }] },
+  ];
+  assert.deepEqual(detailView(workload(), history).history.map((e) => e.commit), ["a", "c"]);
+});
+
+// ---- UI-8 ----
+
+test("UI-8 lock and unlock requests", () => {
+  const w = workload();
+  assert.deepEqual(lockRequest(w, true, " release freeze "), {
+    method: "PUT",
+    path: "/api/v1/workloads/default/podinfo/lock",
+    body: { locked: true, message: "release freeze" },
+  });
+  assert.deepEqual(lockRequest(w, true, "  ").body, { locked: true });
+  assert.deepEqual(lockRequest(w, false, "ignored").body, { locked: false });
+  assert.ok(validLockMessage("") && validLockMessage("x".repeat(200)));
+  assert.ok(!validLockMessage("x".repeat(201)) && !validLockMessage("two\nlines"));
+});
+
+test("UI-8 a locked workload says who locked it and why", () => {
+  assert.equal(lockNote(workload()), "");
+  assert.equal(lockNote(workload({ locked: true })), "Locked");
+  assert.equal(lockNote(workload({ locked: true, lockedBy: "jane@example.com" })), "Locked by jane@example.com");
+  assert.equal(lockNote(workload({ locked: true, lockedBy: "jane", lockedMessage: "freeze" })), "Locked by jane: freeze");
+  const d = detailView(workload({ locked: true, lockedBy: "jane", lockedMessage: "freeze" }));
+  assert.equal(d.lock, "Locked by jane: freeze");
+  assert.deepEqual([d.actions.lock.label, d.actions.lock.action, d.actions.lock.on], ["Unlock", "unlock", true]);
+  assert.match(confirmation("lock", workload({ automated: true }), me).lines[1], /removes the setter marker/);
+  assert.match(confirmation("unlock", workload({ automated: true }), me).lines[1], /automation resumes/);
+});
+
+// ---- UI-9 ----
+
+test("UI-9 every request has a plan-only twin", () => {
+  assert.equal(dryRun(updateRequest(workload(), "app", "1")).path, "/api/v1/workloads/default/podinfo/image?dryRun=true");
+  assert.equal(dryRun({ method: "POST", path: "/x?a=1" }).path, "/x?a=1&dryRun=true");
+  const req = updateRequest(workload(), "app", "1");
+  assert.deepEqual(dryRun(req).body, req.body);
+  assert.equal(dryRun(req).method, "POST");
+});
+
+test("UI-9 a plan shows the files and lines that will change", () => {
+  const v = planView({
+    dryRun: true,
+    changed: true,
+    plans: [
+      {
+        repository: "https://bot:s3cret@github.com/acme/fleet.git",
+        branch: "main",
+        subject: "flux-retro: update default/podinfo app to 6.7.1",
+        author: { name: "Jane Doe", email: "jane@example.com" },
+        changed: true,
+        files: [
+          {
+            path: "apps/podinfo.yaml",
+            lines: [
+              { op: "-", line: 11, text: "  image: x:6.5.0" },
+              { op: "+", line: 11, text: "  image: x:6.7.1" },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(v.changed, true);
+  assert.equal(v.plans.length, 1);
+  assert.equal(v.plans[0].where, "github.com/acme/fleet (branch main)");
+  assert.equal(v.plans[0].author, "Jane Doe <jane@example.com>");
+  assert.deepEqual(v.plans[0].files[0].lines.map((l) => [l.cls, l.line, l.text]), [
+    ["del", 11, "  image: x:6.5.0"],
+    ["add", 11, "  image: x:6.7.1"],
+  ]);
+});
+
+test("UI-9 a plan that changes nothing offers nothing to commit", () => {
+  assert.equal(planView({ dryRun: true, changed: false, plans: [{ repository: "x", branch: "main", files: [] }] }).changed, false);
+  assert.deepEqual(planView(undefined), { changed: false, plans: [] });
+});
+
+// ---- UI-10 ----
+
+test("UI-10 update all offers every update the user may release", () => {
+  const list = [
+    workload(),
+    current({ name: "redis" }),
+    workload({ name: "auto", automated: true }),
+    workload({ name: "frozen", locked: true }),
+    workload({ name: "theirs", canWrite: false }),
+    workload({ name: "busy", pending: { action: "update", commit: "a" } }),
+    workload({ namespace: "prod", name: "api", containers: [{ name: "srv", image: "x", tag: "1", latest: "2", selected: true, status: "update-available" }] }),
+  ];
+  const got = releaseCandidates(list).map(({ w, c, tag }) => `${w.namespace}/${w.name}/${c.name}=${tag}`);
+  assert.deepEqual(got, ["default/podinfo/app=6.7.1", "prod/api/srv=2"]);
+  assert.deepEqual(releaseLabel(list), { label: "Update all… (2)", enabled: true, count: 2 });
+
+  const selected = new Set(["prod/api", "default/redis"]);
+  assert.deepEqual(releaseCandidates(list, selected).map(({ w }) => w.name), ["api"]);
+  assert.deepEqual(releaseLabel(list, selected), { label: "Update selected… (1)", enabled: true, count: 1 });
+  assert.deepEqual(releaseLabel(list, new Set(["default/redis"])), { label: "Update selected…", enabled: false, count: 0 });
+  assert.deepEqual(releaseLabel([current()]), { label: "Update all…", enabled: false, count: 0 });
+});
+
+test("UI-10 the release request and its confirmation", () => {
+  const a = workload();
+  const b = workload({ namespace: "prod", name: "api", source: { writable: true, url: "https://github.com/acme/prod.git", branch: "release" } });
+  const items = releaseCandidates([a, b]);
+  assert.deepEqual(releaseRequest(items), {
+    method: "POST",
+    path: "/api/v1/releases",
+    body: {
+      updates: [
+        { namespace: "default", name: "podinfo", container: "app", tag: "6.7.1" },
+        { namespace: "prod", name: "api", container: "app", tag: "6.7.1" },
+      ],
+    },
+  });
+  const c = releaseConfirmation(items, me);
+  assert.equal(c.title, "Release 2 updates?");
+  assert.match(c.lines[0], /github\.com\/acme\/fleet \(branch main\) and github\.com\/acme\/prod \(branch release\) as Jane Doe/);
+  assert.match(c.lines[1], /one commit per repository/);
+  const single = releaseConfirmation(items.slice(0, 1), me);
+  assert.equal(single.title, "Release 1 update?");
+  assert.match(single.lines[1], /single commit/);
+});
+
+// ---- UI-11 ----
+
+test("UI-11 history says when, who, what, which tags and whether Flux applied it", () => {
+  const now = Date.parse("2026-12-12T12:00:00Z");
+  const rows = historyRows(
+    [
+      {
+        commit: "0123456789abcdef",
+        time: "2026-12-12T11:58:00Z",
+        author: "Jane Doe",
+        action: "update",
+        workloads: [{ namespace: "shop", name: "podinfo" }],
+        changes: [{ namespace: "shop", name: "podinfo", container: "app", old: "6.5.0", new: "6.7.1" }],
+        applied: false,
+        repository: "https://github.com/acme/fleet.git",
+        branch: "main",
+      },
+      {
+        commit: "fedcba9876543210",
+        time: "2026-12-12T09:00:00Z",
+        author: "flux-retro",
+        action: "automation",
+        workloads: [{ namespace: "shop", name: "" }],
+        changes: [{ namespace: "shop", setter: "shop:gone-app", old: "1", new: "2" }],
+        applied: true,
+        repository: "https://github.com/acme/fleet.git",
+        branch: "main",
+      },
+      { commit: "aa", time: "2026-12-10T12:00:00Z", author: "Bob", action: "lock", reason: "freeze", workloads: [{ namespace: "shop", name: "cart" }], applied: true },
+    ],
+    now,
+  );
+  assert.deepEqual(
+    rows.map((r) => [r.when, r.who, r.what, r.sha, r.state]),
+    [
+      ["2m ago", "Jane Doe", "Release", "0123456", "Waiting for Flux"],
+      ["3h ago", "Flux", "Automated release", "fedcba9", "Applied"],
+      ["2d ago", "Bob", "Locked", "aa", "Applied"],
+    ],
+  );
+  assert.deepEqual(rows[0].workloads, ["shop:deployment/podinfo"]);
+  assert.deepEqual(rows[0].changes, [{ label: "app", old: "6.5.0", new: "6.7.1" }]);
+  assert.deepEqual(rows[1].changes, [{ label: "shop:gone-app", old: "1", new: "2" }]);
+  assert.match(rows[1].workloads[0], /no longer exists/);
+  assert.equal(rows[2].reason, "freeze");
+  assert.equal(rows[0].where, "github.com/acme/fleet (branch main)");
+  assert.deepEqual(historyRows(undefined), []);
+  assert.equal(ago("2026-12-12T11:59:30Z", now), "30s ago");
+});
+
+// ---- UI-12 ----
+
+const setup = (next, states) => ({
+  ready: !next,
+  next: next || "",
+  steps: ["flux", "image-controllers", "git-write", "first-workload"].map((id, i) => ({
+    id,
+    title: `Title of ${id}`,
+    state: states[i],
+    detail: `Detail of ${id}`,
+  })),
+});
+
+test("UI-12 the guide highlights the first step that is not done", () => {
+  const v = setupView(setup("image-controllers", ["done", "todo", "blocked", "blocked"]));
+  assert.deepEqual([v.ready, v.done, v.total, v.current], [false, 1, 4, 1]);
+  assert.deepEqual(v.steps.map((s) => [s.number, s.current]), [
+    [1, false],
+    [2, true],
+    [3, false],
+    [4, false],
+  ]);
+  const done = setupView(setup("", ["done", "done", "done", "done"]));
+  assert.deepEqual([done.ready, done.done, done.current, done.cta, done.landing], [true, 4, -1, null, false]);
+});
+
+test("UI-12 Deploy shows a call to action naming the step to do", () => {
+  const v = setupView(setup("git-write", ["done", "done", "todo", "blocked"]));
+  assert.deepEqual(v.cta, {
+    title: "Finish setting up image automation",
+    step: "Step 3 of 4: Title of git-write",
+    text: "Detail of git-write",
+    button: "Continue setup",
+  });
+  assert.equal(v.landing, false);
+});
+
+test("UI-12 Setup is the landing view while the image controllers are missing", () => {
+  const missing = setup("image-controllers", ["done", "todo", "blocked", "blocked"]);
+  assert.equal(setupView(missing).landing, true);
+  assert.equal(setupView(setup("flux", ["todo", "blocked", "blocked", "blocked"])).landing, true);
+  assert.deepEqual(parseRoute("", missing), { view: "setup", workload: null });
+  assert.deepEqual(parseRoute("#/deploy", missing), { view: "deploy", workload: null });
+  assert.deepEqual(parseRoute("", setup("", ["done", "done", "done", "done"])), { view: "deploy", workload: null });
+  assert.deepEqual(parseRoute("", undefined), { view: "deploy", workload: null });
+});
+
+test("UI-4 UI-12 nothing can be changed until the image controllers are there, and the controls say so", () => {
+  const w = workload();
+  const missing = setup("image-controllers", ["done", "todo", "blocked", "blocked"]);
+  const [held] = withSetup([w], missing);
+  assert.match(controls(held).automate.reason, /Finish setup first/);
+  assert.equal(controls(held).automate.enabled, false);
+  assert.equal(releaseCandidates([held]).length, 0);
+  // A read-only deploy key is a later step: the server still takes the
+  // request and reports the push error itself.
+  const later = setup("git-write", ["done", "done", "todo", "blocked"]);
+  assert.equal(withSetup([w], later)[0], w);
+  assert.equal(withSetup([w], undefined)[0], w);
+});
+
+test("UI-7 UI-11 UI-12 views and the open workload live in the address", () => {
+  assert.deepEqual(parseRoute("#/history"), { view: "history", workload: null });
+  assert.deepEqual(parseRoute("#/setup"), { view: "setup", workload: null });
+  assert.deepEqual(parseRoute("#/deploy/shop/podinfo"), { view: "deploy", workload: "shop/podinfo" });
+  assert.deepEqual(parseRoute("#/nonsense"), { view: "deploy", workload: null });
+  assert.equal(routeTo("deploy", "shop/pod info"), "#/deploy/shop/pod%20info");
+  assert.equal(routeTo("history"), "#/history");
+  assert.deepEqual(parseRoute(routeTo("deploy", "a b/c")), { view: "deploy", workload: "a b/c" });
+});

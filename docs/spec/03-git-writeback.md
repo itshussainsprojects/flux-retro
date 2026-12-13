@@ -1,0 +1,154 @@
+# 03 — Git write-back
+
+Three layers: the **locator** finds where in the repository a container's tag
+is decided; the **editor** changes exactly that spot; the **repository** layer
+clones, commits and pushes.
+
+## Locator
+
+Input: a read-only view of the repository tree, the resolved source (DSC-7) and
+a workload (namespace, name, container names). Output: the manifest document
+that declares the workload and, per container, the *site* that decides its tag.
+
+The locator follows the same graph kustomize-controller builds; it does not
+grep the repository.
+
+- **LOC-1** The walk starts at the Kustomization's `spec.path`. A path that
+  escapes the repository root is refused.
+- **LOC-2** A directory with a `kustomization.yaml`, `kustomization.yml` or
+  `Kustomization` file is a kustomization: its `resources`, `bases` and
+  `components` are followed — local files as manifests, local directories
+  recursively. Remote entries (URLs) are skipped.
+- **LOC-3** A start directory without a kustomization file is treated as Flux
+  treats it: every `.yaml`/`.yml` file beneath it is a manifest, except that a
+  subdirectory with its own kustomization file is walked as a kustomization.
+- **LOC-4** A document matches the workload when it is an `apps/v1`
+  `Deployment` whose name, after applying the `namePrefix`/`nameSuffix` of
+  every kustomization on the way out and of the Flux Kustomization, equals the
+  workload name; and whose namespace, as decided by the Flux
+  `targetNamespace`, else the outermost kustomization `namespace`, else the
+  document itself, equals the workload namespace. A namespace decided by
+  nobody matches any workload namespace.
+- **LOC-5** No matching document is `ManifestNotFound`. More than one is
+  `AmbiguousManifest`, and names the candidates.
+- **LOC-6** By default the site for a container is the scalar value of its
+  `image` field in the matched document, found by container name under
+  `containers` or `initContainers`.
+- **LOC-7** A strategic-merge patch file (`patches[].path` or
+  `patchesStrategicMerge`) on the way out that sets the container's `image`
+  moves the site to that patch file's `image` field.
+- **LOC-8** A kustomization `images` entry on the way out whose `name` equals
+  the image name at that point moves the site to that entry's `newTag` when it
+  has one (a tag-only site). An entry with `newName` changes the image name
+  seen by outer kustomizations.
+- **LOC-9** Situations where a marker cannot work are refused per container
+  with a specific reason: an `images` entry that sets `newName` without
+  `newTag` or sets `digest` (`ImageOverridden`); an inline or JSON6902 patch
+  that sets the image (`UnsupportedPatch`); an image overridden by the Flux
+  Kustomization's `spec.images` (`KustomizationImages`); an image containing
+  `${` (`Substituted`); an image pinned by digest (`DigestPinned`).
+- **LOC-10** The site reports the image name and tag that Git currently
+  produces, so callers can compare against the live workload (CTL-4).
+- **LOC-11** The walk is bounded: it never revisits a directory on the current
+  path (cycles), never descends more than 32 levels, and never follows a
+  symbolic link out of the repository.
+
+## Editor
+
+Operates on the bytes of one file, addressed by document index and a path of
+mapping keys and sequence selectors.
+
+- **YML-1** Setting a marker appends ` # <marker>` to the line holding the
+  target scalar. Every other byte of the file is unchanged.
+- **YML-2** Setting a marker where the same marker already exists is a no-op
+  that returns the input unchanged.
+- **YML-3** A marker for a *different* policy already on the line is someone
+  else's automation: the edit is refused with `ForeignMarker`.
+- **YML-4** An ordinary comment already on the line is preserved by moving it
+  to its own line directly above, at the same indentation.
+- **YML-5** Removing a marker deletes the marker comment and the whitespace
+  before it, only when the marker references the expected policy. Absent
+  marker: no-op. Foreign marker: left alone, no-op.
+- **YML-6** Setting a scalar value replaces only the value's text, keeping the
+  existing quoting style, and keeping any line comment (including a marker).
+  A value that cannot be written plainly in a plain-style scalar is
+  double-quoted.
+- **YML-7** Setting a mapping entry replaces the value when the key exists;
+  otherwise inserts a new line as the last entry of the mapping, indented
+  like its siblings. When the mapping itself is absent it is created as the
+  last entry of its parent (so a new `annotations:` lands after `name:` and
+  `namespace:`), using the document's indentation step; a mapping that is
+  `{}` or null is filled in place. Comments that trail a block are left with
+  whatever follows them. Inserted values are always double-quoted strings.
+- **YML-8** Removing a mapping entry deletes its line. Removing the last entry
+  of a mapping also removes the mapping's own key. Absent key: no-op.
+- **YML-9** Line endings (LF or CRLF), the presence or absence of a final
+  newline, document separators, blank lines and all unrelated comments are
+  preserved.
+- **YML-10** Multi-document files are supported; only the addressed document
+  is touched.
+- **YML-11** Edits the editor cannot make surgically are refused, not
+  approximated: a target inside a flow-style collection, a multi-line scalar,
+  an alias, or a value not on the same line as its key (`UnsupportedYAML`).
+- **YML-12** Every edit is verified before it is returned: the result is
+  parsed again and must equal the original document tree with exactly the
+  intended change applied. A mismatch is an internal error and nothing is
+  written.
+
+## Repository
+
+- **GIT-1** Each (URL, branch) has one local clone under `--work-dir`,
+  shallow and single-branch. Before use the remote head is compared with the
+  clone and the clone is refreshed if they differ.
+- **GIT-2** A change is expressed as a function over the working tree. It is
+  applied, committed and pushed to the tracked branch; if nothing changed, no
+  commit is made and the current head is returned.
+- **GIT-3** If the push is rejected because the branch moved, the clone is
+  refreshed and the change function re-applied to the new tree, up to three
+  attempts. Change functions are therefore idempotent.
+- **GIT-4** The committer is always the bot identity (`--git-author-name`,
+  `--git-author-email`). The author is the bot for controller commits and the
+  signed-in user for UI commits.
+- **GIT-5** Commit messages have a one-line subject starting with
+  `flux-retro: `, and a body naming the workload and, for UI commits, a
+  `Requested-by:` trailer.
+- **GIT-6** Operations on one clone are serialised. Operations on different
+  clones run concurrently.
+- **GIT-7** Authentication uses the credentials of DSC-6. HTTPS and SSH URLs
+  are supported; `file://` URLs are accepted for tests. Credentials are never
+  written to disk or logged.
+- **GIT-8** File access inside the clone is confined to the clone: paths and
+  symbolic links that lead outside are refused.
+
+## Workload operations
+
+Built from the three layers; each is one commit.
+
+- **GIT-9** *Ensure markers*: for each selected container whose site was
+  located, set the marker (automated) or remove it (not automated).
+- **GIT-10** *Set automation* (UI): write the annotations of ANN-15 into the
+  matched manifest document and set or remove the markers, in the same commit.
+- **GIT-11** *Set tag* (UI): replace the tag at the container's site with the
+  requested tag — the tag part of a full image reference, or the whole value of
+  a tag-only site. Tags are validated against `[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}`.
+- **GIT-12** An operation in which any targeted container cannot be located or
+  edited makes no commit at all and returns every reason.
+- **GIT-13** *Dry run.* Every operation can be planned without committing. The
+  plan reports the same problems the real operation would and, when there are
+  none, each file that would change as removed and added lines with their line
+  numbers.
+- **GIT-14** *Release many.* Tag changes for several workloads declared in the
+  same repository and branch land in a single commit whose body names every
+  workload — or, if any of them is refused, not at all.
+- **GIT-15** *Set lock* (UI): write the annotations of ANN-17 into the matched
+  manifest document. Locking removes the workload's markers in the same
+  commit; unlocking an automated workload sets them again, under the guard of
+  CTL-4.
+
+## Reading
+
+- **GIT-16** *Log.* The most recent commits of a branch (SHA, subject, body,
+  author, time) can be read without touching the working clone.
+- **GIT-17** *Push check.* Whether a repository's credentials may push is
+  determined without pushing anything, by opening the receiving side of the
+  transport. A refusal is reported as "cannot push" with the server's reason.

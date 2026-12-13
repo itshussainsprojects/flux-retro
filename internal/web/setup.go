@@ -1,0 +1,539 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+
+	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/kingdonb/flux-retro/internal/auth"
+	"github.com/kingdonb/flux-retro/internal/flux"
+	"github.com/kingdonb/flux-retro/internal/gitops"
+)
+
+// Setup step states (WEB-15).
+const (
+	StepDone    = "done"
+	StepTodo    = "todo"
+	StepBlocked = "blocked"
+)
+
+const (
+	imageControllers = "image-reflector-controller,image-automation-controller"
+	pushOKTTL        = 5 * time.Minute
+	pushFailTTL      = 20 * time.Second
+	pushTimeout      = 10 * time.Second
+)
+
+// FluxInstance is a flux-operator FluxInstance, as far as setup cares.
+type FluxInstance struct {
+	Namespace  string
+	Name       string
+	Components []string // spec.components; empty means the operator's default
+}
+
+// Setup is the answer of GET /api/v1/setup.
+type Setup struct {
+	Ready             bool        `json:"ready"`
+	Next              string      `json:"next,omitempty"` // first step that is not done
+	ControllerRunning bool        `json:"controllerRunning"`
+	Distribution      string      `json:"distribution"` // flux-operator, bootstrap, install or none
+	Steps             []SetupStep `json:"steps"`
+}
+
+// SetupStep is one thing that has to be true before flux-retro is useful.
+type SetupStep struct {
+	ID      string        `json:"id"`
+	Title   string        `json:"title"`
+	State   string        `json:"state"`
+	Detail  string        `json:"detail"`
+	Waiting string        `json:"waiting,omitempty"` // what the page is waiting to see
+	Fixes   []Fix         `json:"fixes,omitempty"`
+	Sources []SourceCheck `json:"sources,omitempty"`
+}
+
+// Fix is one way to complete a step. Several fixes are alternatives.
+type Fix struct {
+	Label string `json:"label"`
+	Intro string `json:"intro,omitempty"`
+	// Kind says how Text is to be shown: "command", "yaml", "key" or "" for
+	// no text.
+	Kind  string `json:"kind,omitempty"`
+	Text  string `json:"text,omitempty"`
+	Outro string `json:"outro,omitempty"`
+}
+
+// SourceCheck is whether flux-retro can push to one GitRepository.
+type SourceCheck struct {
+	GitRepository string `json:"gitRepository"`
+	URL           string `json:"url"`
+	Branch        string `json:"branch"`
+	State         string `json:"state"` // ok, denied or error
+	Message       string `json:"message,omitempty"`
+	Fixes         []Fix  `json:"fixes,omitempty"`
+}
+
+type cachedPush struct {
+	at    time.Time
+	check gitops.PushCheck
+	key   string
+}
+
+// pushCheck asks whether a source's credentials may push, remembering the
+// answer for a while: long when it is yes, briefly when it is no so that a
+// fix is noticed quickly.
+func (s *Server) pushCheck(ctx context.Context, src flux.Source) (gitops.PushCheck, gitops.Credentials) {
+	creds, err := flux.LoadCredentials(ctx, s.APIReader, src)
+	if err != nil {
+		return gitops.PushCheck{Message: err.Error()}, creds
+	}
+	ref := src.RepoRef()
+	s.mu.Lock()
+	c, ok := s.pushes[ref]
+	s.mu.Unlock()
+	if ok {
+		ttl := pushFailTTL
+		if c.check.OK {
+			ttl = pushOKTTL
+		}
+		if s.clock().Sub(c.at) < ttl {
+			return c.check, creds
+		}
+	}
+	probe := s.CanPush
+	if probe == nil {
+		probe = gitops.CanPush
+	}
+	cctx, cancel := context.WithTimeout(ctx, pushTimeout)
+	defer cancel()
+	check := probe(cctx, src.URL, creds)
+	s.mu.Lock()
+	if s.pushes == nil {
+		s.pushes = map[gitops.RepoRef]cachedPush{}
+	}
+	s.pushes[ref] = cachedPush{at: s.clock(), check: check}
+	s.mu.Unlock()
+	return check, creds
+}
+
+// setup implements WEB-15.
+func (s *Server) setup(r *http.Request, u auth.User) (int, any, *apiError) {
+	ctx := r.Context()
+	apis := s.apis(ctx)
+	out := Setup{ControllerRunning: s.controllerRunning(), Distribution: "none"}
+
+	var instances []FluxInstance
+	if apis.Operator && s.FluxInstances != nil {
+		instances = s.FluxInstances(ctx)
+	}
+	var bootstrap *bootstrapInfo
+	if apis.Flux {
+		bootstrap = s.bootstrapInfo(ctx)
+	}
+	switch {
+	case apis.Operator:
+		out.Distribution = "flux-operator"
+	case bootstrap != nil:
+		out.Distribution = "bootstrap"
+	case apis.Flux:
+		out.Distribution = "install"
+	}
+
+	list, err := s.visible(ctx, u)
+	if err != nil {
+		return 0, nil, fail(http.StatusInternalServerError, "Internal", "cannot list workloads: %v", err)
+	}
+
+	out.Steps = []SetupStep{
+		s.stepFlux(apis, out.Distribution),
+		s.stepImages(ctx, apis, out, instances, bootstrap),
+		s.stepGit(ctx, apis, list),
+		s.stepWorkload(apis, list),
+	}
+	blocked := false
+	out.Ready = true
+	for i := range out.Steps {
+		st := &out.Steps[i]
+		if st.State == StepDone {
+			continue
+		}
+		out.Ready = false
+		st.Title = todoTitles[st.ID]
+		if blocked {
+			st.State = StepBlocked
+			st.Fixes, st.Waiting = nil, ""
+			for j := range st.Sources {
+				st.Sources[j].Fixes = nil
+			}
+			continue
+		}
+		out.Next = st.ID
+		blocked = true
+	}
+	return http.StatusOK, out, nil
+}
+
+// todoTitles name the steps that are still to do. A step's own Title says
+// what is true once it is done.
+var todoTitles = map[string]string{
+	"flux":              "Install Flux",
+	"image-controllers": "Install Flux's image controllers",
+	"git-write":         "Give Flux's Git credentials write access",
+	"first-workload":    "Track your first workload",
+}
+
+func (s *Server) stepFlux(apis APIs, distribution string) SetupStep {
+	st := SetupStep{ID: "flux", Title: "Flux is installed", State: StepDone}
+	if apis.Flux {
+		how := map[string]string{
+			"flux-operator": "It is managed by the Flux Operator.",
+			"bootstrap":     "It was installed with flux bootstrap.",
+			"install":       "",
+		}[distribution]
+		st.Detail = strings.TrimSpace("This cluster serves Flux's Kustomization and GitRepository APIs. " + how)
+		return st
+	}
+	st.State = StepTodo
+	st.Detail = "flux-retro adds image automation to a cluster that Flux already manages. This cluster does not serve Flux's Kustomization and GitRepository APIs yet."
+	st.Waiting = "Waiting for Flux to appear…"
+	st.Fixes = []Fix{
+		{
+			Label: "flux bootstrap",
+			Intro: "Install Flux and point it at the repository that will hold your manifests. The two extra components and the read-write key are what flux-retro needs later.",
+			Kind:  "command",
+			Text: "flux bootstrap github \\\n  --owner=<owner> --repository=<repository> --branch=main --path=clusters/my-cluster \\\n" +
+				"  --components-extra=" + imageControllers + " \\\n  --read-write-key",
+			Outro: "Use `flux bootstrap gitlab` or `flux bootstrap git` for other hosts.",
+		},
+		{
+			Label: "Flux Operator",
+			Intro: "Install the operator, then describe Flux with a FluxInstance that includes the image controllers.",
+			Kind:  "command",
+			Text:  "helm install flux-operator oci://ghcr.io/controlplaneio-fluxcd/charts/flux-operator \\\n  --namespace flux-system --create-namespace",
+			Outro: "Then apply a FluxInstance whose spec.components lists image-reflector-controller and image-automation-controller.",
+		},
+	}
+	return st
+}
+
+func withImageControllers(components []string) []string {
+	if len(components) == 0 {
+		components = []string{"source-controller", "kustomize-controller", "helm-controller", "notification-controller"}
+	}
+	out := append([]string{}, components...)
+	for _, c := range []string{"image-reflector-controller", "image-automation-controller"} {
+		found := false
+		for _, have := range out {
+			found = found || have == c
+		}
+		if !found {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (s *Server) stepImages(ctx context.Context, apis APIs, setup Setup, instances []FluxInstance, bootstrap *bootstrapInfo) SetupStep {
+	st := SetupStep{ID: "image-controllers", Title: "Flux's image controllers are installed", State: StepTodo}
+	if !apis.Flux {
+		st.Detail = "image-reflector-controller scans registries for new tags and image-automation-controller commits them to Git. flux-retro drives both."
+		return st
+	}
+	if apis.Images {
+		missing := s.unavailable(ctx, "image-reflector-controller", "image-automation-controller")
+		switch {
+		case len(missing) > 0:
+			st.Detail = "The image APIs are served, but " + strings.Join(missing, " and ") + " " + plural(len(missing), "is", "are") + " not available yet."
+			st.Waiting = "Waiting for the controllers to become available…"
+		case !setup.ControllerRunning:
+			st.Detail = "The image controllers are installed. flux-retro is restarting to start its own controller."
+			st.Waiting = "Waiting for flux-retro to restart…"
+		default:
+			st.State = StepDone
+			st.Detail = "image-reflector-controller and image-automation-controller are running."
+		}
+		return st
+	}
+
+	if apis.ImagesOld {
+		st.Detail = "The image controllers are installed, but only at an older API version. flux-retro needs image.toolkit.fluxcd.io/v1, which arrived with Flux 2.7. Upgrade Flux."
+		st.Waiting = "Waiting for image.toolkit.fluxcd.io/v1…"
+		return st
+	}
+	st.Detail = "Flux is here, but without its two optional image controllers: image-reflector-controller, which scans registries for new tags, and image-automation-controller, which commits them to Git. flux-retro drives both, so nothing can be automated until they are installed."
+	st.Waiting = "Waiting for the image controllers to appear…"
+
+	operator := Fix{
+		Label: "Flux Operator",
+		Intro: "Add the two controllers to the components of your FluxInstance. If the FluxInstance is kept in Git, make the change there.",
+		Kind:  "yaml",
+		Text:  "spec:\n  components:\n    - " + strings.Join(withImageControllers(nil), "\n    - "),
+	}
+	if len(instances) > 0 {
+		in := instances[0]
+		patch, _ := json.Marshal(map[string]any{"spec": map[string]any{"components": withImageControllers(in.Components)}})
+		operator.Intro = fmt.Sprintf("Flux here is managed by the FluxInstance %s/%s. Add the two controllers to its components. If the FluxInstance is kept in Git, make the same change there instead, or the operator's source will undo it.", in.Namespace, in.Name)
+		operator.Kind = "command"
+		operator.Text = fmt.Sprintf("kubectl -n %s patch fluxinstance %s --type=merge \\\n  -p '%s'", in.Namespace, in.Name, patch)
+	}
+	boot := Fix{
+		Label: "flux bootstrap",
+		Intro: "Run your bootstrap command again with two more flags. Bootstrap is idempotent: it upgrades Flux in place. --read-write-key also gives Flux's deploy key the write access the next step asks for.",
+		Kind:  "command",
+		Text:  "flux bootstrap github --owner=<owner> --repository=<repository> --branch=main --path=<path> \\\n  --components-extra=" + imageControllers + " \\\n  --read-write-key",
+	}
+	if bootstrap != nil {
+		boot.Text = bootstrap.command()
+		boot.Outro = "The command is reconstructed from the flux-system GitRepository and Kustomization. Check it against the one you ran, and add --personal or --token-auth if you used them."
+	}
+	install := Fix{
+		Label: "flux install",
+		Intro: "For a cluster where Flux was installed with flux install. Running it again adds the controllers and leaves the rest as it is.",
+		Kind:  "command",
+		Text:  "flux install --components-extra=" + imageControllers,
+	}
+	switch setup.Distribution {
+	case "flux-operator":
+		st.Fixes = []Fix{operator, boot, install}
+	case "bootstrap":
+		st.Fixes = []Fix{boot, operator, install}
+	default:
+		st.Fixes = []Fix{install, boot, operator}
+	}
+	return st
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
+// unavailable returns which of the named Deployments have no available
+// replica anywhere in the cluster.
+func (s *Server) unavailable(ctx context.Context, names ...string) []string {
+	var deps appsv1.DeploymentList
+	if err := s.Reader.List(ctx, &deps); err != nil {
+		return nil // cannot tell; do not invent a problem
+	}
+	available := map[string]bool{}
+	for i := range deps.Items {
+		if deps.Items[i].Status.AvailableReplicas > 0 {
+			available[deps.Items[i].Name] = true
+		}
+	}
+	var missing []string
+	for _, n := range names {
+		if !available[n] {
+			missing = append(missing, n)
+		}
+	}
+	return missing
+}
+
+// bootstrapInfo is what `flux bootstrap` left behind.
+type bootstrapInfo struct {
+	URL, Branch, Path string
+}
+
+func (s *Server) bootstrapInfo(ctx context.Context) *bootstrapInfo {
+	key := types.NamespacedName{Namespace: "flux-system", Name: "flux-system"}
+	var ks kustomizev1.Kustomization
+	if err := s.Reader.Get(ctx, key, &ks); err != nil {
+		return nil
+	}
+	info := &bootstrapInfo{Path: ks.Spec.Path, Branch: "main"}
+	var gr sourcev1.GitRepository
+	if err := s.Reader.Get(ctx, key, &gr); err == nil {
+		info.URL = gr.Spec.URL
+		if gr.Spec.Reference != nil && gr.Spec.Reference.Branch != "" {
+			info.Branch = gr.Spec.Reference.Branch
+		}
+	}
+	return info
+}
+
+// repoPath splits a repository URL into host and path without ".git".
+func repoPath(raw string) (host, path string) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", ""
+	}
+	return u.Hostname(), strings.TrimSuffix(strings.Trim(u.Path, "/"), ".git")
+}
+
+func (b bootstrapInfo) command() string {
+	host, path := repoPath(b.URL)
+	owner, repo, _ := strings.Cut(path, "/")
+	tail := fmt.Sprintf(" --branch=%s --path=%s \\\n  --components-extra=%s \\\n  --read-write-key", b.Branch, strings.TrimPrefix(b.Path, "./"), imageControllers)
+	switch {
+	case host == "github.com" && repo != "" && !strings.Contains(repo, "/"):
+		return fmt.Sprintf("flux bootstrap github --owner=%s --repository=%s", owner, repo) + tail
+	case host == "gitlab.com" && repo != "":
+		i := strings.LastIndex(path, "/")
+		return fmt.Sprintf("flux bootstrap gitlab --owner=%s --repository=%s", path[:i], path[i+1:]) + tail
+	case b.URL != "":
+		return fmt.Sprintf("flux bootstrap git --url=%s", gitops.Redact(b.URL)) + tail
+	}
+	return "flux bootstrap github --owner=<owner> --repository=<repository>" + tail
+}
+
+func (s *Server) stepGit(ctx context.Context, apis APIs, list []Workload) SetupStep {
+	st := SetupStep{ID: "git-write", Title: "Flux's Git credentials can push", State: StepTodo}
+	why := "Automating a workload is a commit: flux-retro and image-automation-controller both push to the branch Flux deploys from, using the credentials of the GitRepository."
+	if !apis.Flux {
+		st.Detail = why
+		return st
+	}
+	seen := map[gitops.RepoRef]bool{}
+	var sources []flux.Source
+	for _, w := range list {
+		if w.Source.Writable && !seen[w.Source.repo] {
+			seen[w.Source.repo] = true
+			sources = append(sources, w.Source.src)
+		}
+	}
+	if len(sources) == 0 {
+		st.Detail = why + " No Deployment that a Flux Kustomization applies from a branch of a GitRepository is visible to you yet, so there is nothing to check."
+		st.Waiting = "Waiting for a workload managed by Flux…"
+		return st
+	}
+	sort.Slice(sources, func(i, j int) bool { return sources[i].GitRepository.String() < sources[j].GitRepository.String() })
+
+	bad := 0
+	for _, src := range sources {
+		check, creds := s.pushCheck(ctx, src)
+		sc := SourceCheck{GitRepository: src.GitRepository.String(), URL: gitops.Redact(src.URL), Branch: src.Branch, State: "ok"}
+		if !check.OK {
+			bad++
+			sc.State, sc.Message = "error", check.Message
+			if check.Denied {
+				sc.State = "denied"
+			}
+			sc.Fixes = pushFixes(src, creds, check)
+		}
+		st.Sources = append(st.Sources, sc)
+	}
+	if bad == 0 {
+		st.State = StepDone
+		st.Detail = fmt.Sprintf("flux-retro can push to %s.", count(len(sources), "repository", "repositories"))
+		if len(sources) == 1 {
+			st.Detail = "flux-retro can push to the repository Flux deploys from."
+		}
+		return st
+	}
+	st.Detail = why + " " + fmt.Sprintf("%s cannot be pushed to. Flux only needs to read, so a read-only deploy key or token is the usual cause.", count(bad, "repository", "repositories"))
+	st.Waiting = "Checking again every few seconds…"
+	return st
+}
+
+func count(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
+}
+
+// pushFixes explains how to give a source's credentials write access.
+func pushFixes(src flux.Source, creds gitops.Credentials, check gitops.PushCheck) []Fix {
+	host, path := repoPath(src.URL)
+	secret := "(none)"
+	if src.SecretName != "" {
+		secret = src.GitRepository.Namespace + "/" + src.SecretName
+	}
+	scheme := ""
+	if u, err := url.Parse(src.URL); err == nil {
+		scheme = u.Scheme
+	}
+	switch {
+	case !check.Denied:
+		return []Fix{{Label: "What went wrong", Intro: "The repository could not be reached to check. This is not about permissions: " + check.Message}}
+	case src.SecretName == "":
+		return []Fix{{
+			Label: "Add credentials",
+			Intro: fmt.Sprintf("GitRepository %s has no spec.secretRef, so there are no credentials to push with. Create a secret holding a deploy key or token that may write, and reference it from the GitRepository.", src.GitRepository),
+		}}
+	case scheme == "ssh":
+		fix := Fix{
+			Label: "Deploy key",
+			Intro: fmt.Sprintf("Secret %s holds an SSH key that may read %s/%s but not write to it. Register its public key with write access:", secret, host, path),
+			Kind:  "key",
+			Text:  creds.AuthorizedKey(),
+		}
+		switch host {
+		case "github.com":
+			fix.Outro = fmt.Sprintf("On GitHub: https://github.com/%s/settings/keys → delete the existing read-only key → Add deploy key → paste → tick “Allow write access”. GitHub cannot change an existing key's access.", path)
+		case "gitlab.com":
+			fix.Outro = fmt.Sprintf("On GitLab: https://gitlab.com/%s/-/settings/repository → Deploy keys → edit the key → tick “Grant write permissions to this key”.", path)
+		default:
+			fix.Outro = "Give this key write (push) access in your Git host's deploy key settings."
+		}
+		if fix.Text == "" {
+			fix.Kind = ""
+			fix.Intro = fmt.Sprintf("Secret %s holds an SSH key that may read %s/%s but not write to it. Give that key write access in your Git host's deploy key settings.", secret, host, path)
+		}
+		boot := Fix{
+			Label: "flux bootstrap",
+			Intro: "If this is the repository Flux was bootstrapped from, re-running bootstrap with --read-write-key replaces the deploy key with one that may write.",
+			Kind:  "command",
+			Text:  "flux bootstrap … --read-write-key",
+		}
+		return []Fix{fix, boot}
+	default:
+		return []Fix{{
+			Label: "Access token",
+			Intro: fmt.Sprintf("Secret %s holds credentials that may read %s/%s but not push to it. Replace the password or token in that secret with one that may write.", secret, host, path),
+			Outro: "On GitHub a fine-grained token needs “Contents: Read and write” on the repository; a classic token needs the repo scope.",
+		}}
+	}
+}
+
+func (s *Server) stepWorkload(apis APIs, list []Workload) SetupStep {
+	st := SetupStep{ID: "first-workload", Title: "A workload is tracked", State: StepTodo}
+	if !apis.Complete() {
+		st.Detail = "Tracking a workload makes Flux scan its image for new tags; automating it lets Flux commit them."
+		return st
+	}
+	tracked, automated, writable := 0, 0, 0
+	for _, w := range list {
+		if w.Tracked {
+			tracked++
+		}
+		if w.Automated {
+			automated++
+		}
+		if w.Source.Writable {
+			writable++
+		}
+	}
+	if tracked > 0 {
+		st.State = StepDone
+		st.Detail = fmt.Sprintf("%s tracked, %d of them automated.", count(tracked, "workload is", "workloads are"), automated)
+		return st
+	}
+	st.Detail = fmt.Sprintf("Everything is in place. %s can be automated, and none is yet.", count(writable, "workload", "workloads"))
+	st.Waiting = "Waiting for the first tracked workload…"
+	st.Fixes = []Fix{
+		{
+			Label: "In the dashboard",
+			Intro: "Open Deploy, pick a workload and choose Automate. flux-retro commits the annotation and the setter marker for you, and Flux starts scanning the registry.",
+		},
+		{
+			Label: "In Git",
+			Intro: "Or annotate a Deployment yourself and push. flux-retro notices, creates the Flux image objects and commits the setter marker.",
+			Kind:  "yaml",
+			Text:  "metadata:\n  annotations:\n    " + s.Annotations.Key("automated") + ": \"true\"\n    " + s.Annotations.Key("policy") + ": \"semver:^1.0.0\"",
+		},
+	}
+	return st
+}

@@ -1,0 +1,53 @@
+# 06 — Packaging and deployment
+
+- **DEP-1** The container runs as a non-root user with a read-only root
+  filesystem, no added capabilities (`drop: [ALL]`), no privilege escalation
+  and the `RuntimeDefault` seccomp profile. The only writable paths are
+  `emptyDir` volumes for the clone work directory and `/tmp`.
+- **DEP-2** Cluster-wide RBAC is limited to: read `deployments.apps`; read
+  `kustomizations`; read and patch `gitrepositories`; full control of
+  `imagerepositories`, `imagepolicies`, `imageupdateautomations`; read
+  `fluxinstances` (to tailor setup instructions, WEB-15); create
+  `subjectaccessreviews`; create and patch `events`.
+- **DEP-3** Secret access is not cluster-wide: `get` on `secrets` is granted
+  by a `Role` in each namespace listed in `gitSecretNamespaces` (default
+  `flux-system`), which is where GitRepository credentials live.
+- **DEP-4** The OIDC client secret and session key are supplied through a
+  Kubernetes Secret (created by the chart or referenced by name) and reach
+  the process as environment variables, never as command-line arguments.
+- **DEP-5** The chart exposes the web listener through a `Service` and an
+  optional `Ingress`, and wires liveness and readiness probes to the health
+  endpoint.
+- **DEP-6** The workload runs a single replica with the `Recreate` strategy,
+  because the status store and clone cache are per-process.
+- **DEP-7** With no OIDC issuer configured the chart refuses to render unless
+  `insecureNoAuth` is explicitly set, so an unauthenticated UI is never the
+  accidental default.
+- **DEP-8** CI publishes the image to `ghcr.io/kingdonb/flux-retro` for
+  `linux/amd64` and `linux/arm64`, and only after the checks pass. A commit
+  on `main` is published as `main-<sha8>-<unix time>`, Flux's sortable-tag
+  convention, so the newest build is selected with the filter
+  `^main-[a-f0-9]+-(?P<ts>[0-9]+)`, extracting `$ts`, in ascending numerical
+  order. A Git tag `vX.Y.Z` is published as `X.Y.Z`. A tag that is not a
+  semantic version is refused. Published tags are never moved: there is no
+  `latest`, and a release that is already published is not replaced. One
+  workflow does all of it, so what is published is what was
+  tested.
+- **DEP-9** A pull request runs the same checks and builds the same image for
+  the same platforms, and pushes nothing: it does not log in to the registry,
+  and its image is named `pr-<number>-<sha8>-<unix time>`, which the filter
+  for `main` does not select. Every image build, whether or not it is pushed,
+  starts the image once before the multi-platform build, and keeps two caches
+  for the next build: BuildKit's layers, and the Go module and build caches
+  that the Dockerfile mounts. A newer push to a pull request cancels the run
+  before it; a run on `main` or on a tag is never cancelled once started.
+- **DEP-10** The chart's `version` and `appVersion` are the same semantic
+  version, and a Git tag `vX.Y.Z` is refused unless both are `X.Y.Z`, so that
+  the chart at a release tag installs the image built from that tag.
+- **DEP-11** A release also publishes the chart, as an OCI artifact at
+  `ghcr.io/kingdonb/flux-retro/chart` with the version as its tag, after the
+  image it installs and never before. A chart version that is already
+  published is not replaced. Every run, pull requests included, packages the
+  chart and installs it with Helm from a registry under that name, so a chart
+  that cannot be installed is found before a release; only a release tag
+  pushes it.

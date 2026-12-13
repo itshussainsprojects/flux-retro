@@ -1,0 +1,11 @@
+.git
+.github
+.claude
+charts
+docs
+hack
+bin
+dist
+*.md
+Dockerfile
+.dockerignore

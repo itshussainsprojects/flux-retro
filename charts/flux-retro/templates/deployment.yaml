@@ -1,0 +1,186 @@
+{{- include "flux-retro.validate" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "flux-retro.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "flux-retro.labels" . | nindent 4 }}
+spec:
+  # DEP-6: the status store and clone cache are per-process.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "flux-retro.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "flux-retro.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- if or .Values.podAnnotations (not .Values.oidc.existingSecret) }}
+      annotations:
+        {{- if not .Values.oidc.existingSecret }}
+        checksum/config: {{ printf "%s|%s" .Values.oidc.clientSecret .Values.session.key | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "flux-retro.fullname" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: manager
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --metrics-bind-address=:8080
+            - --health-probe-bind-address=:8081
+            {{- if .Values.insecureNoAuth }}
+            # No-auth mode is only accepted on a loopback listener (AUTH-9).
+            - --web-bind-address=127.0.0.1:9080
+            - --insecure-no-auth
+            {{- with .Values.devUser }}
+            - {{ printf "--dev-user=%v" (.) | quote }}
+            {{- end }}
+            {{- else }}
+            - --web-bind-address=:9080
+            - {{ printf "--oidc-issuer-url=%v" (.Values.oidc.issuerURL) | quote }}
+            - {{ printf "--oidc-client-id=%v" (.Values.oidc.clientID) | quote }}
+            - {{ printf "--oidc-redirect-url=%v" (.Values.oidc.redirectURL) | quote }}
+            {{- with .Values.oidc.scopes }}
+            - {{ printf "--oidc-scopes=%v" (join "," .) | quote }}
+            {{- end }}
+            {{- with .Values.oidc.usernameClaim }}
+            - {{ printf "--oidc-username-claim=%v" (.) | quote }}
+            {{- end }}
+            {{- with .Values.oidc.groupsClaim }}
+            - {{ printf "--oidc-groups-claim=%v" (.) | quote }}
+            {{- end }}
+            {{- with .Values.oidc.usernamePrefix }}
+            - {{ printf "--oidc-username-prefix=%v" (.) | quote }}
+            {{- end }}
+            {{- with .Values.oidc.groupsPrefix }}
+            - {{ printf "--oidc-groups-prefix=%v" (.) | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.session.ttl }}
+            - {{ printf "--session-ttl=%v" (.) | quote }}
+            {{- end }}
+            {{- if .Values.insecureCookies }}
+            - --insecure-cookies
+            {{- end }}
+            - --work-dir=/work
+            {{- with .Values.annotationPrefix }}
+            - {{ printf "--annotation-prefix=%v" (.) | quote }}
+            {{- end }}
+            {{- if .Values.legacyAnnotations }}
+            - --legacy-annotations
+            {{- end }}
+            - {{ printf "--scan-mode=%v" (.Values.scanMode) | quote }}
+            {{- with .Values.scanInterval }}
+            - {{ printf "--scan-interval=%v" (.) | quote }}
+            {{- end }}
+            {{- with .Values.automationInterval }}
+            - {{ printf "--automation-interval=%v" (.) | quote }}
+            {{- end }}
+            {{- with .Values.watchNamespaces }}
+            - {{ printf "--watch-namespaces=%v" (join "," .) | quote }}
+            {{- end }}
+            - {{ printf "--exclude-namespaces=%v" (join "," .Values.excludeNamespaces) | quote }}
+            {{- with .Values.git.authorName }}
+            - {{ printf "--git-author-name=%v" (.) | quote }}
+            {{- end }}
+            {{- with .Values.git.authorEmail }}
+            - {{ printf "--git-author-email=%v" (.) | quote }}
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            # DEP-4: secrets arrive as environment variables, never as arguments.
+            {{- if not .Values.insecureNoAuth }}
+            - name: OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "flux-retro.secretName" . }}
+                  key: oidc-client-secret
+            {{- end }}
+            - name: SESSION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "flux-retro.secretName" . }}
+                  key: session-key
+                  optional: true
+          ports:
+            - name: http
+              containerPort: 9080
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+            - name: metrics
+              containerPort: 8080
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: work
+              mountPath: /work
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        # DEP-1: the only writable paths.
+        - name: work
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
