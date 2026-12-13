@@ -5,8 +5,8 @@ description: >-
   checkbox, and the ImageRepository, ImagePolicy, ImageUpdateAutomation and Git
   setter markers are produced for you.
 type: application
-version: 0.1.0-rc.1
-appVersion: "0.1.0-rc.1"
+version: 0.1.0-rc.2
+appVersion: "0.1.0-rc.2"
 kubeVersion: ">=1.28.0-0"
 home: https://github.com/kingdonb/flux-retro
 sources:
