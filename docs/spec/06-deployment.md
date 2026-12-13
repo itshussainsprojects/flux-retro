@@ -44,3 +44,10 @@
 - **DEP-10** The chart's `version` and `appVersion` are the same semantic
   version, and a Git tag `vX.Y.Z` is refused unless both are `X.Y.Z`, so that
   the chart at a release tag installs the image built from that tag.
+- **DEP-11** A release also publishes the chart, as an OCI artifact at
+  `ghcr.io/kingdonb/flux-retro/chart` with the version as its tag, after the
+  image it installs and never before. A chart version that is already
+  published is not replaced. Every run, pull requests included, packages the
+  chart and installs it with Helm from a registry under that name, so a chart
+  that cannot be installed is found before a release; only a release tag
+  pushes it.

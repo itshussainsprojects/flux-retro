@@ -87,8 +87,12 @@ flux-retro on whatever Flux you have, open it, and the **Setup** page says what
 is missing and how to fix it for your kind of installation (see
 [Setup guide](#the-setup-guide)).
 
+**[The installation guide](docs/install.md)** covers everything: a first look
+without login, preparing Flux, single sign-on, who gets access, every setting,
+upgrading, uninstalling and what to do when something is wrong. In short:
+
 ```bash
-helm install flux-retro ./charts/flux-retro \
+helm install flux-retro oci://ghcr.io/kingdonb/flux-retro/chart \
   --namespace flux-retro --create-namespace \
   --set oidc.issuerURL=https://dex.example.com \
   --set oidc.clientID=flux-retro \
@@ -98,15 +102,15 @@ helm install flux-retro ./charts/flux-retro \
   --set 'ingress.hosts[0].host=flux-retro.example.com'
 ```
 
-Images are published to `ghcr.io/kingdonb/flux-retro` for `linux/amd64` and
-`linux/arm64`:
+The chart is published to `oci://ghcr.io/kingdonb/flux-retro/chart`, and the
+image to `ghcr.io/kingdonb/flux-retro` for `linux/amd64` and `linux/arm64`:
 
-| Built from | Image tag | Example |
-| --- | --- | --- |
-| a Git tag `vX.Y.Z` | `X.Y.Z` | `0.0.1` |
-| every commit on `main` (the canary) | `main-<sha8>-<unix time>` | `main-1a2b3c4d-1797132276` |
+| Built from | Image tag | Chart version | Example |
+| --- | --- | --- | --- |
+| a Git tag `vX.Y.Z` | `X.Y.Z` | `X.Y.Z` | `0.0.1` |
+| every commit on `main` (the canary) | `main-<sha8>-<unix time>` | none | `main-1a2b3c4d-1797132276` |
 
-The chart installs the release that matches its `appVersion`. To run a canary,
+A chart installs the image of the same version. To run a canary,
 set `image.tag` to one of the `main-…` tags. Tags are never moved; there is no
 `latest`. [docs/releasing.md](docs/releasing.md) says how a release is made.
 
@@ -287,7 +291,7 @@ that would alter anything but the intended scalar is abandoned.
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 144 numbered requirements, each cited by at least one test.
+of truth: 145 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests
@@ -296,9 +300,10 @@ make e2e          # real Flux in a throwaway kind cluster
 ```
 
 CI ([ci.yaml](.github/workflows/ci.yaml)) runs `make check` on every pull
-request, then builds the image for both platforms and starts it, without
-pushing. Merging to `main` does the same and publishes a canary image; pushing
-a tag `vX.Y.Z` publishes a release. [docs/releasing.md](docs/releasing.md) has
+request, then builds the image for both platforms and starts it, and packages
+the chart and installs it from a registry, without publishing anything.
+Merging to `main` does the same and publishes a canary image; pushing a tag
+`vX.Y.Z` publishes a release: the image and the chart. [docs/releasing.md](docs/releasing.md) has
 the details, including what is cached.
 
 | Path | What |
@@ -314,4 +319,4 @@ the details, including what is cached.
 | `internal/web`, `web/ui` | HTTP API and the embedded page (no build step) |
 | `charts/flux-retro` | Helm chart |
 | `hack/demo`, `hack/e2e` | The demo harness and the end-to-end script |
-| `hack/ci`, `.github/workflows` | The image tag convention and the workflow that builds and publishes with it |
+| `hack/ci`, `.github/workflows` | The image tag convention, the chart publisher, and the workflow that uses them |

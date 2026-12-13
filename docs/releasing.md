@@ -5,23 +5,33 @@ the image that is published is the image that was tested.
 
 ## What CI builds
 
-| When | Checks | Image | Pushed as |
+| When | Checks | Image and chart | Published |
 | --- | --- | --- | --- |
-| a pull request | yes | built for `linux/amd64` and `linux/arm64`, and started once | nothing is pushed |
-| a commit on `main` | yes | the same | `ghcr.io/kingdonb/flux-retro:main-<sha8>-<unix time>`, the canary |
-| a tag `vX.Y.Z` | yes | the same | `ghcr.io/kingdonb/flux-retro:X.Y.Z`, a release |
+| a pull request | yes | the image is built for `linux/amd64` and `linux/arm64` and started once; the chart is packaged and installed from a registry | nothing |
+| a commit on `main` | yes | the same | the image, as `ghcr.io/kingdonb/flux-retro:main-<sha8>-<unix time>`: the canary |
+| a tag `vX.Y.Z` | yes | the same | the image, as `ghcr.io/kingdonb/flux-retro:X.Y.Z`, then the chart, as `oci://ghcr.io/kingdonb/flux-retro/chart` version `X.Y.Z`: a release |
 
 The checks are `make check` (formatting, vet, every requirement in
 [docs/spec](spec/README.md) cited by a test, and all tests), `make helm-lint`
-and `make build`. The image job waits for them, so nothing is built from a
-commit that fails.
+and `make build`. The image job waits for them, and the chart job waits for
+the image, so nothing is built from a commit that fails and a published chart
+never names an image that is not there.
 
 "Started once" means `docker run <image> --help`: enough to know that the
 binary runs in the final image, as its non-root user, before anything is
 pushed.
 
+"Installed from a registry" means the chart is pushed to a throwaway registry
+inside the job, pulled back with Helm under the name it is published as, and
+rendered. Helm names what it pushes after the chart, which would be
+`…/flux-retro/flux-retro`; the chart is published next to the image as
+`…/flux-retro/chart` instead, so [chart.sh](../hack/ci/chart.sh) copies it
+there, byte for byte, and proves on every run that Helm installs it from that
+name.
+
 Tags are never moved. There is no `latest`. Every build of `main` gets a tag
-of its own, and running a release again fails rather than replace it.
+of its own, and running a release again fails rather than replace an image or
+a chart.
 
 A pull request's image is named `pr-<number>-<sha8>-<unix time>`. It is never
 pushed; the name is there so that a build log says what it built.
@@ -72,8 +82,14 @@ image `X.Y.Z`.
    git push origin v0.0.1
    ```
 
-4. CI runs the checks again, builds, and pushes
-   `ghcr.io/kingdonb/flux-retro:0.0.1`.
+4. CI runs the checks again, builds, and pushes the image
+   `ghcr.io/kingdonb/flux-retro:0.0.1`, then the chart
+   `oci://ghcr.io/kingdonb/flux-retro/chart` version `0.0.1`.
+5. Check it the way a user would:
+
+   ```bash
+   helm show chart oci://ghcr.io/kingdonb/flux-retro/chart --version 0.0.1
+   ```
 
 CI refuses the tag, before building anything, when
 
@@ -86,6 +102,10 @@ When that happens nothing was published, so the tag can be deleted
 made again. Once an image is published its tag is final: fix a bad release
 with a new version.
 
+If the image is published and the chart job then fails, run the failed job
+again from the workflow run's page. Only that job runs, so the image is not
+touched.
+
 Between releases, the chart on `main` names the last release. To run `main`
 itself, set `image.tag` to a canary tag, or let Flux follow the canaries; the
 [README](../README.md#install) has the annotations.
@@ -94,14 +114,16 @@ itself, set `image.tag` to a canary tag, or let Flux follow the canaries; the
 
 The chart already says `0.0.1`, so the first release is steps 3 and 4.
 
-The first image pushed creates the package
-`ghcr.io/kingdonb/flux-retro`. Check once that it is public, as the chart
-and the README assume: `docker pull` it from a machine that is not logged in
-to `ghcr.io`, or look at the package's settings on GitHub and change its
-visibility there.
+The first pushes create two packages: `flux-retro`, the image, when `main`
+first builds, and `flux-retro/chart`, the chart, at the first release. Check
+once that each is public, as the installation guide assumes: pull it from a
+machine that is not logged in to `ghcr.io`, or look at the package's settings
+on GitHub and change its visibility there.
 
 ## What a release does not include
 
-- **The chart is not published to a registry.** Install it from a checkout of
-  the release tag: `git checkout v0.0.1 && helm install flux-retro ./charts/flux-retro …`.
-- **No GitHub Release is created.** The Git tag and the image are the release.
+- **No GitHub Release is created.** The Git tag, the image and the chart are
+  the release.
+- **No chart for `main`.** Canary images are published; a canary chart is
+  not. To run `main`, install a released chart, or the chart from a checkout,
+  with `image.tag` set to a canary.

@@ -198,12 +198,18 @@ type step struct {
 	Uses string            `json:"uses"`
 	Run  string            `json:"run"`
 	With map[string]string `json:"with"`
+	Env  map[string]string `json:"env"`
 }
 
 type job struct {
 	Needs       string            `json:"needs"`
 	Permissions map[string]string `json:"permissions"`
-	Steps       []step            `json:"steps"`
+	Env         map[string]string `json:"env"`
+	Services    map[string]struct {
+		Image string   `json:"image"`
+		Ports []string `json:"ports"`
+	} `json:"services"`
+	Steps []step `json:"steps"`
 }
 
 // find returns the index of the first step for which match holds, or fails.
@@ -364,4 +370,93 @@ func TestWorkflowBuildsPullRequests(t *testing.T) {
 	}
 	// Go's caches for the checks.
 	jobs["check"].find(t, "sets up Go and its caches", uses("actions/setup-go"))
+}
+
+// Spec: DEP-8, DEP-11 — a script that refuses must stop the job. Inside
+// echo "$(...)" its failure would be lost, and the job would go on.
+func TestWorkflowStopsWhenAScriptRefuses(t *testing.T) {
+	_, jobs := workflow(t)
+	hidden := regexp.MustCompile(`\S.*\$\(hack/ci/`)
+	assigned := regexp.MustCompile(`(?m)^\w+=\$\(hack/ci/[\w.-]+( \S+)*\)$`)
+	var found int
+	for name, j := range jobs {
+		for _, s := range j.Steps {
+			if !strings.Contains(s.Run, "hack/ci/") {
+				continue
+			}
+			found++
+			for _, line := range strings.Split(s.Run, "\n") {
+				if hidden.MatchString(line) && !assigned.MatchString(line) {
+					t.Errorf("job %s: the result of the script is not checked: %s", name, line)
+				}
+			}
+		}
+	}
+	if found != 2 {
+		t.Errorf("%d steps run a script from hack/ci, want 2", found)
+	}
+}
+
+// Spec: DEP-11 — a release publishes the chart next to the image, after it,
+// and every run proves the chart installs from a registry.
+func TestWorkflowPublishesChart(t *testing.T) {
+	const release = "startsWith(github.ref, 'refs/tags/')"
+	_, jobs := workflow(t)
+	chart := jobs["chart"]
+	if chart.Needs != "image" {
+		t.Errorf("chart job needs %q: the chart must not be published before its image", chart.Needs)
+	}
+	if chart.Permissions["packages"] != "write" || chart.Permissions["contents"] != "read" {
+		t.Errorf("chart job permissions = %v", chart.Permissions)
+	}
+	if chart.Env["CHART_REPOSITORY"] != "ghcr.io/${{ github.repository }}/chart" {
+		t.Errorf("chart is published to %q", chart.Env["CHART_REPOSITORY"])
+	}
+	registry := chart.Services["registry"]
+	if len(registry.Ports) != 1 || registry.Ports[0] != "5000:5000" {
+		t.Fatalf("throwaway registry = %+v", registry)
+	}
+
+	login := chart.Steps[chart.find(t, "logs in to the registry", uses("docker/login-action"))]
+	if login.If != release {
+		t.Errorf("login runs if %q: only a release may log in", login.If)
+	}
+	run := chart.Steps[chart.find(t, "runs hack/ci/chart.sh", func(s step) bool {
+		return strings.Contains(s.Run, "hack/ci/chart.sh localhost:5000")
+	})]
+	if run.If != "" {
+		t.Errorf("the chart is tested only if %q: every run must test it", run.If)
+	}
+	if run.Env["PUBLISH"] != "${{ "+release+" && '1' || '0' }}" {
+		t.Errorf("PUBLISH = %q: only a release may push the chart", run.Env["PUBLISH"])
+	}
+
+	b, err := os.ReadFile("chart.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(b)
+	for what, want := range map[string]string{
+		"its default name":                  "${CHART_REPOSITORY:-ghcr.io/kingdonb/flux-retro/chart}",
+		"a pull by the published name":      `helm pull "oci://$local_repository"`,
+		"a render of what was pulled":       `helm template flux-retro "$work"/pulled/*.tgz`,
+		"a copy that keeps the digest":      "--preserve-digests",
+		"a refusal to replace a version":    `skopeo inspect --raw --tls-verify="$tls" "docker://$repository:$version"`,
+		"publishing only when asked":        `if [[ ${PUBLISH:-} != 1 ]]; then`,
+		"stopping at the first failure":     "set -euo pipefail",
+		"the chart's version as the tag":    `"docker://$repository:$version"`,
+		"the chart from this repository":    "charts/flux-retro",
+		"plain HTTP only for the throwaway": "--src-tls-verify=false",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("chart.sh lacks %s: %s", what, want)
+		}
+	}
+	// Publishing comes after the pull and the render.
+	if i, j := strings.Index(script, "helm template"), strings.Index(script, `"docker://$repository:$version"`); i < 0 || j < i {
+		t.Error("chart.sh publishes before it has installed the chart")
+	}
+	if info, err := os.Stat("chart.sh"); err != nil || info.Mode()&0o111 == 0 {
+		t.Errorf("chart.sh is not executable: %v", err)
+	}
 }
