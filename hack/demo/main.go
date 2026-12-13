@@ -19,6 +19,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -35,6 +36,7 @@ import (
 	"time"
 
 	"github.com/Masterminds/semver/v3"
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
 	autov1 "github.com/fluxcd/image-automation-controller/api/v1"
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
@@ -75,6 +77,7 @@ var registry = map[string][]string{
 	"ghcr.io/acme/api":             {"main-20261210", "main-20261202", "main-20261118", "pr-812"},
 	"redis":                        {"7.4.2", "7.4.1", "7.2.7"},
 	// Charts, and Flux itself, are versions in a registry like any other.
+	"ghcr.io/acme/reviews":                               {"1.6.0", "1.5.2", "1.4.0"},
 	"ghcr.io/acme/charts/reviews":                        {"1.6.0", "1.5.2", "1.4.0"},
 	"ghcr.io/acme/charts/search":                         {"3.0.0", "2.3.1", "2.3.0"},
 	"ghcr.io/controlplaneio-fluxcd/charts/flux-operator": {"0.40.0", "0.39.0", "0.38.0"},
@@ -210,7 +213,8 @@ spec:
         - name: agent
           image: registry.internal.example/vault-agent:1.18.2
 `,
-	// A chart pinned at a version: a row of its own, beside whatever it renders.
+	// A HelmRelease with both lines in Git: its chart pinned at a version,
+	// and its image named in its values. One row, upgraded one way.
 	"apps/shop/reviews.yaml": `apiVersion: source.toolkit.fluxcd.io/v1
 kind: OCIRepository
 metadata:
@@ -232,6 +236,10 @@ spec:
   chartRef:
     kind: OCIRepository
     name: reviews
+  values:
+    image:
+      repository: ghcr.io/acme/reviews
+      tag: 1.4.0
 `,
 	// A chart that follows a range: Flux automates it already, with no commit.
 	"apps/shop/search.yaml": `apiVersion: source.toolkit.fluxcd.io/v1
@@ -397,7 +405,11 @@ func main() {
 			objs = append(objs, fluxtest.Instance(t, m, "v2.7.3"))
 		}
 	}
-	objs = append(objs, operatorDeployment("0.38.0"))
+	objs = append(objs, operatorDeployment("0.38.0"),
+		// What the two charts of the shop render. The values of reviews name
+		// its image; the image of search is its chart's own.
+		rendered("shop", "reviews", "app", "ghcr.io/acme/reviews:1.4.0", nil),
+		rendered("shop", "search", "app", "ghcr.io/acme/search:2.3.1", nil))
 	for _, m := range strings.Split(strays, "\n---\n") {
 		var d appsv1.Deployment
 		if err := yaml.Unmarshal([]byte(m), &d); err != nil {
@@ -571,18 +583,24 @@ func pulled(o *sourcev1.OCIRepository) *sourcev1.OCIRepository {
 	return o
 }
 
+// rendered is a Deployment as the chart of a HelmRelease of the same name
+// renders it.
+func rendered(namespace, name, container, image string, labels map[string]string) *appsv1.Deployment {
+	d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+		Namespace: namespace, Name: name, UID: types.UID("uid-" + namespace + "-" + name),
+		Labels: map[string]string{flux.HelmNameLabel: name, flux.HelmNamespaceLabel: namespace},
+	}}
+	for k, v := range labels {
+		d.Labels[k] = v
+	}
+	d.Spec.Template.Spec.Containers = []corev1.Container{{Name: container, Image: image}}
+	return d
+}
+
 // operatorDeployment is the Flux Operator as its chart renders it.
 func operatorDeployment(version string) *appsv1.Deployment {
-	d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
-		Namespace: "flux-system", Name: "flux-operator", UID: "uid-flux-operator",
-		Labels: map[string]string{
-			"app.kubernetes.io/name": "flux-operator",
-			flux.HelmNameLabel:       "flux-operator",
-			flux.HelmNamespaceLabel:  "flux-system",
-		},
-	}}
-	d.Spec.Template.Spec.Containers = []corev1.Container{{Name: "manager", Image: "ghcr.io/controlplaneio-fluxcd/flux-operator:v" + version}}
-	return d
+	return rendered("flux-system", "flux-operator", "manager", "ghcr.io/controlplaneio-fluxcd/flux-operator:v"+version,
+		map[string]string{"app.kubernetes.io/name": "flux-operator"})
 }
 
 // demoT lets the test fixtures run outside `go test`.
@@ -697,6 +715,42 @@ func (p *pretend) apply(ctx context.Context, doc string) {
 		}
 		live.Annotations, live.Spec, live.Status = want.Annotations, want.Spec, want.Status
 		_ = p.c.Update(ctx, &live)
+	case "HelmRelease":
+		// kustomize-controller applies the HelmRelease; helm-controller then
+		// renders its chart: the image the values name, or the chart's own,
+		// which in this demo has the chart's version for a tag.
+		want := fluxtest.HelmRelease(t, doc)
+		var live helmv2.HelmRelease
+		if err := p.c.Get(ctx, client.ObjectKeyFromObject(want), &live); err != nil {
+			return
+		}
+		live.Annotations, live.Spec = want.Annotations, want.Spec
+		_ = p.c.Update(ctx, &live)
+		var d appsv1.Deployment
+		if want.Namespace == "flux-system" || p.c.Get(ctx, client.ObjectKeyFromObject(want), &d) != nil || len(d.Spec.Template.Spec.Containers) == 0 {
+			return // the Flux Operator is operate's
+		}
+		running := &d.Spec.Template.Spec.Containers[0]
+		image := running.Image
+		var values struct {
+			Image struct{ Repository, Tag string }
+		}
+		if want.Spec.Values != nil {
+			_ = json.Unmarshal(want.Spec.Values.Raw, &values)
+		}
+		if values.Image.Repository != "" && values.Image.Tag != "" {
+			image = values.Image.Repository + ":" + values.Image.Tag
+		} else if key, ok := flux.ChartOf(want); ok {
+			var chart sourcev1.OCIRepository
+			if err := p.c.Get(ctx, key, &chart); err == nil && chart.Spec.Reference != nil && chart.Spec.Reference.Tag != "" {
+				image = image[:strings.LastIndex(image, ":")+1] + chart.Spec.Reference.Tag
+			}
+		}
+		if image != running.Image {
+			running.Image = image
+			_ = p.c.Update(ctx, &d)
+			p.log.Info("helm-controller upgraded a release", "release", client.ObjectKeyFromObject(want).String(), "image", image)
+		}
 	case "FluxInstance":
 		want := fluxtest.Instance(t, doc, "")
 		live := &unstructured.Unstructured{}

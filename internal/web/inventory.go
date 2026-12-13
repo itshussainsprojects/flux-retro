@@ -46,6 +46,9 @@ type Workload struct {
 	Follows string `json:"follows,omitempty"`
 	// UsedBy names the HelmReleases that install a chart.
 	UsedBy []string `json:"usedBy,omitempty"`
+	// Chart is the chart of the HelmRelease that renders a Deployment: the
+	// other way that release can be upgraded (WEB-19).
+	Chart *ChartLine `json:"chart,omitempty"`
 	// Flux says how a FluxInstance and its operator are installed (WEB-18).
 	Flux       *FluxInfo       `json:"flux,omitempty"`
 	Source     Source          `json:"source"`
@@ -99,11 +102,14 @@ type Container struct {
 	Newest string `json:"newest,omitempty"`
 	// NeedsCredentials says the scan failed because the registry will not
 	// list this image's tags to Flux as it is set up (WEB-3).
-	NeedsCredentials bool       `json:"needsCredentials,omitempty"`
-	Candidates       []string   `json:"candidates,omitempty"`
-	Status           string     `json:"status"`
-	Message          string     `json:"message,omitempty"`
-	LastScan         *time.Time `json:"lastScan,omitempty"`
+	NeedsCredentials bool     `json:"needsCredentials,omitempty"`
+	Candidates       []string `json:"candidates,omitempty"`
+	// ChartDefault says the HelmRelease that renders the container does
+	// not name its image in its values: the chart decides the tag (WEB-19).
+	ChartDefault bool       `json:"chartDefault,omitempty"`
+	Status       string     `json:"status"`
+	Message      string     `json:"message,omitempty"`
+	LastScan     *time.Time `json:"lastScan,omitempty"`
 }
 
 // Pending is a change that was committed but is not live yet (WEB-9).
@@ -339,6 +345,11 @@ func (inv *Inventory) build(ctx context.Context, wl *flux.Workload,
 	}
 	for _, name := range wl.Init {
 		add(name, wl.Images[name], true)
+	}
+	if wl.Kind == flux.KindDeployment && src.HelmRelease.Name != "" {
+		if err := inv.describeRelease(ctx, &w, wl.Images); err != nil {
+			return Workload{}, err
+		}
 	}
 	return w, nil
 }

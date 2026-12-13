@@ -609,6 +609,12 @@ func (s *Server) setAutomation(r *http.Request, u auth.User) (int, any, *apiErro
 		return 0, nil, e
 	}
 
+	if *req.Automated {
+		if e := s.chartLed(r.Context(), sub); e != nil {
+			return 0, nil, e
+		}
+	}
+
 	// Work out what the annotations will be, and refuse a result that the
 	// controller would then reject.
 	ann := s.Annotations.Render(*req.Automated, req.Policy)
@@ -632,6 +638,9 @@ func (s *Server) setAutomation(r *http.Request, u auth.User) (int, any, *apiErro
 		func(w Workload) bool { return w.Tracked && w.Automated == want })
 	if sub.w.Kind == flux.KindInstance && want {
 		s.pairOperator(r.Context(), u, sub, &ch)
+	}
+	if sub.w.Kind == flux.KindChart && want {
+		s.leadReleases(r.Context(), u, sub, &ch)
 	}
 	return s.run(r, u, ch)
 }

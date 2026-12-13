@@ -56,6 +56,18 @@ import {
   laterVersion,
   beyondCap,
   OPERATOR_INSTALL_DOCS,
+  rows,
+  members,
+  flatten,
+  findRow,
+  rowLines,
+  isRelease,
+  chartLed,
+  releaseWays,
+  releaseAutomateCell,
+  releaseChoice,
+  releaseDetail,
+  oneWayNote,
 } from "./static/logic.js";
 
 function workload(over = {}) {
@@ -966,4 +978,231 @@ test("UI-20 what is not in Git is named, with the manifests that would bring it 
   // No operator found: nothing is claimed about it.
   const unknown = fluxRow({ containers: [{ ...fluxRow().containers[0], newest: undefined }] }, { install: "operator-not-found", operator: undefined, components: [] });
   assert.deepEqual(fluxNotes(unknown, [unknown]), []);
+});
+
+// ---- HelmReleases: UI-21, UI-22, UI-23 ----
+
+// The chart of HelmRelease default/podinfo-release, untracked unless said
+// otherwise, and the Deployment that release renders.
+const relChart = (over = {}) =>
+  chart({
+    name: "podinfo-chart",
+    tracked: false,
+    containers: [{ name: "chart", image: "ghcr.io/stefanprodan/charts/podinfo", tag: "6.5.0", selected: false, status: "untracked" }],
+    ...over,
+  });
+const rendered = (over = {}, chartOver = {}) =>
+  workload({
+    name: "podinfo-app",
+    tracked: false,
+    source: { ...workload().source, helmRelease: "default/podinfo-release" },
+    chart: { namespace: "default", name: "podinfo-chart", ...chartOver },
+    containers: [{ name: "app", image: "ghcr.io/stefanprodan/podinfo", tag: "6.5.0", selected: false, status: "untracked" }],
+    ...over,
+  });
+const tracked = (c) => ({ ...c, selected: true, policy: "semver:*", latest: "6.7.1", candidates: ["6.7.1"], status: "update-available" });
+
+test("UI-21 a HelmRelease is one row; its chart and its images are lines of it", () => {
+  const plain = workload({ name: "plain" });
+  const lone = chart({ name: "lone", usedBy: [] });
+  const list = rows([relChart(), plain, rendered(), lone]);
+  assert.deepEqual(list.map((r) => workloadId(r).text), [
+    "default:chart/lone",
+    "default:deployment/plain",
+    "default:helmrelease/podinfo-release",
+  ], "a chart nobody installs and a Deployment no chart renders stay rows");
+
+  const rel = list[2];
+  assert.ok(isRelease(rel) && !isRelease(plain));
+  assert.equal(workloadKey(rel), "default/helmrelease:podinfo-release");
+  assert.deepEqual(members(rel).map(workloadKey), ["default/chart:podinfo-chart", "default/podinfo-app"]);
+  assert.deepEqual(rowLines(rel).map((l) => [l.label, l.c.image]), [
+    ["chart", "ghcr.io/stefanprodan/charts/podinfo"],
+    ["image", "ghcr.io/stefanprodan/podinfo"],
+  ], "the chart first, then each image");
+
+  // One place in the address, which the address of any line leads to.
+  assert.equal(findRow(list, "default/helmrelease:podinfo-release"), rel);
+  assert.equal(findRow(list, "default/chart:podinfo-chart"), rel);
+  assert.equal(findRow(list, "default/podinfo-app"), rel);
+  assert.equal(findRow(list, "default/plain"), plain);
+  assert.equal(findRow(list, "default/gone"), null);
+  assert.deepEqual(parseRoute(routeTo("deploy", workloadKey(rel)), null), { view: "deploy", workload: "default/helmrelease:podinfo-release" });
+
+  // A chart that two releases install is a line of each, and one workload.
+  const shared = rows([
+    relChart({ usedBy: ["default/a", "default/b"] }),
+    rendered({ name: "a", source: { ...workload().source, helmRelease: "default/a" } }),
+  ]);
+  assert.deepEqual(shared.map((r) => [r.name, members(r).length]), [["a", 2], ["b", 1]]);
+  assert.equal(flatten(shared).length, 2);
+
+  // Several images are told apart by the Deployment and container.
+  const two = rows([relChart(), rendered(), rendered({ name: "worker" })])[0];
+  assert.deepEqual(rowLines(two).map((l) => l.label), ["chart", "image · podinfo-app/app", "image · worker/app"]);
+
+  // One history, made of its lines'.
+  const d = releaseDetail(rel, [
+    { workloads: [{ kind: "OCIRepository", namespace: "default", name: "podinfo-chart" }], commit: "a" },
+    { workloads: [{ namespace: "default", name: "podinfo-app" }], commit: "b" },
+    { workloads: [{ namespace: "default", name: "plain" }], commit: "c" },
+  ]);
+  assert.deepEqual(d.history.map((e) => e.commit), ["a", "b"]);
+  assert.deepEqual(d.members.map((m) => `${m.what} ${m.name}`), ["Chart default/podinfo-chart", "Image default/podinfo-app"]);
+});
+
+test("UI-21 the summary and the filter count a release once", () => {
+  const untouched = rows([relChart(), rendered(), workload({ name: "plain" })]);
+  assert.deepEqual(summary(untouched), { all: 2, automated: 0, locked: 0, updates: 1, problems: 0, untracked: 1 });
+
+  // Automated when either line is; not "untracked" while anything is tracked.
+  const byChart = rows([relChart({ tracked: true, automated: true }), rendered({}, { automated: true })])[0];
+  assert.deepEqual([...workloadKinds(byChart)], ["automated"]);
+  const byRange = rows([relChart({ follows: "6.x" }), rendered({}, { follows: "6.x" })])[0];
+  assert.deepEqual([...workloadKinds(byRange)], ["automated"]);
+  const byImage = rows([relChart(), rendered({ tracked: true, automated: true })])[0];
+  assert.deepEqual([...workloadKinds(byImage)], ["automated"]);
+
+  // The filter finds a release by its own name, its kind, or a line's image.
+  for (const text of ["podinfo-release", "helmrelease", "charts/podinfo", "podinfo-app"]) {
+    assert.equal(filterWorkloads(untouched, { text }).length, 1, text);
+  }
+  assert.equal(filterWorkloads(untouched, { kind: "untracked" })[0].name, "podinfo-release");
+});
+
+test("UI-22 one Automate, and one choice: the chart, recommended, before the image tag", () => {
+  const rel = rows([relChart(), rendered()])[0];
+  const cell = releaseAutomateCell(rel);
+  assert.equal(cell.kind, "button");
+  assert.equal(cell.label, "Automate");
+  assert.ok(cell.enabled);
+
+  const choice = releaseChoice(rel, me);
+  assert.deepEqual(choice.ways.map((w) => [w.way, w.recommended, w.enabled]), [["chart", true, true], ["image", false, true]]);
+  assert.equal(choice.chosen, "chart", "the chart is chosen to begin with");
+  assert.match(choice.title, /HelmRelease default\/podinfo-release/);
+  assert.match(choice.lines[0], /github\.com\/acme\/fleet \(branch main\) as Jane Doe/);
+  assert.match(choice.lines[1], /upgraded one way/);
+  assert.match(choice.ways[0].text, /one line in Git moves the whole release/);
+  assert.match(choice.ways[1].text, /chart cannot be followed/);
+  // The values name the image: the chart's way says they keep deciding it.
+  assert.equal(choice.ways[0].caveats.length, 1);
+  assert.match(choice.ways[0].caveats[0], /set the tag of stefanprodan\/podinfo to 6\.5\.0/);
+  assert.match(choice.ways[0].caveats[0], /until the line is taken out of the values/);
+  // Each way is carried by its own workload.
+  assert.equal(workloadKey(choice.ways[0].w), "default/chart:podinfo-chart");
+  assert.equal(workloadKey(choice.ways[1].w), "default/podinfo-app");
+  assert.equal(automationRequest(choice.ways[0].w, true).path, "/api/v1/workloads/default/podinfo-chart/automation?kind=OCIRepository");
+});
+
+test("UI-22 a way that cannot be chosen says why, and the other is chosen", () => {
+  // The image is the chart's own: only the chart can be automated.
+  const own = rows([relChart(), rendered({ containers: [{ name: "app", image: "ghcr.io/acme/search", tag: "2.3.1", selected: false, status: "untracked", chartDefault: true }] })])[0];
+  let [byChart, byImage] = releaseWays(own);
+  assert.ok(byChart.enabled);
+  assert.ok(!byImage.enabled);
+  assert.match(byImage.reason, /values of the HelmRelease do not name this image/);
+  assert.equal(byChart.caveats.length, 0, "nothing in the values holds the image back");
+  assert.equal(releaseChoice(own, me).chosen, "chart");
+
+  // No chart that flux-retro follows: only the image tag.
+  const noChart = rows([rendered({ chart: undefined })])[0];
+  [byChart, byImage] = releaseWays(noChart);
+  assert.ok(!byChart.enabled);
+  assert.match(byChart.reason, /does not take its chart from an OCIRepository/);
+  assert.ok(byImage.enabled);
+  assert.equal(releaseChoice(noChart, me).chosen, "image");
+  assert.ok(releaseAutomateCell(noChart).enabled);
+
+  // The chart cannot be changed: its reason is the chart's own.
+  const readonly = rows([relChart({ canWrite: false }), rendered()])[0];
+  [byChart, byImage] = releaseWays(readonly);
+  assert.ok(!byChart.enabled);
+  assert.match(byChart.reason, /you may not patch this OCIRepository/);
+  assert.equal(releaseChoice(readonly, me).chosen, "image");
+
+  // Neither: the button is there, disabled, and says why.
+  const stuck = rows([relChart({ canWrite: false }), rendered({ canWrite: false })])[0];
+  const cell = releaseAutomateCell(stuck);
+  assert.equal(cell.kind, "button");
+  assert.ok(!cell.enabled);
+  assert.match(cell.title, /may not patch/);
+  assert.equal(releaseChoice(stuck, me).chosen, "");
+  // Nothing in Git to write to at all: no control.
+  const unwritable = { writable: false, reason: "UnsupportedRef" };
+  assert.equal(releaseAutomateCell(rows([relChart({ source: unwritable }), rendered({ source: { ...unwritable, helmRelease: "default/podinfo-release" } })])[0]).kind, "none");
+});
+
+test("UI-22 the row is automated when either way is, and says which", () => {
+  const byChart = rows([relChart({ tracked: true, automated: true }), rendered({}, { automated: true })])[0];
+  assert.deepEqual([releaseAutomateCell(byChart).kind, releaseAutomateCell(byChart).way], ["on", "chart"]);
+  const byImage = rows([relChart(), rendered({ tracked: true, automated: true })])[0];
+  assert.deepEqual([releaseAutomateCell(byImage).kind, releaseAutomateCell(byImage).way], ["on", "image tag"]);
+  const byRange = rows([relChart({ follows: "6.x" }), rendered({}, { follows: "6.x" })])[0];
+  assert.equal(releaseAutomateCell(byRange).kind, "follows");
+  assert.equal(releaseAutomateCell(byRange).range, "6.x");
+});
+
+test("UI-23 with the chart automated or following a range, the image tag is not offered", () => {
+  for (const [how, chartOver, rowChart] of [
+    ["is automated", { automated: true }, relChart({ tracked: true, automated: true })],
+    ["follows the range 6.x", { follows: "6.x" }, relChart({ follows: "6.x" })],
+  ]) {
+    const image = rendered({ tracked: true, containers: [tracked(rendered().containers[0])] }, chartOver);
+    assert.match(chartLed(image), new RegExp(`default/podinfo-chart ${how.replace(".", "\\.")}`));
+
+    // No Update, no Set tag, no checkbox, no update counted.
+    const cell = updateCell(image, image.containers[0]);
+    assert.deepEqual([cell.kind, cell.label], ["text", "With the chart"]);
+    assert.match(cell.title, /Comes with the chart/);
+    assert.equal(releaseCandidates([image]).length, 0);
+    assert.ok(!canPick(image));
+    assert.ok(!workloadKinds(image).has("updates"));
+    const ctl = controls(image);
+    assert.ok(!ctl.automate.enabled && !ctl.update.app.enabled);
+    assert.match(ctl.automate.reason, /Comes with the chart/);
+
+    // Not in the choice either, nor in the detail.
+    const rel = rows([rowChart, image])[0];
+    const [, byImage] = releaseWays(rel);
+    assert.ok(!byImage.enabled);
+    assert.match(byImage.reason, /Comes with the chart/);
+    const d = releaseDetail(rel, []);
+    assert.equal(d.ways[1].action, null);
+    assert.match(d.members[1].view.containers[0].led, /Comes with the chart/);
+  }
+  assert.equal(chartLed(rendered()), "", "a chart that is only pinned leads nothing");
+  assert.equal(chartLed(workload()), "");
+});
+
+test("UI-23 an image the chart alone decides has nothing to release by hand", () => {
+  const own = rendered({ containers: [{ name: "app", image: "ghcr.io/acme/search", tag: "2.3.1", selected: false, status: "untracked", chartDefault: true }] });
+  const cell = updateCell(own, own.containers[0]);
+  assert.deepEqual([cell.kind, cell.label], ["text", "With the chart"]);
+  assert.match(cell.title, /values of the HelmRelease do not name this image/);
+  assert.ok(!controls(own).automate.enabled);
+});
+
+test("UI-23 an image tag automation that is on can be stopped, and the detail offers the move to the chart", () => {
+  const image = rendered({ tracked: true, automated: true, containers: [tracked(rendered().containers[0])] });
+  const rel = rows([relChart(), image])[0];
+  const d = releaseDetail(rel, []);
+  const [byChart, byImage] = d.ways;
+  assert.deepEqual([byChart.action.label, byChart.action.action, byChart.action.enabled], ["Move to the chart", "automate", true]);
+  assert.ok(byChart.caveats.some((c) => /same commit ends that/.test(c)));
+  assert.deepEqual([byImage.state, byImage.action.label, byImage.action.action, byImage.action.enabled], ["On", "Stop automating", "deautomate", true]);
+  assert.equal(workloadKey(byImage.w), "default/podinfo-app");
+
+  // The confirmation of the move repeats it.
+  const note = oneWayNote(rel.chart, [rel.chart, image]);
+  assert.match(note, /ends the image tag automation of HelmRelease default\/podinfo-release/);
+  assert.ok(confirmation("automate", rel.chart, me, { pair: note }).lines.includes(note));
+  assert.equal(oneWayNote(rel.chart, [rel.chart, rendered()]), "");
+
+  // Both on, as Git may have it by hand: the image's can still be stopped.
+  const both = rows([relChart({ tracked: true, automated: true }), rendered({ tracked: true, automated: true }, { automated: true })])[0];
+  const ways = releaseDetail(both, []).ways;
+  assert.deepEqual(ways.map((w) => w.action && w.action.label), ["Stop automating", "Stop automating"]);
+  assert.ok(ways[1].action.enabled);
+  assert.equal(releaseAutomateCell(both).way, "chart");
 });

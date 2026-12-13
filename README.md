@@ -77,6 +77,14 @@ that runs installs. Automating the Flux row sets up both in one commit and
 holds the Flux version to what the operator has. Where one of the two is
 not in Git, the row says so and shows what to add.
 
+A `HelmRelease` has two of these lines, its chart's version and an image tag
+in its values, and is upgraded by one of them. The chart is the one to
+choose: a chart version brings the image it was released with, so one line
+moves the whole release. The image tag is for a chart that cannot be
+followed, or an image released more often than its chart. Once the chart is
+automated or follows a range, flux-retro does not turn image tag automation
+on for that release, and automating the chart ends it in the same commit.
+
 Every change a person asks for in the UI is a Git commit, authored by that
 person, never a patch to the cluster. That is the difference between this and a
 dashboard that edits live objects, which Flux would revert on its next sync.
@@ -193,9 +201,10 @@ down.
 Three views: **Deploy**, **History** and **Setup**.
 
 **Deploy** is one table of every Deployment you may see, one row per
-container, with a row for each Helm chart and one for Flux: image, current tag, the latest tag its policy selects, the policy,
-whether it is locked, whether it is automated, and an **Update** button when
-there is something newer. The tiles above it count workloads, automated,
+container, with a row for each HelmRelease and one for Flux: image, current
+tag, the latest tag its policy selects, the policy, whether it is locked,
+whether it is automated, and an **Update** button when there is something
+newer. A HelmRelease's row holds its chart and the images it renders. The tiles above it count workloads, automated,
 locked, updates available, problems and untracked, and filter the table when
 clicked.
 
@@ -206,14 +215,17 @@ clicked.
   **Lock** / **Unlock** (with a reason), **Policy…**, **Track only** /
   **Untrack**, the tags Flux knows about with a **Release** button each, a box
   for any other tag, and the workload's own history.
+- A HelmRelease has one **Automate**, which asks which way: its chart's
+  version, recommended and chosen already, or the image tag in its values.
+  The detail shows the way in use and offers the move to the chart.
 - Every change is shown before it is made. The dialog names the repository,
   branch and author, then shows the dry run: the exact lines the commit will
   add and remove. Nothing is pushed until you confirm that.
 - A change shows as pending, with its commit SHA, until Flux has applied it.
 - A control that cannot work is disabled and says why: the workload is not
   applied by a Flux Kustomization, its image is not named in the
-  HelmRelease's values, it already follows a range, it is locked, or you may
-  not patch it.
+  HelmRelease's values, it comes with a chart that is automated, it already
+  follows a range, it is locked, or you may not patch it.
 
 **History** is the Git log, read back: who released, automated, locked or
 untracked what, which tags changed, and whether Flux has applied the commit
@@ -336,7 +348,7 @@ release: sign-in with Pocket ID in 0.2.0.
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 183 numbered requirements, each cited by at least one test.
+of truth: 189 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests

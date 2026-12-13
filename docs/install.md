@@ -507,6 +507,25 @@ A row can be changed when all of this is true:
 
 Everything else is still listed, read-only, with the reason.
 
+A `HelmRelease` is one row, holding its chart and the images it renders, and
+it is upgraded one way. **Automate** on the row asks which:
+
+- **The chart version**, recommended. Flux follows new versions of the chart
+  and upgrades the release to each. A chart version brings the image it was
+  released with. If the values of the HelmRelease name an image tag, that
+  tag outranks the chart's own until it is taken out of the values.
+- **The image tag.** Flux follows new tags of the image and writes each into
+  the values of the HelmRelease, and the chart stays where Git pins it. This
+  fits a chart that cannot be followed (a `HelmRepository`, say), or an
+  image released more often than its chart.
+
+Once the chart is automated, or follows a range, the image tags of its
+releases come with the chart: flux-retro does not offer to automate them and
+refuses the request. Automating a chart ends the image tag automation of the
+releases that install it, in the same commit. Annotations you write in Git
+yourself are still carried out as they stand, so both ways can be on if you
+put them there; the row then shows both and offers to stop the image tag.
+
 A line that follows a range (`ref.semver`, or `version: "2.x"` in a
 `FluxInstance`) is listed as following it. Flux upgrades it without a commit,
 and flux-retro does not change it. Flux's
@@ -633,6 +652,7 @@ Deployment (`kubectl describe deploy <name>`).
 | Deploy only shows a banner about setup | The image controllers are missing, so nothing is managed yet. See [Add Flux's image controllers](#add-fluxs-image-controllers). |
 | A workload says it is not applied by a Flux Kustomization | It was created by hand or by another tool, so there is no Git file to edit. |
 | A workload shows `ValuesImageNotFound` | The tag comes from the chart's default or from `valuesFrom`. Write the image's `repository` and the running `tag` into `spec.values` of the HelmRelease. |
+| Automating an image tag is refused with `ChartAutomated` | The HelmRelease's chart is automated or follows a range, and a release is upgraded one way. Stop automating the chart first if the image tag is the one you want. |
 | A workload says it is rendered by a Helm release that is not a HelmRelease | It was installed with `helm install`. There is no object in Git whose line could change. |
 | A Flux version is shown as needing a newer operator | The Flux Operator that runs does not install that version. Upgrade the operator's chart first. |
 | Setup says the repository cannot be pushed to | The key or token is read-only. See [Git write access](#give-fluxs-git-credentials-write-access). |
@@ -640,4 +660,4 @@ Deployment (`kubectl describe deploy <name>`).
 | Git fails for a `GitRepository` outside `flux-system` | Its Secret is in a namespace that is not in `gitSecretNamespaces`, so flux-retro may not read it. |
 | A workload shows `ImageMismatch` | The image in the cluster is not the image in Git, so someone changed it by hand or Flux has not caught up. flux-retro waits rather than guess. |
 | An `ImageUpdateAutomation` is not ready, with a message about cross-namespace references | Flux runs with `--no-cross-namespace-refs`. flux-retro's automation refers to the `GitRepository` from the workload's namespace, which that setting forbids. |
-| A change stays pending | Flux has not applied the commit yet. It is applied at the Kustomization's next sync; `flux reconcile kustomization <name> --with-source` does it now. |
+| A change stays pending | Flux has not applied the commit yet. A Kustomization applies a commit as soon as its `GitRepository` has fetched it, and flux-retro asks for that fetch after each commit, so this is normally seconds. If it lasts, the source cannot fetch or the Kustomization cannot apply: `flux get sources git` and `flux get kustomizations` say which. |

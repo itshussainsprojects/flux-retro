@@ -54,7 +54,7 @@ export function repoShort(url) {
 
 // A row is a Deployment, or something with one version line: a chart (the
 // OCIRepository a HelmRelease takes it from) or a FluxInstance.
-const KIND_WORDS = { Deployment: "deployment", OCIRepository: "chart", FluxInstance: "flux" };
+const KIND_WORDS = { Deployment: "deployment", OCIRepository: "chart", FluxInstance: "flux", HelmRelease: "helmrelease" };
 
 export function kindOf(w) {
   return (w && w.kind) || "Deployment";
@@ -166,13 +166,16 @@ export function newerNote(w, c) {
 // workloadKinds classifies a workload for the summary and the filter. A
 // workload can be in more than one bucket.
 export function workloadKinds(w) {
+  if (isRelease(w)) return releaseKinds(w);
   const kinds = new Set();
   const problems = (w.reasons || []).some((r) => !r.waiting);
   if (w.invalid || problems || w.containers.some((c) => c.status === "error")) kinds.add("problems");
   // Following a range is automation too, done by Flux alone (UI-19).
   if (w.automated || w.follows) kinds.add("automated");
   if (w.locked) kinds.add("locked");
-  if (!w.follows && w.containers.some((c) => c.status === "update-available")) kinds.add("updates");
+  // An update counts where it is offered: not for an image that comes with
+  // its release's chart (UI-23).
+  if (!w.follows && !chartLed(w) && w.containers.some((c) => c.status === "update-available" && !c.chartDefault)) kinds.add("updates");
   if (!w.tracked && !w.invalid && !w.follows) kinds.add("untracked");
   return kinds;
 }
@@ -201,11 +204,254 @@ export function filterWorkloads(workloads, { text = "", kind = "all" } = {}) {
   const terms = text.toLowerCase().split(/\s+/).filter(Boolean);
   return workloads.filter((w) => {
     if (kind !== "all" && !workloadKinds(w).has(kind)) return false;
-    const hay = [w.namespace, w.name, KIND_WORDS[kindOf(w)], ...w.containers.flatMap((c) => [c.name, c.image, c.tag])]
+    const hay = [w, ...(isRelease(w) ? members(w) : [])]
+      .flatMap((m) => [m.namespace, m.name, KIND_WORDS[kindOf(m)], ...(m.containers || []).flatMap((c) => [c.name, c.image, c.tag])])
       .join(" ")
       .toLowerCase();
     return terms.every((t) => hay.includes(t));
   });
+}
+
+// ---- HelmReleases (UI-21, UI-22, UI-23) ----
+//
+// A HelmRelease has up to two lines in Git that move: its chart's version
+// and an image tag in its values. They are one thing to the person looking
+// at the table, so they are one row, and one of the two upgrades it.
+
+const CHART_DEFAULT =
+  "The values of the HelmRelease do not name this image: the chart decides it, and it comes with the chart's version.";
+
+// chartLed says, for a Deployment a HelmRelease renders, that the release
+// is upgraded through its chart already, and how (WEB-19). "" when it is
+// not: then an image tag may be what is automated.
+export function chartLed(w) {
+  const c = w && w.chart;
+  if (!c || kindOf(w) !== "Deployment") return "";
+  const name = `${c.namespace}/${c.name}`;
+  if (c.follows) return `Comes with the chart: ${name} follows the range ${c.follows}, and Flux upgrades the release with it.`;
+  if (c.automated) return `Comes with the chart: ${name} is automated, and Flux upgrades the release with it.`;
+  return "";
+}
+
+// isRelease tells a HelmRelease's row from a workload's.
+export function isRelease(r) {
+  return !!r && r.kind === "HelmRelease" && Array.isArray(r.images);
+}
+
+// members are the workloads a row is made of: itself, or for a HelmRelease
+// its chart and the Deployments it renders.
+export function members(r) {
+  return isRelease(r) ? [r.chart, ...r.images].filter(Boolean) : [r];
+}
+
+// rows turns the workloads into the table's rows (UI-21): a Deployment a
+// HelmRelease renders and the chart it installs become lines of that
+// release's row. A chart several releases install is a line of each.
+export function rows(workloads) {
+  const releases = new Map();
+  const out = [];
+  const releaseOf = (id) => {
+    let r = releases.get(id);
+    if (!r) {
+      const cut = id.indexOf("/");
+      r = { kind: "HelmRelease", namespace: id.slice(0, cut), name: id.slice(cut + 1), chart: null, images: [] };
+      releases.set(id, r);
+      out.push(r);
+    }
+    return r;
+  };
+  for (const w of workloads || []) {
+    if (kindOf(w) === "Deployment" && w.source && w.source.helmRelease) releaseOf(w.source.helmRelease).images.push(w);
+    else if (kindOf(w) === "OCIRepository" && (w.usedBy || []).length > 0) for (const id of w.usedBy) releaseOf(id).chart = w;
+    else out.push(w);
+  }
+  const word = (r) => KIND_WORDS[kindOf(r)] || "";
+  return out.sort(
+    (a, b) => a.namespace.localeCompare(b.namespace) || a.name.localeCompare(b.name) || word(a).localeCompare(word(b)),
+  );
+}
+
+// flatten is the workloads of some rows, each once.
+export function flatten(list) {
+  const seen = new Set();
+  const out = [];
+  for (const m of (list || []).flatMap(members)) {
+    const key = workloadKey(m);
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(m);
+    }
+  }
+  return out;
+}
+
+// findRow is the row an address leads to: its own, or for a HelmRelease
+// that of any of its lines.
+export function findRow(list, key) {
+  return (list || []).find((r) => workloadKey(r) === key) || (list || []).find((r) => isRelease(r) && members(r).some((m) => workloadKey(m) === key)) || null;
+}
+
+// rowLines are the lines of a row, each with the workload it belongs to:
+// for a HelmRelease the chart first, then each image.
+export function rowLines(r) {
+  if (!isRelease(r)) return r.containers.map((c) => ({ w: r, c, label: r.containers.length > 1 ? (c.init ? "init container " : "container ") + c.name : "" }));
+  const several = r.images.reduce((n, w) => n + w.containers.length, 0) > 1;
+  return [
+    ...(r.chart ? r.chart.containers.map((c) => ({ w: r.chart, c, label: "chart" })) : []),
+    ...r.images.flatMap((w) => w.containers.map((c) => ({ w, c, label: several ? `image · ${w.name}/${c.name}` : "image" }))),
+  ];
+}
+
+// releaseKinds classifies a HelmRelease for the summary and the filter: it
+// counts once, whatever its lines are.
+function releaseKinds(r) {
+  const each = members(r).map(workloadKinds);
+  const kinds = new Set();
+  for (const k of ["problems", "automated", "locked", "updates"]) if (each.some((s) => s.has(k))) kinds.add(k);
+  if (each.length > 0 && each.every((s) => s.has("untracked"))) kinds.add("untracked");
+  return kinds;
+}
+
+// releaseWays are the two ways a HelmRelease can be automated, in the order
+// they are offered (UI-22): the chart's version, which is the one to
+// prefer, then the image tag. Each says what it does, whether it is on,
+// whether it can be chosen and why not, and which workload carries it.
+export function releaseWays(r) {
+  const chart = r.chart;
+  const pinned = r.images.flatMap((w) => w.containers.filter((c) => !c.chartDefault).map((c) => ({ w, c })));
+  const imageOn = r.images.some((w) => w.automated);
+
+  const byChart = {
+    way: "chart",
+    title: "The chart version",
+    recommended: true,
+    w: chart,
+    on: !!chart && (!!chart.automated || !!chart.follows),
+    enabled: false,
+    reason: "",
+    text:
+      "Flux follows new versions of the chart and upgrades the release to each. " +
+      "A chart version brings the image it was released with, so one line in Git moves the whole release.",
+    caveats: [],
+  };
+  if (!chart) {
+    byChart.reason = "This release does not take its chart from an OCIRepository that flux-retro follows, so there is no chart version in Git to automate.";
+  } else if (chart.follows) {
+    byChart.reason = followsNote(chart);
+  } else if (!chart.automated) {
+    const ctl = controls(chart).automate;
+    byChart.enabled = ctl.enabled;
+    byChart.reason = ctl.enabled ? "" : ctl.reason;
+  }
+  if (chart && !chart.follows) {
+    for (const { c } of pinned) {
+      byChart.caveats.push(
+        `The values of this HelmRelease set the tag of ${imageShort(c.image)}${c.tag ? " to " + c.tag : ""}. ` +
+          "That line outranks the chart's own, so new chart versions will not change this image until the line is taken out of the values.",
+      );
+    }
+    if (imageOn && !chart.automated) byChart.caveats.push("The image tag is automated now. The same commit ends that: a release is upgraded one way.");
+  }
+
+  const target = r.images.find((w) => w.automated) || (pinned[0] && pinned[0].w) || r.images[0] || null;
+  const byImage = {
+    way: "image",
+    title: "The image tag",
+    recommended: false,
+    w: target,
+    on: imageOn,
+    enabled: false,
+    reason: "",
+    text:
+      "Flux follows new tags of the image and writes each into the values of the HelmRelease. The chart stays at the version Git pins. " +
+      "This fits when the chart cannot be followed, or when the image is released more often than its chart.",
+    caveats: [],
+  };
+  if (!target) byImage.reason = "flux-retro sees no Deployment that this release renders.";
+  else if (pinned.length === 0) byImage.reason = CHART_DEFAULT;
+  else if (!imageOn) {
+    const ctl = controls(target).automate;
+    byImage.enabled = ctl.enabled;
+    byImage.reason = ctl.enabled ? "" : ctl.reason;
+  }
+  return [byChart, byImage];
+}
+
+// releaseAutomateCell is what the "Automate" column shows for a HelmRelease
+// (UI-22): one control for the release, and when it is automated, which
+// way.
+export function releaseAutomateCell(r) {
+  const [byChart, byImage] = releaseWays(r);
+  if (r.chart && r.chart.follows) return automateCell(r.chart);
+  if (byChart.on) return { kind: "on", way: "chart", label: "Automated: Flux releases new versions of the chart" };
+  if (byImage.on) {
+    return { kind: "on", way: "image tag", label: "Automated: Flux releases new tags of the image. The chart version is not automated; the detail offers the move." };
+  }
+  if (!members(r).some((m) => m.source && m.source.writable)) return { kind: "none" };
+  const enabled = byChart.enabled || byImage.enabled;
+  return {
+    kind: "button",
+    label: "Automate",
+    action: "automate",
+    enabled,
+    title: enabled ? "Choose how Flux upgrades this release: by its chart, or by an image tag" : byChart.reason || byImage.reason,
+  };
+}
+
+// releaseChoice is the one question "Automate" asks about a HelmRelease
+// (UI-22): the two ways, and the one chosen to begin with, which is the
+// chart whenever it can be.
+export function releaseChoice(r, me) {
+  const ways = releaseWays(r);
+  const first = ways.find((w) => w.enabled) || null;
+  const who = me && (me.name || me.username) ? ` as ${me.name || me.username}` : "";
+  const m = first && first.w;
+  return {
+    title: `Automate HelmRelease ${r.namespace}/${r.name}?`,
+    lines: [
+      m ? `This commits to ${repoLabel(m.source.url)} (branch ${m.source.branch})${who}.` : "Nothing of this release can be automated from here.",
+      "A release is upgraded one way. Choose which line in Git Flux moves, without asking, from now on.",
+    ],
+    ways,
+    chosen: first ? first.way : "",
+    confirm: "Commit and automate",
+  };
+}
+
+// oneWayNote says, when a chart is about to be automated, that the commit
+// also ends the image tag automation of the releases that install it
+// (WEB-21).
+export function oneWayNote(w, workloads = []) {
+  if (kindOf(w) !== "OCIRepository") return "";
+  const users = new Set(w.usedBy || []);
+  const hit = [
+    ...new Set(
+      workloads.filter((x) => kindOf(x) === "Deployment" && x.automated && x.source && users.has(x.source.helmRelease)).map((x) => x.source.helmRelease),
+    ),
+  ];
+  if (hit.length === 0) return "";
+  return `The same commit ends the image tag automation of HelmRelease ${hit.join(", ")}: a release is upgraded one way.`;
+}
+
+// releaseDetail is what the detail of a HelmRelease shows (UI-21, UI-23):
+// how it is upgraded, with what can be done about each way, then its
+// lines, and the history of all of them.
+export function releaseDetail(r, history = []) {
+  const keys = new Set(members(r).map(workloadKey));
+  const ways = releaseWays(r).map((w) => {
+    let action = null;
+    if (w.w && w.on && !w.w.follows) action = { label: "Stop automating", action: "deautomate", ...controls(w.w).automate };
+    else if (w.enabled && w.way === "chart") action = { label: r.images.some((i) => i.automated) ? "Move to the chart" : "Automate the chart", action: "automate", enabled: true, reason: "" };
+    else if (w.enabled) action = { label: "Automate the image tag", action: "automate", enabled: true, reason: "" };
+    const state = w.w && w.w.follows ? `Flux follows ${w.w.follows}` : w.on ? "On" : "";
+    return { ...w, action, state };
+  });
+  return {
+    id: workloadId(r),
+    ways,
+    members: members(r).map((m) => ({ w: m, what: kindOf(m) === "OCIRepository" ? "Chart" : "Image", name: `${m.namespace}/${m.name}`, view: detailView(m, []) })),
+    history: history.filter((e) => (e.workloads || []).some((x) => keys.has(workloadKey(x)))),
+  };
 }
 
 // ---- what may be done, and why not (UI-3, UI-4) ----
@@ -238,10 +484,14 @@ export function controls(w) {
   const unscannable = !w.automated && w.containers.some((c) => c.selected && c.needsCredentials)
     ? "Flux cannot scan its image without credentials"
     : "";
+  // A release is upgraded one way (UI-23): with its chart automated, an
+  // image tag of it is not offered. What is already on can be taken away.
+  const led = chartLed(w);
+  const own = w.containers.length > 0 && w.containers.every((c) => c.chartDefault) ? CHART_DEFAULT : "";
   const out = {
-    automate: { ...usable(unscannable), checked: !!w.automated || (w.pending && w.pending.action === "automate") },
+    automate: { ...usable(unscannable || (w.automated ? "" : led || own)), checked: !!w.automated || (w.pending && w.pending.action === "automate") },
     policy: usable(w.tracked ? "" : "Track the workload first"),
-    track: usable(),
+    track: usable(w.tracked ? "" : led),
     untrack: usable(),
     lock: usable(),
     update: {},
@@ -252,7 +502,7 @@ export function controls(w) {
     : w.automated
       ? "Automation keeps this tag current; turn it off to pick a tag by hand"
       : "";
-  for (const c of w.containers) out.update[c.name] = usable(manual);
+  for (const c of w.containers) out.update[c.name] = usable(manual || led || (c.chartDefault ? CHART_DEFAULT : ""));
   return out;
 }
 
@@ -264,6 +514,10 @@ export function updateCell(w, c) {
     if (c.latest && c.latest !== c.tag) return { kind: "text", label: "Updating…", title: `Flux is moving this to ${c.latest}` };
     return { kind: "text", label: c.latest ? "Up to date" : "Automated" };
   }
+  // The image of a release whose chart upgrades it, or one the chart alone
+  // decides: nothing to release by hand here (UI-23).
+  const led = chartLed(w) || (c.chartDefault ? CHART_DEFAULT : "");
+  if (led) return { kind: "text", label: "With the chart", title: led };
   if (c.status === "up-to-date") return { kind: "text", label: "Up to date" };
   // A workload with no writable source can never be changed from here. Its
   // row says why once, under its name; a control that could only ever be
@@ -360,6 +614,8 @@ export function detailView(w, history = []) {
       message: c.message || "",
       lastScan: c.lastScan || null,
       update: ctl.update[c.name],
+      // Why nothing is offered for this line at all (UI-23).
+      led: (!w.automated && chartLed(w)) || (c.chartDefault ? CHART_DEFAULT : ""),
       releases: [
         ...(c.tag ? [{ tag: c.tag, running: true, latest: c.tag === c.latest }] : []),
         ...tagChoices(c).map((t) => ({ tag: t, running: false, latest: t === c.latest, ...(beyondCap(w, t) ? { beyond: true } : {}) })),

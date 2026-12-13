@@ -366,6 +366,27 @@ ul.notices li pre { margin-top: 0.5rem; }
 .follows { display: inline-flex; flex-direction: column; align-items: center; max-width: 100%; color: var(--ink-2); font-size: 0.88rem; line-height: 1.3; }
 .follows .words { display: inline-flex; align-items: center; gap: 0.3rem; white-space: nowrap; }
 .follows .range { white-space: normal; overflow-wrap: anywhere; }
+/* The two ways a HelmRelease is upgraded (UI-22): in the detail and in the
+   question "Automate" asks. The chart's comes first and is marked. */
+.way { border: 1px solid var(--line); border-radius: 3px; padding: 0.7rem 0.9rem; margin-bottom: 0.7rem; font-size: 0.92rem; }
+.way.recommended { border-color: var(--accent-soft); }
+.way.on { background: var(--info-bg); }
+.way.off { color: var(--muted); }
+.way p { margin: 0.35rem 0 0; color: var(--ink-2); }
+.way.off p { color: var(--muted); }
+.way .caveat { background: var(--warn-bg); color: var(--warn-ink); padding: 0.4rem 0.6rem; border-radius: 3px; }
+.way .why { font-style: italic; }
+.way .actions { margin-top: 0.7rem; }
+.way-head { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.way-head .name { font-weight: 600; color: var(--ink); }
+.way.off .way-head .name { color: var(--muted); }
+.way-head .badge { background: var(--accent); color: var(--accent-ink); font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; padding: 0.1rem 0.45rem; border-radius: 3px; }
+.way-head .mark { font-size: 0.76rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.ways { margin-top: 0.9rem; }
+.ways label.way { display: flex; gap: 0.7rem; align-items: flex-start; cursor: pointer; }
+.ways label.way.off { cursor: default; }
+.ways label.way input { margin-top: 0.25rem; }
+.ways label.way:has(input:checked) { background: var(--info-bg); border-color: var(--accent); }
 .plan .plan-note { background: var(--warn-bg); color: var(--warn-ink); padding: 0.4rem 0.6rem; border-radius: 3px; margin: 0 0 0.8rem; }
 
 .container { border: 1px solid var(--line); border-radius: 3px; margin-bottom: 0.9rem; }

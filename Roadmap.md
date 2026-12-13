@@ -204,10 +204,11 @@ spec:
   versions, using the OCIRepository's `secretRef`. Default policy `semver:*`.
 - **Annotations** go on the OCIRepository: it is the object whose line
   changes, and one may feed several HelmReleases.
-- **In the dashboard** the chart is a row of its own, `namespace:chart/name`,
-  that names the releases installing it. A release then has up to two kinds
-  of thing to follow, its chart version and its images, each with its own
-  policy, lock and history.
+- **In the dashboard** the HelmRelease is the row,
+  `namespace:helmrelease/name`, holding its chart and the images it renders.
+  It is upgraded one way: by the chart's version, which is the recommended
+  one, or by an image tag in its values. A chart that no HelmRelease on view
+  installs is a row of its own, `namespace:chart/name`.
 
 ### C. Flux itself: the Flux Operator's release and the FluxInstance
 
@@ -333,15 +334,12 @@ Not done:
    takes pull requests only, so that waits for the branch push below. The
    limit a running operator sets has been seen in the demo only.
 2. Writing the suggested manifests to Git.
-3. The operator's Deployment is still a row beside its chart's row. Its
-   image comes from the chart's default, so the row has nothing to automate
-   and should say that the chart is the row to use.
-4. A Flux version written in Git without the `v` (`2.10.1`) gains one at the
+3. A Flux version written in Git without the `v` (`2.10.1`) gains one at the
    first automated commit, because the tags have it. The operator accepts
    both.
-5. The limit is found only for the Flux distribution from `ghcr.io/fluxcd`.
+4. The limit is found only for the Flux distribution from `ghcr.io/fluxcd`.
    Another registry in the FluxInstance is shown and not automated.
-6. flux-retro looks for the OCIRepository and FluxInstance APIs when it
+5. flux-retro looks for the OCIRepository and FluxInstance APIs when it
    starts. An operator installed afterwards is seen at the next restart.
 
 Found on the cluster with rc.3 and fixed after it:
@@ -352,6 +350,28 @@ Found on the cluster with rc.3 and fixed after it:
   The scan now leaves them out, and so does the list.
 - "Flux follows 69.x" did not fit its column and lost its last letter. The
   range is now on a line of its own and wraps, whatever its length.
+
+Asked for after rc.4 and first in the candidate `0.1.0-rc.5`, written and
+tested on the branch and walked through in the demo:
+
+- *The HelmRelease is the row.* On the cluster, the Podinfo fixture showed
+  as two rows, its chart and the Deployment the chart renders, each with its
+  own "Automate", and nothing said they were one release. They are now one
+  row, `podinfo:helmrelease/podinfo-chart`, with the chart on its first line
+  and the image under it. The operator's Deployment is folded into its
+  release the same way, and its line reads "With the chart".
+- *One way to upgrade it.* The row has one "Automate", which asks which way:
+  the chart version, marked as recommended and chosen already, or the image
+  tag. Each says what it does and when it fits. Where the values of the
+  release pin an image, the chart's way says that the pin outranks the chart
+  until it is removed.
+- *Not both.* Once the chart is automated or follows a range, the image tag
+  is not offered and the server refuses it. Automating a chart ends the
+  image tag automation of the releases installing it in the same commit,
+  and the review says so. The controller still carries out whatever
+  annotations Git holds: the fixture has both ways on, written before this,
+  and will show as led by its chart with the image tag's automation there to
+  stop.
 
 ### Needed by both
 
@@ -390,10 +410,12 @@ Checked on the cluster, with Podinfo installed a second time as a HelmRelease
 whose chart is an OCIRepository pinned to an old version and whose values pin
 an old image tag:
 
-1. Both rows appear, each with the versions available.
+1. The release is one row, with its chart and its image and the versions
+   available for each.
 2. Automating the image puts a marker on the `tag` line of the values, and
    Flux raises it; the HelmRelease upgrades.
-3. Automating the chart puts a marker on `ref.tag`, and Flux raises it; the
+3. Moving it to the chart puts a marker on `ref.tag` and ends the image
+   tag's automation in the same commit; Flux raises the chart and the
    HelmRelease upgrades.
 4. With a protected branch, both arrive on the update branch and nothing is
    pushed to `main`.

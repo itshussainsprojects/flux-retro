@@ -325,19 +325,29 @@ func IsChart(o *sourcev1.OCIRepository, charts map[types.NamespacedName][]types.
 	return o.Spec.LayerSelector != nil && strings.Contains(o.Spec.LayerSelector.MediaType, helmChartMediaType)
 }
 
+// ChartOf names the OCIRepository a HelmRelease takes its chart from, if it
+// takes it from one (DSC-10).
+func ChartOf(hr *helmv2.HelmRelease) (types.NamespacedName, bool) {
+	ref := hr.Spec.ChartRef
+	if ref == nil || ref.Kind != sourcev1.OCIRepositoryKind {
+		return types.NamespacedName{}, false
+	}
+	key := types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}
+	if key.Namespace == "" {
+		key.Namespace = hr.Namespace
+	}
+	return key, true
+}
+
 // ChartUsers maps each OCIRepository that a HelmRelease takes its chart from
 // to those HelmReleases (DSC-10).
 func ChartUsers(releases []helmv2.HelmRelease) map[types.NamespacedName][]types.NamespacedName {
 	out := map[types.NamespacedName][]types.NamespacedName{}
 	for i := range releases {
 		hr := &releases[i]
-		ref := hr.Spec.ChartRef
-		if ref == nil || ref.Kind != sourcev1.OCIRepositoryKind {
+		key, ok := ChartOf(hr)
+		if !ok {
 			continue
-		}
-		key := types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}
-		if key.Namespace == "" {
-			key.Namespace = hr.Namespace
 		}
 		out[key] = append(out[key], client.ObjectKeyFromObject(hr))
 	}

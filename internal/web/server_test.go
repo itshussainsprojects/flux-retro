@@ -79,7 +79,7 @@ type tableAuthz struct{}
 
 func (tableAuthz) CanView(_ context.Context, u auth.User, ns string) bool {
 	switch u.Username {
-	case "jane@example.com", "dana@example.com":
+	case "jane@example.com", "dana@example.com", "cora@example.com":
 		return true
 	case "bob@example.com":
 		return ns == "default"
@@ -89,7 +89,7 @@ func (tableAuthz) CanView(_ context.Context, u auth.User, ns string) bool {
 	return false
 }
 func (tableAuthz) CanWrite(_ context.Context, u auth.User, ns, name string) bool {
-	return u.Username == "jane@example.com" || u.Username == "dana@example.com"
+	return u.Username == "jane@example.com" || u.Username == "dana@example.com" || u.Username == "cora@example.com"
 }
 
 // Dana may patch Deployments but no HelmRelease.
@@ -97,9 +97,10 @@ func (tableAuthz) CanWriteRelease(_ context.Context, u auth.User, ns, name strin
 	return u.Username == "jane@example.com"
 }
 
-// Jane may patch every chart and FluxInstance; Dana none.
+// Jane may patch every chart and FluxInstance; Dana none. Cora may patch
+// charts and Deployments, and no HelmRelease.
 func (tableAuthz) CanWriteKind(_ context.Context, u auth.User, kind, ns, name string) bool {
-	return u.Username == "jane@example.com"
+	return u.Username == "jane@example.com" || u.Username == "cora@example.com"
 }
 
 type env struct {

@@ -95,6 +95,24 @@ func (w *walker) valuesSite(c candidate, container, running string) (Site, *Erro
 	return Site{File: c.file, Doc: c.doc, Path: m.path, TagOnly: m.tagOnly, Image: live.Name, Tag: m.tag}, nil
 }
 
+// ValuesName reports whether a HelmRelease's values name the image a
+// container runs, the way valuesSite looks for it (LOC-13). values is the
+// document as the cluster holds it, JSON or YAML. When they do not, the
+// chart's own values decide the image.
+func ValuesName(values []byte, running string) bool {
+	live := imageref.Parse(running)
+	if live.Name == "" || len(values) == 0 {
+		return false
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(values, &doc); err != nil || len(doc.Content) == 0 {
+		return false
+	}
+	search := &valuesSearch{live: live}
+	search.walk(doc.Content[0], yamledit.Keys("spec", "values"), "spec.values", 0)
+	return len(search.found) > 0
+}
+
 func orLatest(tag string) string {
 	if tag == "" {
 		return "<the running tag>"

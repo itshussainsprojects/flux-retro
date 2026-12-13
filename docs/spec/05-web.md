@@ -170,6 +170,27 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
     of the Kustomization that applies the FluxInstance. flux-retro shows
     them and adds no file to a repository;
   - `operator-not-found` when no operator Deployment is found.
+- **WEB-19** A Deployment that a HelmRelease renders names that release's
+  chart in `chart`, where the chart is an OCIRepository (DSC-10): its
+  namespace and name, whether it is `automated`, and the range it
+  `follows`, if any. Each of its containers has `chartDefault` set when the
+  HelmRelease's values, as the cluster holds them, do not name its image:
+  the tag is then the chart's own and moves with the chart.
+- **WEB-20** A HelmRelease is upgraded one way: through its chart, or
+  through an image tag in its values, not both from here. Turning
+  automation on for a Deployment a HelmRelease renders is refused with
+  `409` and `ChartAutomated` when the release's chart is automated or
+  follows a range. Stopping automation, tracking, locking and setting a
+  tag are not refused: what is already there can be changed and taken
+  away. Annotations written in Git by hand are still carried out as they
+  stand (ANN-18, ANN-19).
+- **WEB-21** Automating a chart ends the image tag automation of the
+  HelmReleases that install it, in the same commit: for each such release
+  whose image tags are automated, the commit turns its automation
+  annotation to `"false"` and removes its markers, and the subject says
+  so. A release declared in another repository or branch, or one the user
+  may not change, is left as it is, and the plan's `notes` say that its
+  image tag is still automated and where to stop it.
 
   Automating a FluxInstance also automates the operator's chart, as a
   second workload of the same commit, when that chart can be changed by the
@@ -267,7 +288,8 @@ three views: Deploy, History and Setup.
   the version is not known yet and Flux will choose it without asking again,
   and when the version that will run is older than the one running. A plan
   that sets nothing running says that too.
-- **UI-18** A chart and a FluxInstance are rows like any other, named
+- **UI-18** A chart that no HelmRelease on view installs (UI-21) and a
+  FluxInstance are rows like any other, named
   `<namespace>:chart/<name>` and `<namespace>:flux/<name>`, each with its
   own place in the address, its own detail and its own history. They are
   tracked, automated, locked and updated with the same controls, in words
@@ -289,6 +311,34 @@ three views: Deploy, History and Setup.
   installs. When a newer Flux exists than the cap allows, the row and its
   detail say that the operator must be upgraded first. Notes of a plan
   (WEB-18) are shown with it.
+- **UI-21** A HelmRelease is one row, `<namespace>:helmrelease/<name>`. Its
+  chart, where that is a workload (WEB-17), and the Deployments it renders
+  (WEB-19) are lines of that row and not rows of their own: the chart
+  first, then each image. The row has one place in the address, which the
+  address of any of its lines leads to, one detail and one history, made
+  of its lines'. A chart that several releases install is a line of each.
+  The summary and the filter count a release once: as automated when its
+  chart or an image tag is, or its chart follows a range; as not tracked
+  only when nothing of it is tracked; with an update only where one is
+  offered (UI-23).
+- **UI-22** A HelmRelease's row has one "Automate", and it leads to one
+  choice with two ways, in this order: the chart version, marked as
+  recommended, and the image tag. Each says in a sentence what it does,
+  and when it cannot be chosen, why: the release has no chart that
+  flux-retro follows, the chart cannot be changed, or the values do not
+  name the image (WEB-19), which then comes with the chart. The chart is
+  chosen to begin with whenever it can be. Where the values name an image,
+  the chart's way says that those values keep deciding that image's tag
+  until the line is taken out of them. Choosing leads to the review of
+  that one change (UI-9). The row is automated when either way is, and
+  says which.
+- **UI-23** Once a release's chart is automated or follows a range, its
+  image tags are not offered: no "Automate", "Update", "Set tag…" or
+  selection for them, in the row or the detail, and the line says that
+  the image comes with the chart. An image tag automation that is already
+  on stays visible and can be stopped. Where an image tag is automated
+  and the chart is not, the detail offers the move to the chart and says
+  that the commit ends the image tag automation (WEB-21).
 - **UI-13** When there is no sign-in the page says so next to the user's name
   on every view, `LAN mode` (AUTH-10) or `auth disabled` (AUTH-9), with what
   that means, and offers no sign-out.
