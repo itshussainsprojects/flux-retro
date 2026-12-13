@@ -73,6 +73,9 @@ type Source struct {
 	Message       string `json:"message,omitempty"`
 	Kustomization string `json:"kustomization,omitempty"`
 	GitRepository string `json:"gitRepository,omitempty"`
+	// PushWith is the GitRepository whose credentials commits are pushed
+	// with, when it is not the one the workload is applied from (DSC-15).
+	PushWith string `json:"pushWith,omitempty"`
 	// HelmRelease is set when a chart renders the workload: its tags are
 	// then decided in that HelmRelease's values.
 	HelmRelease string `json:"helmRelease,omitempty"`
@@ -282,6 +285,9 @@ func (inv *Inventory) build(ctx context.Context, wl *flux.Workload,
 	}
 	if src.GitRepository.Name != "" {
 		w.Source.GitRepository = src.GitRepository.String()
+	}
+	if src.PushRepository.Name != "" {
+		w.Source.PushWith = src.PushRepository.String()
 	}
 	if src.HelmRelease.Name != "" {
 		w.Source.HelmRelease = src.HelmRelease.String()

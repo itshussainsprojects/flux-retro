@@ -177,11 +177,72 @@ func (r *Repos) Change(ctx context.Context, ref RepoRef, creds Credentials, comm
 		// The clone now holds a commit the remote does not have; start over.
 		c.drop()
 		lastErr = err
+		var refused *RefusedError
+		if errors.As(err, &refused) {
+			// Trying again would be refused again (GIT-19).
+			return ChangeResult{}, err
+		}
 		if ctx.Err() != nil || errors.Is(err, transport.ErrAuthenticationRequired) || errors.Is(err, transport.ErrAuthorizationFailed) {
 			break
 		}
 	}
 	return ChangeResult{}, fmt.Errorf("push to %s (%s) failed: %w", Redact(ref.URL), ref.Branch, lastErr)
+}
+
+// RefusedError is a push the Git host turned down after accepting the
+// credentials: a rule on the branch, such as one that only lets changes in
+// through pull requests (GIT-19).
+type RefusedError struct {
+	Repo RepoRef
+	// Reason is what the host said, in its own words.
+	Reason string
+}
+
+func (e *RefusedError) Error() string {
+	return fmt.Sprintf("the Git host took the credentials and then refused the commit on branch %s of %s: %s. "+
+		"A rule on that branch stands in the way, such as one that requires pull requests. "+
+		"Image automation commits straight to the branch Flux deploys from, so remove that rule for this branch, or exempt the key that pushes from it",
+		e.Repo.Branch, Redact(e.Repo.URL), e.Reason)
+}
+
+// refusal reads a push error as the host's refusal of the branch update, if
+// that is what it is. said is what the host printed while refusing. A branch
+// that moved underneath the push is not a refusal: that is tried again.
+func refusal(ref RepoRef, err error, said string) *RefusedError {
+	_, status, ok := strings.Cut(err.Error(), "command error on "+plumbing.NewBranchReferenceName(ref.Branch).String()+": ")
+	if !ok {
+		return nil
+	}
+	low := strings.ToLower(status)
+	hit := false
+	for _, hint := range []string{"declined", "protected", "rule", "denied", "not allowed"} {
+		hit = hit || strings.Contains(low, hint)
+	}
+	if !hit {
+		return nil
+	}
+	reason := status
+	var lines []string
+	for _, line := range strings.Split(said, "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "error:"))
+		if line != "" && len(lines) < 6 {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) > 0 {
+		reason += " (" + strings.Join(lines, "; ") + ")"
+	}
+	return &RefusedError{Repo: ref, Reason: reason}
+}
+
+// heard keeps the first part of what a Git host prints during a push.
+type heard struct{ b bytes.Buffer }
+
+func (h *heard) Write(p []byte) (int, error) {
+	if room := 2048 - h.b.Len(); room > 0 {
+		h.b.Write(p[:min(room, len(p))])
+	}
+	return len(p), nil
 }
 
 func (c *clone) drop() {
@@ -266,13 +327,18 @@ func (c *clone) commitAndPush(ctx context.Context, ref RepoRef, auth transport.A
 		return "", fmt.Errorf("git commit: %w", err)
 	}
 	branch := plumbing.NewBranchReferenceName(ref.Branch)
+	var said heard
 	err = c.repo.PushContext(ctx, &git.PushOptions{
 		RemoteName: "origin",
 		RefSpecs:   []config.RefSpec{config.RefSpec(branch + ":" + branch)},
 		Auth:       auth,
 		CABundle:   creds.CAFile,
+		Progress:   &said,
 	})
 	if err != nil {
+		if refused := refusal(ref, err, said.b.String()); refused != nil {
+			return "", refused
+		}
 		return "", err
 	}
 	return hash.String(), nil

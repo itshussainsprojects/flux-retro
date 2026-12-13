@@ -72,14 +72,45 @@ type Fix struct {
 	Outro string `json:"outro,omitempty"`
 }
 
-// SourceCheck is whether flux-retro can push to one GitRepository.
+// SourceCheck is whether flux-retro can push what one GitRepository deploys:
+// a verdict on credentials, not on the branch (WEB-23).
 type SourceCheck struct {
+	// GitRepository is the one workloads are applied from.
 	GitRepository string `json:"gitRepository"`
-	URL           string `json:"url"`
-	Branch        string `json:"branch"`
-	State         string `json:"state"` // ok, denied or error
-	Message       string `json:"message,omitempty"`
-	Fixes         []Fix  `json:"fixes,omitempty"`
+	// PushWith is the GitRepository pushed with, when it is another one
+	// (DSC-15), and Secret the secret that holds its credentials; an empty
+	// Secret means there are none.
+	PushWith string `json:"pushWith,omitempty"`
+	Secret   string `json:"secret,omitempty"`
+	URL      string `json:"url"`
+	Branch   string `json:"branch"`
+	// State is ok, no-credentials, denied, refused or error. Refused is a
+	// push the host turned down for a rule on the branch; the credentials
+	// themselves are in order.
+	State   string `json:"state"`
+	Message string `json:"message,omitempty"`
+	Fixes   []Fix  `json:"fixes,omitempty"`
+}
+
+// refusedPush is a push a branch rule turned down.
+type refusedPush struct {
+	at     time.Time
+	reason string
+}
+
+// rememberRefusal records that a branch rule refused a push, or with nil
+// that a push went through.
+func (s *Server) rememberRefusal(ref gitops.RepoRef, refused *gitops.RefusedError) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if refused == nil {
+		delete(s.refused, ref)
+		return
+	}
+	if s.refused == nil {
+		s.refused = map[gitops.RepoRef]refusedPush{}
+	}
+	s.refused[ref] = refusedPush{at: s.clock(), reason: refused.Reason}
 }
 
 type cachedPush struct {
@@ -423,17 +454,38 @@ func (s *Server) stepGit(ctx context.Context, apis APIs, list []Workload) SetupS
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].GitRepository.String() < sources[j].GitRepository.String() })
 
-	bad := 0
+	bad, turnedDown := 0, 0
 	for _, src := range sources {
 		check, creds := s.pushCheck(ctx, src)
 		sc := SourceCheck{GitRepository: src.GitRepository.String(), URL: gitops.Redact(src.URL), Branch: src.Branch, State: "ok"}
-		if !check.OK {
+		if src.PushRepository.Name != "" {
+			sc.PushWith = src.PushRepository.String()
+		}
+		if src.SecretName != "" {
+			sc.Secret = src.Pusher().Namespace + "/" + src.SecretName
+		}
+		s.mu.Lock()
+		refused, wasRefused := s.refused[src.RepoRef()]
+		s.mu.Unlock()
+		switch {
+		case !check.OK:
 			bad++
 			sc.State, sc.Message = "error", check.Message
-			if check.Denied {
+			switch {
+			case check.Denied && src.SecretName == "":
+				sc.State = "no-credentials"
+			case check.Denied:
 				sc.State = "denied"
 			}
 			sc.Fixes = pushFixes(src, creds, check)
+		case wasRefused:
+			// Not counted against the step: only a push can tell whether
+			// the rule is still there, and the step must not wait for one.
+			sc.State = "refused"
+			turnedDown++
+			sc.Message = fmt.Sprintf("The credentials are in order, but the last commit to branch %s, at %s, was refused by the Git host: %s",
+				src.Branch, refused.at.UTC().Format("15:04 UTC"), refused.reason)
+			sc.Fixes = []Fix{ruleFix(src)}
 		}
 		st.Sources = append(st.Sources, sc)
 	}
@@ -443,11 +495,46 @@ func (s *Server) stepGit(ctx context.Context, apis APIs, list []Workload) SetupS
 		if len(sources) == 1 {
 			st.Detail = "flux-retro can push to the repository Flux deploys from."
 		}
+		if turnedDown > 0 {
+			st.Detail = "The credentials can push, but a rule on a branch turned the last commit down. Until that rule is gone, changes to what that branch deploys will be refused."
+		}
 		return st
 	}
-	st.Detail = why + " " + fmt.Sprintf("%s cannot be pushed to. Flux only needs to read, so a read-only deploy key or token is the usual cause.", count(bad, "repository", "repositories"))
+	st.Detail = why + " " + fmt.Sprintf("%s cannot be pushed to. Flux only needs to read, so the GitRepository it reads with often has no credentials, or a key that may only read.", count(bad, "repository", "repositories"))
 	st.Waiting = "Checking again every few seconds…"
 	return st
+}
+
+// pushURL is the repository's address for a deploy key: an HTTPS address of
+// a host is given in its SSH form, anything else as it is.
+func pushURL(raw string) string {
+	u, err := url.Parse(raw)
+	switch {
+	case err != nil:
+		return gitops.Redact(raw)
+	case (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "":
+		return "ssh://git@" + u.Hostname() + "/" + strings.Trim(u.Path, "/")
+	}
+	if u.User != nil {
+		u.User = url.User(u.User.Username()) // the user of an SSH address is no secret
+	}
+	return u.String()
+}
+
+// ruleFix says what to do about a branch that refuses commits (WEB-23).
+func ruleFix(src flux.Source) Fix {
+	host, path := repoPath(src.URL)
+	fix := Fix{
+		Label: "Branch rule",
+		Intro: fmt.Sprintf("A rule on branch %s stands in the way, such as one that requires pull requests. Image automation commits straight to the branch Flux deploys from: that is how an update goes out without anyone merging it. Remove that rule for this branch, or exempt the key that pushes from it, and try the change again; this note goes away with the next commit that gets through.", src.Branch),
+	}
+	switch host {
+	case "github.com":
+		fix.Outro = fmt.Sprintf("On GitHub the rule is a ruleset (https://github.com/%s/settings/rules) or a branch protection rule (https://github.com/%s/settings/branches). A ruleset can also let deploy keys bypass it.", path, path)
+	case "gitlab.com":
+		fix.Outro = fmt.Sprintf("On GitLab: https://gitlab.com/%s/-/settings/repository → Protected branches → who is allowed to push.", path)
+	}
+	return fix
 }
 
 // nothingToPush explains why no repository can be checked: there is no
@@ -525,10 +612,22 @@ func pushFixes(src flux.Source, creds gitops.Credentials, check gitops.PushCheck
 	case !check.Denied:
 		return []Fix{{Label: "What went wrong", Intro: "The repository could not be reached to check. This is not about permissions: " + check.Message}}
 	case src.SecretName == "":
-		return []Fix{{
-			Label: "Add credentials",
-			Intro: fmt.Sprintf("GitRepository %s has no spec.secretRef, so there are no credentials to push with. Create a secret holding a deploy key or token that may write, and reference it from the GitRepository.", src.GitRepository),
-		}}
+		ns := src.GitRepository.Namespace
+		return []Fix{
+			{
+				Label: "A GitRepository to push with",
+				Intro: fmt.Sprintf("GitRepository %s reads %s/%s without credentials, which is all Flux needs, and no other GitRepository in namespace %s follows branch %s of that repository with credentials. Keep one beside it for pushing, the way Flux's image automation is usually set up: the same repository and branch, and a secretRef to a deploy key or token that may write. flux-retro and the ImageUpdateAutomation push with it, and Flux goes on reading as it does.",
+					src.GitRepository, host, path, ns, src.Branch),
+				Kind: "yaml",
+				Text: fmt.Sprintf("apiVersion: source.toolkit.fluxcd.io/v1\nkind: GitRepository\nmetadata:\n  name: %s-push\n  namespace: %s\nspec:\n  interval: 1h\n  url: %s\n  ref:\n    branch: %s\n  secretRef:\n    name: %s-push-auth",
+					src.GitRepository.Name, ns, pushURL(src.URL), src.Branch, src.GitRepository.Name),
+				Outro: "The secret is yours to create: `flux create secret git` makes one with a new deploy key and prints the public key to register with write access.",
+			},
+			{
+				Label: "Or give this one credentials",
+				Intro: fmt.Sprintf("GitRepository %s has no spec.secretRef. Reference a secret holding a deploy key or token that may write, and Flux reads and flux-retro pushes with the same credentials.", src.GitRepository),
+			},
+		}
 	case scheme == "ssh":
 		fix := Fix{
 			Label: "Deploy key",

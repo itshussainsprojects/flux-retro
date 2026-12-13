@@ -66,8 +66,10 @@ with annotations.
   GitRepository does not hold, the controller requests a reconcile of that
   GitRepository, once per pushed commit. It does not ask when the
   GitRepository's artifact is that commit or was fetched after
-  `status.lastPushTime`. An `ImageUpdateAutomation` flux-retro does not
-  manage is left alone.
+  `status.lastPushTime`. The GitRepository asked is the one the workloads
+  are applied from: the automation's `P/applied-from` annotation where it
+  has one (FLX-10), its `spec.sourceRef` otherwise. An
+  `ImageUpdateAutomation` flux-retro does not manage is left alone.
 
 ## Charts and FluxInstances
 

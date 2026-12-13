@@ -44,6 +44,11 @@ func (b Builder) WorkloadKey() string  { return b.Annotations.Key("workload") }
 func (b Builder) ContainerKey() string { return b.Annotations.Key("container") }
 func (b Builder) MarkedKey() string    { return b.Annotations.Key("marked") }
 
+// AppliedFromKey is the annotation on an ImageUpdateAutomation that names
+// the GitRepository its workloads are applied from, when that is not the one
+// it pushes with (FLX-10).
+func (b Builder) AppliedFromKey() string { return b.Annotations.Key("applied-from") }
+
 // CapKey is the annotation that keeps the cap a policy was narrowed to.
 func (b Builder) CapKey() string { return b.Annotations.Key("cap") }
 
@@ -228,18 +233,24 @@ const commitTemplate = AutomationSubject + `
 // Automation builds the ImageUpdateAutomation that pushes tag bumps for a
 // source (FLX-9, FLX-10, FLX-11).
 func (b Builder) Automation(namespace string, s Source) *autov1.ImageUpdateAutomation {
+	push := s.Pusher()
+	var notes map[string]string
+	if push != s.GitRepository {
+		notes = map[string]string{b.AppliedFromKey(): s.GitRepository.String()}
+	}
 	return &autov1.ImageUpdateAutomation{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: namespace,
-			Name:      AutomationName(s.GitRepository),
-			Labels:    map[string]string{ManagedByLabel: ManagedByValue},
+			Annotations: notes,
+			Namespace:   namespace,
+			Name:        AutomationName(s.GitRepository),
+			Labels:      map[string]string{ManagedByLabel: ManagedByValue},
 		},
 		Spec: autov1.ImageUpdateAutomationSpec{
 			Interval: metav1.Duration{Duration: b.AutomationInterval},
 			SourceRef: autov1.CrossNamespaceSourceReference{
 				Kind:      sourcev1.GitRepositoryKind,
-				Name:      s.GitRepository.Name,
-				Namespace: s.GitRepository.Namespace,
+				Name:      push.Name,
+				Namespace: push.Namespace,
 			},
 			GitSpec: &autov1.GitSpec{
 				Checkout: &autov1.GitCheckoutSpec{Reference: sourcev1.GitRepositoryRef{Branch: s.Branch}},

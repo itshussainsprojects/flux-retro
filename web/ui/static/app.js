@@ -524,6 +524,7 @@ function renderDrawer() {
           src.path && ` · ${src.path}`,
           ` · Kustomization ${src.kustomization}`,
           src.helmRelease && ` · values of HelmRelease ${src.helmRelease}`,
+          src.pushWith && ` · pushed with GitRepository ${src.pushWith}`,
           src.inSync ? " · in sync" : " · not in sync yet",
         )
       : h("p", { class: "source" }, d.block),
@@ -870,7 +871,6 @@ function stepCard(s) {
   );
 }
 
-const SOURCE_STATES = { ok: "can push", denied: "read-only", error: "check failed" };
 
 function sourceCheck(step, src) {
   return h(
@@ -879,10 +879,11 @@ function sourceCheck(step, src) {
     h(
       "div",
       { class: "row" },
-      h("span", { class: "pill " + src.state }, SOURCE_STATES[src.state] || src.state),
+      h("span", { class: "pill " + src.state }, L.SOURCE_STATES[src.state] || src.state),
       h("span", { class: "mono" }, L.repoLabel(src.url)),
-      h("span", { class: "muted" }, `branch ${src.branch} · GitRepository ${src.gitRepository}`),
+      h("span", { class: "muted" }, `branch ${src.branch}`),
     ),
+    h("div", { class: "how" }, L.pushesWith(src)),
     src.message && src.state !== "ok" && h("div", { class: "msg" }, src.message),
     fixes(`${step.id}:${src.gitRepository}`, src.fixes || []),
   );

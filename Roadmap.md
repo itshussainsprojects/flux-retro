@@ -10,11 +10,13 @@ cluster; each section says what that check is.
 | [0.0.2](#002) | Reachable on a home network: Gateway API, LAN mode | Released |
 | [0.1.0](#010) | Automate HelmReleases | In progress, design below |
 | [0.2.0](#020) | Sign-in with Pocket ID | Planned |
+| [0.4.0](#040) | From `flux bootstrap` to the Flux Operator; push to a review branch | Planned |
 
 The cluster these are checked on is a single-node k3s with Flux, Traefik as the
-Gateway API implementation, and a cluster repository whose `main` branch takes
-changes only by pull request. Several items below exist because of that last
-fact.
+Gateway API implementation, and a cluster repository whose `main` branch took
+changes only by pull request until the candidate `0.1.0-rc.7`. Several
+items below exist because of that; the rule has since been taken off, so that
+image automation can commit there.
 
 ## 0.0.1
 
@@ -77,8 +79,10 @@ read-only. So Podinfo got its own source: a second `GitRepository` with a
 deploy key, tracking a branch the rule does not cover, and a Kustomization
 that applies Podinfo from it and may act only in Podinfo's namespace. flux-retro
 picks a repository by following a workload's Kustomization to its `sourceRef`,
-so that Kustomization is what decides. Writing to a protected branch is part
-of 0.1.0.
+so that Kustomization is what decides. Writing to a protected branch was
+going to be part of 0.1.0. It is not: image automation commits to the
+deployed branch, so the branch was opened instead, and pushing to a review
+branch moved to [0.4.0](#040).
 
 ## 0.1.0
 
@@ -277,11 +281,11 @@ on the test cluster and with the operator's own tools:
   the Kustomization labels like anything else Flux applies. Today they are
   seven rows that say "not applied by a Flux Kustomization"; they become one
   row, Flux, with one version.
-- **Trying it on the test cluster needs the branch push below.** Both lines
-  are on `main`, which takes pull requests only, and Renovate already
-  proposes the two together there, with a check in CI that the operator
-  ships the Flux version asked for. So this is also the first real case of
-  open question 2.
+- **Trying it on the test cluster.** Both lines are on `main`, which took
+  pull requests only when this was written and takes commits now, and
+  Renovate already proposes the two together there, with a check in CI that
+  the operator ships the Flux version asked for. So this is also the first
+  real case of open question 2.
 
 **Where B and C stand.** Written and tested on the branch `helm-releases`,
 and run in the demo (`make demo`), which now has two charts, a Flux Operator
@@ -331,9 +335,10 @@ What follows is what the candidate does.
 
 Not done:
 
-1. Automating Flux itself on the cluster. Its lines are on a branch that
-   takes pull requests only, so that waits for the branch push below. The
-   limit a running operator sets has been seen in the demo only.
+1. Automating Flux itself on the cluster. Nothing stands in its way since
+   the candidate `0.1.0-rc.7` pushes to that branch, and it has not been
+   tried. The limit a running operator sets has been seen in the demo
+   only.
 2. Writing the suggested manifests to Git.
 3. A Flux version written in Git without the `v` (`2.10.1`) gains one at the
    first automated commit, because the tags have it. The operator accepts
@@ -396,20 +401,49 @@ Found on the cluster with rc.5 and fixed in the candidate `0.1.0-rc.6`:
   charts and its Flux could not be changed. The reference is now read the
   way Flux resolves it. Tags, ranges, commits and names outside
   `refs/heads/` are still refused, and the message says what is tracked.
-  What that should change on the cluster, not yet seen there: those rows
-  offer their controls, and a commit is tried. That GitRepository fetches
-  over HTTPS with no credentials and `main` is protected, so the Git host
-  is expected to refuse the push. Pushing to a review branch, below, is
-  what makes those rows usable.
+  Seen on the cluster with rc.6: those rows offer their controls, and
+  Setup says of that GitRepository that the Git host allows no anonymous
+  write. It fetches over HTTPS with no credentials. What follows is about
+  that.
+
+Found on the cluster with rc.6 and fixed in the candidate `0.1.0-rc.7`:
+
+- *Setup compared two GitRepositories and read as if it compared two
+  branches.* It listed the cluster's repository twice, "read-only" on
+  `main` and "can push" on the fixture's branch. A deploy key is good for
+  a whole repository, so that looked wrong, and the wording was: the two
+  entries are two GitRepository objects, one with no credentials at all
+  and one with a deploy key. Each entry now says which GitRepository Flux
+  deploys from, which one commits are pushed with, and the secret, and
+  "no credentials" is its own verdict, apart from "read-only key".
+- *The write access the cluster already had was not used.* A third
+  GitRepository follows the same repository and branch with a key that may
+  write; a hand-written ImageUpdateAutomation pushes with it. flux-retro
+  only ever used the GitRepository a workload is applied from. When that
+  one has no credentials it now pushes with one beside it, in the same
+  namespace, for the same repository and branch, and builds its
+  ImageUpdateAutomation on it. Nothing is borrowed across namespaces,
+  branches or repositories.
+- *A branch rule was invisible until a commit failed, and then it was a
+  Git error like any other.* `main` required pull requests. The push check
+  tests credentials and pushes nothing, so it cannot see such a rule. A
+  commit the host refuses for the branch is now told apart: it is not
+  retried, the answer carries the host's words and says that image
+  automation commits to the deployed branch, so the rule has to go for that
+  branch, and Setup remembers it until a commit gets through. Tested
+  against a repository whose hook declines the branch; not seen against
+  GitHub, where the rule was removed before this was built.
+
+None of the three had run on the cluster when the candidate was made.
 
 ### Needed by both
 
-- **Push to a branch other than the one Flux deploys.** With a protected
-  `main`, neither A nor B can write. flux-retro's own commits and the
-  generated `ImageUpdateAutomation` push to a named branch (for instance
-  `flux-retro/updates`) and a person merges the pull request. A change that is
-  pushed and not yet merged gets its own state, in place of today's
-  `WaitingForSync`. Opening the pull request itself is not in this release.
+- **Write access to the branch Flux deploys.** flux-retro's own commits and
+  the generated `ImageUpdateAutomation` push to that branch: an update that
+  waits for someone to merge it is not automated. So the branch has to take
+  commits from the key that pushes, and where Flux reads without one, a
+  GitRepository beside it supplies it (DSC-15). Pushing to a named branch
+  for review was planned here and is now in [0.4.0](#040).
 - **Permissions.** Read `HelmRelease`, `OCIRepository` and `FluxInstance`
   cluster-wide, and list Events (the operator's word on which Flux it
   installs). No new write access to the cluster.
@@ -446,8 +480,9 @@ an old image tag:
 3. Moving it to the chart puts a marker on `ref.tag` and ends the image
    tag's automation in the same commit; Flux raises the chart and the
    HelmRelease upgrades.
-4. With a protected branch, both arrive on the update branch and nothing is
-   pushed to `main`.
+4. A workload applied from the cluster's own branch is changed with the
+   write key the cluster already has, and Setup says which GitRepository
+   that key belongs to.
 5. One of the cluster's own HelmReleases is shown correctly and, where
    something else already follows it, left alone.
 
@@ -524,6 +559,30 @@ Git, which the suggestions of part C need first.
   before that.
 - **After it**, the cluster is in the paired case of part C and Flux is
   automated like anything else.
+
+**Push to a review branch.** Through 0.3 flux-retro commits to the branch
+Flux deploys from, which is what Flux's image automation does and what gets
+an update out with nobody merging it. A repository whose deployed branch
+takes pull requests only cannot be used that way, and the answer until now is
+to take that rule off. This adds the other way, as a choice per repository.
+
+- **Where to push.** A named branch (for instance `flux-retro/updates`) for
+  flux-retro's own commits and for `push.branch` of the
+  `ImageUpdateAutomation` it generates, which Flux supports as it is. How
+  the choice is declared is open: flux-retro has no settings page, and the
+  GitRepository the Flux Operator writes is not a place to annotate.
+- **A state for "pushed, not merged".** Today a change is pending until
+  Flux applies it. A change waiting in a review branch is neither applied
+  nor failed, and the row has to say where it is and that someone has to
+  merge it, in place of today's `WaitingForSync`.
+- **What the next change builds on.** A second change before the first is
+  merged, and a review branch left behind after a squash merge, both need a
+  rule: start again from the deployed branch, or add to what is waiting.
+- **Automation that is not automatic.** With a review branch a tag bump
+  waits for a person. The dashboard has to say so wherever it says
+  "automated", so that nobody expects an update to go out by itself.
+- **Not the pull request.** Opening it stays with the Git host or a
+  workflow there; see "Not scheduled".
 
 ## Not scheduled
 

@@ -132,8 +132,9 @@ work, nothing is managed, and it restarts by itself once they appear.
 ### Give Flux's Git credentials write access
 
 flux-retro has no Git credentials of its own. To commit, it uses the Secret
-that each `GitRepository` already names in `spec.secretRef`. Flux only reads,
-so that key or token is usually read-only, and it has to be allowed to push.
+that a `GitRepository` already names in `spec.secretRef`. Flux only reads,
+so the `GitRepository` it deploys from usually has a read-only key or token,
+or none at all, and something has to be allowed to push.
 
 - **A deploy key (SSH).** Give the existing key write access in your Git
   host's deploy key settings. On GitHub a key's access cannot be changed:
@@ -142,9 +143,61 @@ so that key or token is usually read-only, and it has to be allowed to push.
   Flux was bootstrapped from, `flux bootstrap … --read-write-key` does all of
   this.
 - **A token (HTTPS).** Replace it with one that may write to the repository.
-- **No `secretRef` at all** (a public repository read anonymously). Create a
-  Secret with a key or token that may write, and reference it from the
-  `GitRepository`.
+- **No `secretRef` at all** (a repository read anonymously, which is what
+  the Flux Operator's sync does for a public one). Either reference a Secret
+  with a key or token that may write from that `GitRepository`, or keep a
+  second `GitRepository` beside it for pushing, as below.
+
+#### A second GitRepository to push with
+
+A cluster often keeps the key that may write apart from the one Flux reads
+with: one `GitRepository` for the Kustomizations, without credentials, and
+another for image automation, with a deploy key. flux-retro follows that.
+When the `GitRepository` a workload is applied from has no `secretRef`, it
+looks in the same namespace for one that has, for the same repository and
+the same branch, and pushes with that one: its own commits, and the
+`ImageUpdateAutomation` it creates. The first by name is taken if there are
+several. Flux goes on reading as before, and nothing has to be annotated.
+
+```yaml
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: fleet-push
+  namespace: flux-system        # where the one Flux deploys from is
+spec:
+  interval: 1h
+  url: ssh://git@github.com/acme/fleet   # the same repository; the transport may differ
+  ref:
+    branch: main                # the same branch
+  secretRef:
+    name: fleet-push-auth       # a deploy key with write access
+```
+
+Setup names both: the `GitRepository` Flux deploys from, the one commits
+are pushed with, and its Secret. Nothing else is borrowed: not a
+`GitRepository` in another namespace, on another branch or for another
+repository, and none at all once the one Flux deploys from has a Secret of
+its own. A deploy key is good for the whole repository, so a key that
+pushes one branch could push another, but flux-retro only uses a key where
+a `GitRepository` says it is for that branch.
+
+#### A branch that refuses commits
+
+Write access is not the whole of it. A rule on the branch, such as a GitHub
+ruleset or branch protection that requires pull requests, turns a commit
+down after the key was accepted. The check on the Setup page cannot see
+such a rule, because it pushes nothing; the first commit finds it. That
+commit is refused with the Git host's own words, and Setup marks the entry
+"last commit refused" until one goes through.
+
+Image automation commits straight to the branch Flux deploys from: that is
+how an update goes out without anyone merging it. To automate workloads on
+a branch, remove the rule for that branch, or exempt the key that pushes
+from it (a GitHub ruleset can let deploy keys bypass it). Rules against
+deleting the branch and against force pushes can stay: flux-retro does
+neither. Pushing to a review branch in place of the deployed one is on the
+[roadmap](../Roadmap.md) and not in this release.
 
 The Secret is read in Flux's own format:
 
@@ -158,7 +211,9 @@ By default flux-retro may read Secrets only in `flux-system`. If a
 namespace in `gitSecretNamespaces`.
 
 The Setup page asks the Git server whether the credentials may push, without
-pushing anything.
+pushing anything. Its verdict is about a `GitRepository`'s credentials, not
+about a branch: two entries for one repository are two `GitRepository`
+objects with different Secrets.
 
 ### What write access to that branch means
 
@@ -167,8 +222,8 @@ that branch. flux-retro writes annotations, markers and tags, but the key
 does not know that: whoever holds it, and anyone who may push to the branch,
 can commit any manifest there, and Flux applies it.
 
-On a protected branch a pull request stands in between. On a branch that
-deploys without one (a branch set aside for flux-retro, say) the usual fence
+A pull request would stand in between, and a branch that image automation
+commits to cannot require one. On such a branch the usual fence
 is `spec.serviceAccountName` on the Flux `Kustomization`: an account that may
 edit one namespace and nothing else. Know where that fence stops. Flux adds
 its own kinds to the `edit` role, so such an account may also create a
@@ -665,7 +720,9 @@ Deployment (`kubectl describe deploy <name>`).
 | Automating an image tag is refused with `ChartAutomated` | The HelmRelease's chart is automated or follows a range, and a release is upgraded one way. Stop automating the chart first if the image tag is the one you want. |
 | A workload says it is rendered by a Helm release that is not a HelmRelease | It was installed with `helm install`. There is no object in Git whose line could change. |
 | A Flux version is shown as needing a newer operator | The Flux Operator that runs does not install that version. Upgrade the operator's chart first. |
-| Setup says the repository cannot be pushed to | The key or token is read-only. See [Git write access](#give-fluxs-git-credentials-write-access). |
+| Setup says the repository cannot be pushed to | "Read-only key": the key or token may not write. "No credentials": the `GitRepository` Flux deploys from has no Secret, and none beside it has one for that repository and branch. See [Git write access](#give-fluxs-git-credentials-write-access). |
+| A change is refused with `PushRefused`, or Setup says "last commit refused" | The credentials are fine and a rule on the branch turned the commit down, usually one that requires pull requests. See [A branch that refuses commits](#a-branch-that-refuses-commits). |
+| Setup shows one repository twice, with different verdicts | Two `GitRepository` objects follow it with different Secrets. Each entry says which one, and which Secret. |
 | An SSH repository fails with a message about `known_hosts` | The Secret needs a `known_hosts` entry for the Git host. `flux create secret git` writes one. |
 | Git fails for a `GitRepository` outside `flux-system` | Its Secret is in a namespace that is not in `gitSecretNamespaces`, so flux-retro may not read it. |
 | A workload shows `ImageMismatch` | The image in the cluster is not the image in Git, so someone changed it by hand or Flux has not caught up. flux-retro waits rather than guess. |

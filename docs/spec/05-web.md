@@ -241,6 +241,23 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   cannot be pushed to) and what kind of workload can be. A blocked step says
   what it is for; it never reports progress, since the step before it is not
   done.
+- **WEB-23** The push step judges credentials, not branches, and says
+  whose. Each entry of `sources` names the GitRepository workloads are
+  applied from (`gitRepository`), the GitRepository that is pushed with when
+  that is another one (`pushWith`, DSC-15), and the secret holding the
+  credentials (`secret`, as `<namespace>/<name>`, absent when there are
+  none). Its `state` is `ok`; `no-credentials` when the push was denied and
+  there is no secret, with two ways out: a GitRepository beside it to push
+  with, given as a manifest for the same repository and branch, or a secret
+  for the GitRepository itself; `denied` when a secret's credentials may
+  not push; `error` when the repository could not be reached. A workload's
+  `source` carries `pushWith` too. A commit refused by a branch rule
+  (GIT-19) is answered `409 PushRefused` with that message, and remembered
+  for its repository and branch until a commit to it goes through: its
+  entry is then `refused`, says when and in the host's words why, and
+  offers one way out, removing the rule, with where to find it on GitHub
+  and GitLab. A `refused` entry does not keep the step from being `done`,
+  since only another commit can tell whether the rule is still there.
 
 ## UI
 
@@ -372,6 +389,13 @@ three views: Deploy, History and Setup.
   that it will come from the chart, and that the version is the chart's to
   decide and is not known here. A tag written as part of one `image:`
   string is not offered: the way says it has to be taken out by hand.
+- **UI-25** Setup shows each entry of the push step (WEB-23) with its
+  state in words ("can push", "no credentials", "read-only key", "last
+  commit refused", "check failed") and one sentence saying whose
+  credentials were checked: the GitRepository Flux deploys from, the one
+  commits are pushed with when that is another, and the secret or that
+  there is none. The detail of a workload names the GitRepository it is
+  pushed with where that is not the one it is applied from.
 - **UI-13** When there is no sign-in the page says so next to the user's name
   on every view, `LAN mode` (AUTH-10) or `auth disabled` (AUTH-9), with what
   that means, and offers no sign-out.

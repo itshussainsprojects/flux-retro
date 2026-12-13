@@ -308,6 +308,93 @@ func TestDiscover(t *testing.T) {
 			}
 		}
 	})
+	t.Run("DSC-15 a GitRepository beside the one Flux reads with is pushed with", func(t *testing.T) {
+		// What Flux applies from: no credentials, which is enough to read.
+		reader := func() *sourcev1.GitRepository {
+			return gr(func(g *sourcev1.GitRepository) {
+				g.Spec.URL = "https://github.com/acme/fleet"
+				g.Spec.Reference = &sourcev1.GitRepositoryRef{Name: "refs/heads/main"}
+			})
+		}
+		push := func(name string, mutate ...func(*sourcev1.GitRepository)) *sourcev1.GitRepository {
+			g := gr(func(g *sourcev1.GitRepository) {
+				g.Name = name
+				g.Spec.URL = "ssh://git@github.com/acme/fleet.git"
+				g.Spec.SecretRef = &meta.LocalObjectReference{Name: name + "-auth"}
+			})
+			for _, m := range mutate {
+				m(g)
+			}
+			return g
+		}
+		src := discover(t, d, reader(), push("fleet-push"), ks())
+		if !src.Writable() || src.GitRepository != fluxtest.GitRepositoryKey ||
+			src.PushRepository != (types.NamespacedName{Namespace: "flux-system", Name: "fleet-push"}) || src.Pusher() != src.PushRepository {
+			t.Fatalf("src = %+v", src)
+		}
+		if src.URL != "ssh://git@github.com/acme/fleet.git" || src.SecretName != "fleet-push-auth" || src.Branch != "main" ||
+			src.RepoRef() != (gitops.RepoRef{URL: "ssh://git@github.com/acme/fleet.git", Branch: "main"}) {
+			t.Errorf("pushes with %q, secret %q, branch %q", src.URL, src.SecretName, src.Branch)
+		}
+		// Where the workload comes from is not changed by it.
+		if !src.InSync || src.SHA != sha {
+			t.Errorf("sync = %v %q", src.InSync, src.SHA)
+		}
+
+		// The first by name, whatever order they are listed in.
+		if src := discover(t, d, reader(), push("zz"), push("aa"), ks()); src.PushRepository.Name != "aa" || src.SecretName != "aa-auth" {
+			t.Errorf("chose %v", src.PushRepository)
+		}
+
+		// Credentials of its own: the GitRepository is pushed with as before.
+		own := reader()
+		own.Spec.SecretRef = &meta.LocalObjectReference{Name: "creds"}
+		if src := discover(t, d, own, push("fleet-push"), ks()); src.PushRepository.Name != "" || src.Pusher() != fluxtest.GitRepositoryKey ||
+			src.SecretName != "creds" || src.URL != "https://github.com/acme/fleet" {
+			t.Errorf("src = %+v", src)
+		}
+
+		// Nothing else is borrowed from.
+		for name, other := range map[string]*sourcev1.GitRepository{
+			"another branch":     push("p", func(g *sourcev1.GitRepository) { g.Spec.Reference.Branch = "staging" }),
+			"a tag":              push("p", func(g *sourcev1.GitRepository) { g.Spec.Reference = &sourcev1.GitRepositoryRef{Tag: "v1"} }),
+			"another repository": push("p", func(g *sourcev1.GitRepository) { g.Spec.URL = "ssh://git@github.com/acme/other.git" }),
+			"another host":       push("p", func(g *sourcev1.GitRepository) { g.Spec.URL = "ssh://git@gitlab.com/acme/fleet.git" }),
+			"another namespace":  push("p", func(g *sourcev1.GitRepository) { g.Namespace = "default" }),
+			"no credentials":     push("p", func(g *sourcev1.GitRepository) { g.Spec.SecretRef = nil }),
+			"a provider":         push("p", func(g *sourcev1.GitRepository) { g.Spec.Provider = "github" }),
+		} {
+			src := discover(t, d, reader(), other, ks())
+			if !src.Writable() || src.PushRepository.Name != "" || src.SecretName != "" || src.URL != "https://github.com/acme/fleet" {
+				t.Errorf("%s: src = %+v", name, src)
+			}
+		}
+	})
+
+	t.Run("DSC-15 one repository, however it is addressed", func(t *testing.T) {
+		for _, c := range []struct {
+			a, b string
+			same bool
+		}{
+			{"https://github.com/acme/fleet", "ssh://git@github.com/acme/fleet.git", true},
+			{"https://GitHub.com/acme/fleet.git/", "ssh://git@github.com:22/acme/fleet", true},
+			{"https://user:token@git.example.com:8443/team/sub/fleet", "ssh://git@git.example.com/team/sub/fleet.git", true},
+			{"https://github.com/acme/fleet", "https://github.com/acme/Fleet", false},
+			{"https://github.com/acme/fleet", "https://github.com/acme/fleet-push", false},
+			{"https://github.com/acme/fleet", "https://gitlab.com/acme/fleet", false},
+			{"https://github.com/", "https://github.com", false},
+			{"", "", false},
+			{"https://github.com/acme/fleet", "://nonsense", false},
+		} {
+			if got := flux.SameRepository(c.a, c.b); got != c.same {
+				t.Errorf("SameRepository(%q, %q) = %v", c.a, c.b, got)
+			}
+			if got := flux.SameRepository(c.b, c.a); got != c.same {
+				t.Errorf("SameRepository(%q, %q) = %v", c.b, c.a, got)
+			}
+		}
+	})
+
 	t.Run("DSC-5 providers", func(t *testing.T) {
 		if src := discover(t, d, gr(func(g *sourcev1.GitRepository) { g.Spec.Provider = "generic" }), ks()); !src.Writable() {
 			t.Errorf("generic refused: %+v", src)
@@ -344,6 +431,11 @@ func TestLoadCredentials(t *testing.T) {
 	src.SecretName = ""
 	if creds, err := flux.LoadCredentials(ctx, c, src); err != nil || creds.Username != "" || creds.Password != "" || creds.Identity != nil {
 		t.Fatalf("anonymous: %+v, %v", creds, err)
+	}
+	// DSC-15: pushed with another GitRepository, it is that one's secret.
+	pushed := flux.Source{GitRepository: types.NamespacedName{Namespace: "apps", Name: "reader"}, PushRepository: fluxtest.GitRepositoryKey, SecretName: "creds"}
+	if creds, err := flux.LoadCredentials(ctx, c, pushed); err != nil || creds.Password != "rotated" {
+		t.Fatalf("creds = %+v, err = %v", creds, err)
 	}
 	// The secret lives with the GitRepository, not the workload.
 	var other corev1.Secret
@@ -536,6 +628,22 @@ func TestBuilders(t *testing.T) {
 		}
 		if s.PolicySelector == nil || s.PolicySelector.MatchLabels[flux.ManagedByLabel] != flux.ManagedByValue {
 			t.Errorf("policySelector = %+v", s.PolicySelector)
+		}
+	})
+	t.Run("FLX-10 it pushes with the GitRepository that has the credentials", func(t *testing.T) {
+		src := flux.Source{GitRepository: fluxtest.GitRepositoryKey, Branch: "main"}
+		if a := b.Automation("default", src); len(a.Annotations) != 0 {
+			t.Errorf("annotations = %v", a.Annotations)
+		}
+		src.PushRepository = types.NamespacedName{Namespace: "flux-system", Name: "fleet-push"}
+		a := b.Automation("default", src)
+		// Named for what the workloads are applied from, as before.
+		if a.Name != "flux-retro-flux-system-fleet" || a.Annotations[b.AppliedFromKey()] != "flux-system/fleet" {
+			t.Errorf("meta = %+v", a.ObjectMeta)
+		}
+		if a.Spec.SourceRef.Name != "fleet-push" || a.Spec.SourceRef.Namespace != "flux-system" ||
+			a.Spec.GitSpec.Checkout.Reference.Branch != "main" || a.Spec.GitSpec.Push.Branch != "main" {
+			t.Errorf("spec = %+v", a.Spec)
 		}
 	})
 	t.Run("FLX-15 the commit message names the setter of every change", func(t *testing.T) {

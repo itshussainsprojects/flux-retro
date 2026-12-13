@@ -40,6 +40,27 @@ export function repoLabel(url) {
   return s.replace(/\.git$/, "");
 }
 
+// SOURCE_STATES are the verdicts of Setup's push step in words (UI-25).
+export const SOURCE_STATES = {
+  ok: "can push",
+  "no-credentials": "no credentials",
+  denied: "read-only key",
+  refused: "last commit refused",
+  error: "check failed",
+};
+
+// pushesWith says whose credentials a Setup entry was checked with (UI-25):
+// the verdict is about a GitRepository's credentials, never about a branch,
+// so the line names the GitRepository Flux deploys from, the one pushed with
+// when that is another, and the secret, or that there is none.
+export function pushesWith(src) {
+  const secret = src.secret ? `secret ${src.secret}` : "no credentials";
+  if (src.pushWith) {
+    return `Flux deploys from GitRepository ${src.gitRepository}, which has no credentials; commits are pushed with GitRepository ${src.pushWith} (${secret}).`;
+  }
+  return `Flux deploys from GitRepository ${src.gitRepository}, and commits are pushed with its credentials (${secret}).`;
+}
+
 // repoShort is repoLabel cut down for a narrow place: the host and the last
 // two path segments.
 export function repoShort(url) {
@@ -625,6 +646,7 @@ export function detailView(w, history = []) {
           path: w.source.path || "",
           kustomization: w.source.kustomization,
           helmRelease: w.source.helmRelease || "",
+          pushWith: w.source.pushWith || "",
           inSync: !!w.inSync,
         }
       : null,

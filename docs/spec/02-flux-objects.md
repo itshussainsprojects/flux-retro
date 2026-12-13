@@ -29,8 +29,9 @@ How a Deployment is traced back to the Git repository that declares it.
   nothing to push to, and the message says what is tracked instead.
 - **DSC-5** A GitRepository with `spec.provider` other than empty or `generic`
   is reason `UnsupportedProvider`.
-- **DSC-6** Git credentials are read from the GitRepository's `spec.secretRef`
-  in the GitRepository's namespace, at the moment of use and never cached.
+- **DSC-6** Git credentials are read from the `spec.secretRef` of the
+  GitRepository that is pushed with (DSC-15), in that GitRepository's
+  namespace, at the moment of use and never cached.
   Understood keys: `username` + `password`, `bearerToken`, `ca.crt` (HTTPS);
   `identity`, `known_hosts`, optional `password` as key passphrase (SSH).
   An SSH secret without `known_hosts` is refused.
@@ -96,6 +97,22 @@ follows.
   `spec.chartRef`, if it names one. An object is *in Git* when it carries
   the labels of DSC-1: a Flux Kustomization applies it, so it is declared
   somewhere already and is not to be created somewhere else.
+- **DSC-15** *The GitRepository that is pushed with.* Flux only needs to
+  read, so the GitRepository a Kustomization applies from often has no
+  credentials, and a second one for the same repository holds the key that
+  image automation pushes with. When the GitRepository of DSC-3 has no
+  `spec.secretRef`, a GitRepository in the same namespace that has one,
+  tracks the same branch (DSC-4), passes DSC-5 and names the same
+  repository is pushed with instead: its URL and its credentials are used
+  for every clone and push, and the first by name is taken when there are
+  several. Two URLs name the same repository when their host names (without
+  case) and their paths (without a trailing `.git`) are equal; the scheme,
+  the user and the port are not compared. Nothing else is borrowed: not a
+  GitRepository in another namespace, on another branch or of another
+  repository, and none at all when the GitRepository of DSC-3 has
+  credentials of its own, whatever they may do. Where the workload comes
+  from does not change: revisions, sync (DSC-8) and reconcile requests
+  (CTL-11, CTL-15) are those of the GitRepository the Kustomization names.
 
 ## Generated objects
 
@@ -153,7 +170,10 @@ All generated objects live in the workload's namespace, carry the label
   that has at least one automated workload in that namespace. It is removed
   when the last such workload stops being automated.
 - **FLX-10** It checks out and pushes to the GitRepository's branch, references
-  the GitRepository across namespaces via `spec.sourceRef.namespace`, uses the
+  the GitRepository that is pushed with (DSC-15) across namespaces via
+  `spec.sourceRef.namespace`, and when that is not the GitRepository its
+  workloads are applied from, names the latter as `<namespace>/<name>` in
+  the annotation `P/applied-from`. It uses the
   `Setters` strategy over the whole repository, the bot identity as commit
   author, and `--automation-interval`.
 - **FLX-11** Its `spec.policySelector` matches only flux-retro's managed

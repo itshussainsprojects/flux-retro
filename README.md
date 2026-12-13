@@ -252,10 +252,15 @@ that is not true, refreshing by itself:
    `kubectl patch` of the `FluxInstance` for the Flux Operator, the
    `flux bootstrap` command with `--components-extra` for a bootstrapped
    cluster, or `flux install`.
-3. **Flux's Git credentials can push.** Flux only needs to read, so a
-   read-only deploy key is the usual state. The check asks the Git server
-   without pushing anything; when the key is read-only, the page shows the
-   public key and where to register it with write access.
+3. **Flux's Git credentials can push.** Flux only needs to read, so the
+   `GitRepository` it deploys from often has a read-only deploy key, or no
+   credentials at all. The check asks the Git server without pushing
+   anything, and says whose credentials it tried. When the key is
+   read-only, the page shows the public key and where to register it with
+   write access. When there are no credentials, flux-retro pushes with a
+   `GitRepository` beside it that has some for the same repository and
+   branch, the way image automation is usually set up, or shows the one to
+   add.
 4. **A workload is tracked.**
 
 Until step 2 is done flux-retro runs in setup mode: the page and the API work,
@@ -333,8 +338,10 @@ release: sign-in with Pocket ID in 0.2.0.
   No workload identity.
 - `GitRepository` sources tracking a branch only, written as `ref.branch`
   or as `ref.name: refs/heads/…`. No pull requests: commits
-  go straight to the tracked branch, so a branch that takes pull requests
-  only cannot be written to.
+  go straight to the tracked branch, which is how image automation gets an
+  update out. A branch whose rules require pull requests refuses them, and
+  flux-retro says so with the Git host's words and asks for the rule to be
+  removed. Pushing to a review branch is on the [roadmap](Roadmap.md).
 - It edits lines that exist. Where the Flux row suggests manifests to add,
   it shows them and does not commit them.
 - Git over HTTPS (basic or bearer) and SSH. No commit signing, no GitHub App or
@@ -356,7 +363,7 @@ release: sign-in with Pocket ID in 0.2.0.
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 192 numbered requirements, each cited by at least one test.
+of truth: 196 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests

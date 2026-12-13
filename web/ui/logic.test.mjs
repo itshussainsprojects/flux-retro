@@ -21,6 +21,8 @@ import {
   parseRoute,
   pendingLabel,
   planView,
+  pushesWith,
+  SOURCE_STATES,
   rolloutLines,
   refreshDelay,
   releaseCandidates,
@@ -419,7 +421,7 @@ test("UI-6 the policy is sent only when the user edited it", () => {
 test("UI-7 the detail shows the source, the controls and each container's releases", () => {
   const d = detailView(workload());
   assert.equal(d.id.text, "default:deployment/podinfo");
-  assert.deepEqual(d.source, { repository: "github.com/acme/fleet", branch: "main", path: "./apps", kustomization: "flux-system/apps", helmRelease: "", inSync: true });
+  assert.deepEqual(d.source, { repository: "github.com/acme/fleet", branch: "main", path: "./apps", kustomization: "flux-system/apps", helmRelease: "", pushWith: "", inSync: true });
   assert.equal(d.block, "");
   assert.deepEqual(
     [d.actions.automate, d.actions.lock, d.actions.track].map((a) => [a.label, a.action, a.enabled]),
@@ -1287,4 +1289,29 @@ test("UI-24 the review says the image will come from the chart, and that its ver
   assert.ok(!line.warn);
   assert.match(pendingLabel({ action: "unpin", commit: "0123456789abcdef" }), /^Handing the image to the chart · 0123456/);
   assert.equal(historyRows([{ commit: "0123456789abcdef", time: "2026-01-01T00:00:00Z", action: "unpin", workloads: [], changes: [] }])[0].what, "Image left to the chart");
+});
+
+test("UI-25 Setup says whose credentials were checked, not which branch", () => {
+  const reader = { gitRepository: "flux-system/flux-system", url: "ssh://git@github.com/acme/fleet.git", branch: "main" };
+  // Flux reads without a key, and a GitRepository beside it holds the one that pushes.
+  const both = pushesWith({ ...reader, pushWith: "flux-system/fleet-push", secret: "flux-system/fleet-push-auth", state: "ok" });
+  assert.match(both, /Flux deploys from GitRepository flux-system\/flux-system, which has no credentials/);
+  assert.match(both, /pushed with GitRepository flux-system\/fleet-push \(secret flux-system\/fleet-push-auth\)/);
+  // One GitRepository for both, with a secret or with none.
+  assert.match(pushesWith({ ...reader, secret: "flux-system/flux-system", state: "denied" }), /pushed with its credentials \(secret flux-system\/flux-system\)/);
+  assert.match(pushesWith({ ...reader, state: "no-credentials" }), /pushed with its credentials \(no credentials\)/);
+  for (const text of [both, pushesWith(reader)]) assert.ok(!/branch/.test(text), text);
+
+  assert.deepEqual(SOURCE_STATES, {
+    ok: "can push",
+    "no-credentials": "no credentials",
+    denied: "read-only key",
+    refused: "last commit refused",
+    error: "check failed",
+  });
+
+  // The detail names the GitRepository pushed with, when it is another one.
+  const d = detailView(workload({ source: { ...workload().source, pushWith: "flux-system/fleet-push" } }));
+  assert.equal(d.source.pushWith, "flux-system/fleet-push");
+  assert.equal(detailView(workload()).source.pushWith, "");
 });

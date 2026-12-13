@@ -541,7 +541,8 @@ table.history td { vertical-align: top; overflow: visible; white-space: normal; 
 .sources .row { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
 .pill { border-radius: 999px; padding: 0.05rem 0.6rem; font-size: 0.78rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; }
 .pill.ok { background: var(--good-bg); color: var(--good-ink); }
-.pill.denied, .pill.error { background: var(--bad-bg); color: var(--bad); }
+.pill.denied, .pill.error, .pill.no-credentials, .pill.refused { background: var(--bad-bg); color: var(--bad); }
+.sources .how { font-size: 0.86rem; margin-top: 0.25rem; }
 .sources .msg { color: var(--muted); font-size: 0.86rem; margin-top: 0.2rem; word-break: break-word; }
 
 .allset { display: flex; align-items: center; gap: 1.2rem; background: var(--good-bg); color: var(--good-ink); border-radius: 3px; padding: 1rem 1.4rem; margin-bottom: 1.2rem; }

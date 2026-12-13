@@ -218,3 +218,13 @@ Built from the three layers; each is one commit.
 - **GIT-17** *Push check.* Whether a repository's credentials may push is
   determined without pushing anything, by opening the receiving side of the
   transport. A refusal is reported as "cannot push" with the server's reason.
+  The check is of credentials only: a rule on the branch shows at the first
+  push (GIT-19).
+- **GIT-19** *Refused by a branch rule.* A push that the Git host turns
+  down for the branch after accepting the credentials (a protected branch,
+  a ruleset, a declining hook) is told apart from every other failure. It
+  is not retried. Its message carries what the host said, in the host's own
+  words, names the branch, and says what to do: image automation commits
+  straight to the branch Flux deploys from, so the rule is to be removed for
+  that branch or the pushing key exempted from it. A push that failed
+  because the branch moved is not such a refusal and is retried (GIT-3).

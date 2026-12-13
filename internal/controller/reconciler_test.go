@@ -843,6 +843,76 @@ func TestFetchAfterAutomationPush(t *testing.T) {
 	})
 }
 
+// Spec: DSC-15 FLX-10 CTL-11 CTL-15 — commits are pushed with the
+// GitRepository that has credentials, and the one the workloads are applied
+// from is the one asked to fetch them.
+func TestPushWithAnotherGitRepository(t *testing.T) {
+	const file = "apps/podinfo.yaml"
+	ctx := context.Background()
+	pushKey := types.NamespacedName{Namespace: fluxtest.GitRepositoryKey.Namespace, Name: "fleet-push"}
+	requestedAt := func(e *env, key types.NamespacedName) string {
+		t.Helper()
+		var gr sourcev1.GitRepository
+		if err := e.c.Get(ctx, key, &gr); err != nil {
+			t.Fatal(err)
+		}
+		return gr.Annotations["reconcile.fluxcd.io/requestedAt"]
+	}
+
+	e := newEnv(t, map[string]string{file: manifest("podinfo", podinfoImage, automated)}, fluxtest.Secret("fleet-push-auth", nil))
+	push := fluxtest.GitRepository(e.remote.URL(), e.remote.SHA())
+	push.Name = pushKey.Name
+	push.Spec.SecretRef = &meta.LocalObjectReference{Name: "fleet-push-auth"}
+	if err := e.c.Create(ctx, push); err != nil {
+		t.Fatal(err)
+	}
+
+	e.reconcile() // the marker is committed, with the other one's credentials
+	if !strings.Contains(e.remote.File(file), "$imagepolicy") {
+		t.Fatalf("no marker committed:\n%s", e.remote.File(file))
+	}
+	if requestedAt(e, fluxtest.GitRepositoryKey) == "" || requestedAt(e, pushKey) != "" {
+		t.Fatalf("after flux-retro's commit: reader asked %q, pusher asked %q", requestedAt(e, fluxtest.GitRepositoryKey), requestedAt(e, pushKey))
+	}
+	e.sync(file)
+
+	autos := e.automations()
+	if len(autos) != 1 {
+		t.Fatalf("automations = %d", len(autos))
+	}
+	a := autos[0]
+	if a.Name != flux.AutomationName(fluxtest.GitRepositoryKey) || a.Spec.SourceRef.Name != pushKey.Name ||
+		a.Annotations[e.r.Builder.AppliedFromKey()] != fluxtest.GitRepositoryKey.String() {
+		t.Fatalf("automation %s: sourceRef %+v, annotations %v", a.Name, a.Spec.SourceRef, a.Annotations)
+	}
+
+	// image-automation-controller pushes: the reader is asked to fetch.
+	before := requestedAt(e, fluxtest.GitRepositoryKey)
+	e.remote.Push("flux-retro: update images", map[string]string{
+		file: regexp.MustCompile(`podinfo:[0-9.]+`).ReplaceAllString(e.remote.File(file), "podinfo:6.7.1"),
+	})
+	a.Status.LastPushCommit = e.remote.SHA()
+	a.Status.LastPushTime = &metav1.Time{Time: time.Now()}
+	if err := e.c.Update(ctx, &a); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile()
+	if got := requestedAt(e, fluxtest.GitRepositoryKey); got == before || requestedAt(e, pushKey) != "" {
+		t.Fatalf("after the automation's push: reader %q -> %q, pusher asked %q", before, got, requestedAt(e, pushKey))
+	}
+
+	// The pusher goes away: the automation goes back to the reader.
+	if err := e.c.Delete(ctx, push); err != nil {
+		t.Fatal(err)
+	}
+	e.sync(file)
+	e.reconcile()
+	autos = e.automations()
+	if len(autos) != 1 || autos[0].Spec.SourceRef.Name != fluxtest.GitRepositoryKey.Name || autos[0].Annotations[e.r.Builder.AppliedFromKey()] != "" {
+		t.Fatalf("automations = %+v", autos)
+	}
+}
+
 // Spec: CTL-1 CTL-15 — a status-only update of an automation wakes the
 // controller only when it reports a new push.
 func TestAutomationPushedTrigger(t *testing.T) {

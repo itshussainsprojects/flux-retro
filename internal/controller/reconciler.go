@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -355,7 +356,19 @@ func (r *Reconciler) applyObjects(ctx context.Context, p *pass) error {
 		upd.Spec.SecretRef = want.Spec.SecretRef
 		upd.Spec.ServiceAccountName = want.Spec.ServiceAccountName
 		upd.Spec.ExclusionList = want.Spec.ExclusionList
-		if !equality.Semantic.DeepEqual(have.Spec, upd.Spec) {
+		key := r.Builder.AppliedFromKey()
+		from := want.Annotations[key]
+		if from != upd.Annotations[key] {
+			if from == "" {
+				delete(upd.Annotations, key)
+			} else {
+				if upd.Annotations == nil {
+					upd.Annotations = map[string]string{}
+				}
+				upd.Annotations[key] = from
+			}
+		}
+		if !equality.Semantic.DeepEqual(have.Spec, upd.Spec) || have.Annotations[key] != from {
 			if err := r.Client.Update(ctx, upd); err != nil {
 				return err
 			}
@@ -587,6 +600,11 @@ func (r *Reconciler) followPushes(ctx context.Context, p *pass) {
 		if repo.Namespace == "" {
 			repo.Namespace = auto.Namespace
 		}
+		// Pushed with one GitRepository, applied from another (DSC-15): the
+		// one the Kustomizations read is the one that has to fetch.
+		if ns, name, ok := strings.Cut(auto.Annotations[r.Builder.AppliedFromKey()], "/"); ok && ns != "" && name != "" {
+			repo = types.NamespacedName{Namespace: ns, Name: name}
+		}
 		var gr sourcev1.GitRepository
 		if err := r.Client.Get(ctx, repo, &gr); err != nil {
 			log.FromContext(ctx).Info("could not read the GitRepository an automation pushed to", "automation", key.String(), "error", err.Error())
@@ -662,7 +680,19 @@ func (r *Reconciler) applyAutomations(ctx context.Context, p *pass, workloads []
 		} else {
 			upd.Spec.Update.Strategy = want.Spec.Update.Strategy
 		}
-		if !equality.Semantic.DeepEqual(have.Spec, upd.Spec) {
+		key := r.Builder.AppliedFromKey()
+		from := want.Annotations[key]
+		if from != upd.Annotations[key] {
+			if from == "" {
+				delete(upd.Annotations, key)
+			} else {
+				if upd.Annotations == nil {
+					upd.Annotations = map[string]string{}
+				}
+				upd.Annotations[key] = from
+			}
+		}
+		if !equality.Semantic.DeepEqual(have.Spec, upd.Spec) || have.Annotations[key] != from {
 			if err := r.Client.Update(ctx, upd); err != nil {
 				return err
 			}

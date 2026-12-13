@@ -349,6 +349,7 @@ func main() {
 	uiDir := flag.String("ui-dir", "", "serve the UI from this directory instead of the embedded copy (edit and reload)")
 	setup := flag.String("setup", "ready", "pretend the cluster is at this stage of setup: "+strings.Join(stages, ", "))
 	advance := flag.Duration("setup-advance", 0, "move to the next setup stage this often, as if someone followed the guide (0: stay)")
+	branchRule := flag.Bool("branch-rule", false, "pretend the branch takes pull requests only: every commit is refused by the Git host")
 	lanHosts := flag.String("lan-hosts", "", "run in LAN mode (--lan-mode of the real binary), answering for these comma-separated host names")
 	flag.Parse()
 	var authn auth.Authenticator = auth.NewNoAuth(*user)
@@ -389,8 +390,15 @@ func main() {
 	remote := gittest.New(t, fleet)
 	sha := remote.SHA()
 
+	// Flux reads without credentials, and a GitRepository beside the one it
+	// deploys from holds the key that pushes (DSC-15).
+	push := fluxtest.GitRepository(remote.URL(), sha)
+	push.Name = fluxtest.GitRepositoryKey.Name + "-push"
+	push.Spec.SecretRef = &meta.LocalObjectReference{Name: push.Name + "-auth"}
 	objs := []client.Object{
 		fluxtest.GitRepository(remote.URL(), sha),
+		push,
+		fluxtest.Secret(push.Name+"-auth", nil),
 		fluxtest.Kustomization("./apps", sha),
 	}
 	for _, m := range manifests(fleet) {
@@ -423,6 +431,11 @@ func main() {
 	ann := annotations.Config{Prefix: prefix}
 	bot := gitops.Identity{Name: "flux-retro", Email: "flux-retro@users.noreply.example.com"}
 	writer := &gitops.Writer{Repos: &gitops.Repos{WorkDir: filepath.Join(dir, "work"), Bot: bot}, Annotations: ann}
+	if *branchRule {
+		// Only flux-retro's commits are refused, so that the pretend Flux,
+		// which commits to the same repository to play its part, keeps going.
+		remote.ProtectFrom(bot.Email, "GH013: Repository rule violations found for refs/heads/main.", "- Changes must be made through a pull request.")
+	}
 	store := &status.Store{}
 	cfg := controller.Config{}
 	rec := &controller.Reconciler{

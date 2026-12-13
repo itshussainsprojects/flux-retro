@@ -65,6 +65,9 @@ type Server struct {
 	pending map[types.NamespacedName]pendingChange
 	logs    map[gitops.RepoRef]cachedLog
 	pushes  map[gitops.RepoRef]cachedPush
+	// refused remembers, per branch, the last push a branch rule turned
+	// down, until a push goes through (WEB-23).
+	refused map[gitops.RepoRef]refusedPush
 	now     func() time.Time
 }
 
@@ -557,14 +560,23 @@ func (s *Server) run(r *http.Request, u auth.User, changes ...change) (int, any,
 	var commits []made
 	changed := false
 	for _, ch := range changes {
+		src := ch.items[0].sub.src
 		out, err := s.Writer.ApplyAll(ctx, ch.steps(), ch.commit(&author))
+		var refused *gitops.RefusedError
+		if errors.As(err, &refused) {
+			s.rememberRefusal(src.RepoRef(), refused)
+			msg := err.Error()
+			return 0, nil, fail(http.StatusConflict, "PushRefused", "%s%s.", strings.ToUpper(msg[:1]), msg[1:])
+		}
 		if err != nil {
 			return 0, nil, fail(http.StatusBadGateway, "GitError", "%v", err)
 		}
 		if len(out.Problems) > 0 {
 			return 0, nil, refusal(out.Problems)
 		}
-		src := ch.items[0].sub.src
+		if out.Changed {
+			s.rememberRefusal(src.RepoRef(), nil)
+		}
 		commits = append(commits, made{Commit: out.Head, Changed: out.Changed, Repository: gitops.Redact(src.URL), Branch: src.Branch})
 		if !out.Changed {
 			continue

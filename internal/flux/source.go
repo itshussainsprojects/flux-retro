@@ -6,6 +6,7 @@ package flux
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -53,11 +54,15 @@ type Source struct {
 	// is then what Git declares, and what the Kustomization applies (DSC-2).
 	HelmRelease   types.NamespacedName
 	Kustomization types.NamespacedName
-	GitRepository types.NamespacedName
-	URL           string
-	Branch        string
-	SecretName    string
-	Locate        locate.Source
+	// GitRepository is what the Kustomization applies from. PushRepository
+	// is set when another GitRepository is pushed with instead (DSC-15); URL
+	// and SecretName are then that one's.
+	GitRepository  types.NamespacedName
+	PushRepository types.NamespacedName
+	URL            string
+	Branch         string
+	SecretName     string
+	Locate         locate.Source
 
 	Revision string // GitRepository artifact revision
 	SHA      string
@@ -68,6 +73,15 @@ type Source struct {
 
 // Writable reports whether the workload can be written back to Git.
 func (s Source) Writable() bool { return s.Reason == "" }
+
+// Pusher is the GitRepository whose URL and credentials commits are pushed
+// with: the one the workload is applied from, unless DSC-15 found another.
+func (s Source) Pusher() types.NamespacedName {
+	if s.PushRepository.Name != "" {
+		return s.PushRepository
+	}
+	return s.GitRepository
+}
 
 // RepoRef is the branch flux-retro commits to.
 func (s Source) RepoRef() gitops.RepoRef { return gitops.RepoRef{URL: s.URL, Branch: s.Branch} }
@@ -216,6 +230,16 @@ func trace(ctx context.Context, c client.Reader, s Source, labels map[string]str
 		return refuse(s, ReasonUnsupportedRef, "GitRepository tracks %s, not a branch, so there is nothing to push to", what), nil
 	}
 	s.Branch = branch
+	if s.SecretName == "" {
+		push, err := pushSibling(ctx, c, &gr, branch)
+		if err != nil {
+			return s, err
+		}
+		if push != nil {
+			s.PushRepository = client.ObjectKeyFromObject(push)
+			s.URL, s.SecretName = push.Spec.URL, push.Spec.SecretRef.Name
+		}
+	}
 
 	if a := gr.Status.Artifact; a != nil {
 		s.Revision = a.Revision
@@ -223,6 +247,63 @@ func trace(ctx context.Context, c client.Reader, s Source, labels map[string]str
 		s.InSync = a.Revision != "" && ks.Status.LastAppliedRevision == a.Revision && settled
 	}
 	return s, nil
+}
+
+// pushSibling finds the GitRepository to push with when the one a workload is
+// applied from has no credentials (DSC-15): one beside it, in the same
+// namespace, that follows the same repository and branch and does have
+// some. Flux reads with the one and image automation pushes with the other,
+// which is how a cluster keeps its reading side without a key. The first by
+// name is taken; nil means there is none.
+func pushSibling(ctx context.Context, c client.Reader, reader *sourcev1.GitRepository, branch string) (*sourcev1.GitRepository, error) {
+	var list sourcev1.GitRepositoryList
+	if err := c.List(ctx, &list, client.InNamespace(reader.Namespace)); err != nil {
+		return nil, err
+	}
+	var found *sourcev1.GitRepository
+	for i := range list.Items {
+		gr := &list.Items[i]
+		if gr.Name == reader.Name || gr.Spec.SecretRef == nil || gr.Spec.SecretRef.Name == "" {
+			continue
+		}
+		if p := gr.Spec.Provider; p != "" && p != "generic" {
+			continue
+		}
+		if b, _ := TrackedBranch(gr.Spec.Reference); b != branch {
+			continue
+		}
+		if !SameRepository(gr.Spec.URL, reader.Spec.URL) {
+			continue
+		}
+		if found == nil || gr.Name < found.Name {
+			found = gr
+		}
+	}
+	return found, nil
+}
+
+// SameRepository reports whether two URLs name one repository on one host,
+// whatever the transport: `https://github.com/acme/fleet` and
+// `ssh://git@github.com/acme/fleet.git` do. The user, the port and a
+// trailing `.git` are not part of the name.
+func SameRepository(a, b string) bool {
+	name := func(raw string) (string, bool) {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", false
+		}
+		path := strings.TrimSuffix(strings.Trim(u.Path, "/"), ".git")
+		if path == "" {
+			return "", false
+		}
+		return strings.ToLower(u.Hostname()) + "/" + path, true
+	}
+	na, ok := name(a)
+	if !ok {
+		return false
+	}
+	nb, ok := name(b)
+	return ok && na == nb
 }
 
 // TrackedBranch is the branch a GitRepository's reference follows (DSC-4),
@@ -261,14 +342,14 @@ func RevisionSHA(revision string) string {
 	return revision
 }
 
-// LoadCredentials reads the GitRepository's secret. Pass an uncached reader:
+// LoadCredentials reads the secret of the GitRepository that is pushed with. Pass an uncached reader:
 // credentials are fetched at the moment of use and never kept (DSC-6).
 func LoadCredentials(ctx context.Context, c client.Reader, s Source) (gitops.Credentials, error) {
 	if s.SecretName == "" {
 		return gitops.Credentials{}, nil
 	}
 	var secret corev1.Secret
-	key := types.NamespacedName{Namespace: s.GitRepository.Namespace, Name: s.SecretName}
+	key := types.NamespacedName{Namespace: s.Pusher().Namespace, Name: s.SecretName}
 	if err := c.Get(ctx, key, &secret); err != nil {
 		return gitops.Credentials{}, fmt.Errorf("cannot read Git credentials %s: %w", key, err)
 	}
