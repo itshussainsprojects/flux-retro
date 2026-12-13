@@ -10,36 +10,63 @@
 </head>
 <body>
   <header class="top">
-    <div class="brand">
-      <img src="/static/icon.svg" alt="" width="26" height="26">
+    <a class="brand" href="#/deploy">
+      <img src="/static/icon.svg" alt="" width="24" height="24">
       <span class="wordmark">flux-retro</span>
-      <span class="tagline">image automation, the way you remember it</span>
-    </div>
+    </a>
+    <nav id="nav" class="nav" aria-label="Views">
+      <a href="#/deploy" data-view="deploy">Deploy</a>
+      <a href="#/history" data-view="history">History</a>
+      <a href="#/setup" data-view="setup">Setup<span id="setup-badge" class="nav-badge" hidden></span></a>
+    </nav>
     <div class="who">
-      <span id="refreshed" class="muted" title="The list refreshes on its own"></span>
+      <span id="refreshed" class="refreshed" title="This page refreshes on its own"></span>
       <span id="user" class="user"></span>
-      <button id="logout" class="link" type="button" hidden>Sign out</button>
+      <button id="logout" class="toplink" type="button" hidden>Sign out</button>
     </div>
   </header>
 
-  <div class="toolbar">
-    <input id="filter" type="search" placeholder="Filter by namespace, workload, container or image" aria-label="Filter workloads" autocomplete="off" spellcheck="false">
-    <div id="kinds" class="chips" role="group" aria-label="Filter by status"></div>
-  </div>
-
   <div id="banner" class="banner" role="alert" hidden></div>
 
-  <main id="list" aria-live="polite">
-    <p class="empty">Loading workloads…</p>
+  <main>
+    <section id="view-deploy" class="view" aria-label="Deploy" hidden>
+      <div id="cta"></div>
+      <div id="tiles" class="tiles" role="group" aria-label="Summary"></div>
+      <div class="toolbar">
+        <label class="search">
+          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#search"></use></svg>
+          <input id="filter" type="search" placeholder="search" aria-label="Search workloads" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="filters">
+          <span>Filters</span>
+          <select id="kind" aria-label="Filter by state"></select>
+        </label>
+        <button id="release-all" type="button" class="primary" disabled>Update all…</button>
+        <span id="shown" class="shown"></span>
+      </div>
+      <div id="list" aria-live="polite"><p class="empty">Loading workloads…</p></div>
+    </section>
+
+    <section id="view-history" class="view" aria-label="History" hidden>
+      <div id="history"><p class="empty">Loading history…</p></div>
+    </section>
+
+    <section id="view-setup" class="view" aria-label="Setup" hidden>
+      <div id="setup"><p class="empty">Checking the cluster…</p></div>
+    </section>
   </main>
+
+  <aside id="detail" class="drawer" aria-label="Workload" hidden></aside>
 
   <dialog id="dialog" aria-labelledby="dialog-title">
     <form id="dialog-form" method="dialog" novalidate>
       <h2 id="dialog-title"></h2>
       <div id="dialog-body"></div>
+      <div id="dialog-plan" class="plan" hidden></div>
       <div id="dialog-error" class="dialog-error" role="alert" hidden></div>
       <div class="dialog-actions">
         <button id="dialog-cancel" type="button" class="ghost">Cancel</button>
+        <button id="dialog-back" type="button" class="ghost" hidden>Back</button>
         <button id="dialog-confirm" type="submit" class="primary"></button>
       </div>
     </form>

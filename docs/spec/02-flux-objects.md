@@ -79,6 +79,10 @@ All generated objects live in the workload's namespace, carry the label
   author, and `--automation-interval`.
 - **FLX-11** Its `spec.policySelector` matches only flux-retro's managed
   policies, so it never acts on markers that reference hand-written policies.
+- **FLX-15** Its commit message has the subject `flux-retro: update images`
+  and one body line per change of the form
+  `- <namespace>:<policy>: <old> -> <new>`, so a release can be attributed to
+  a workload from the Git log alone (WEB-14).
 
 ### Markers
 

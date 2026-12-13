@@ -154,10 +154,16 @@ func (b Builder) ImagePolicy(d *appsv1.Deployment, container, repository string,
 	return ip
 }
 
-const commitTemplate = `flux-retro: update images
+// AutomationSubject is the subject line of the commits Flux's
+// image-automation-controller makes on flux-retro's behalf (FLX-15).
+const AutomationSubject = "flux-retro: update images"
+
+// commitTemplate names the setter of every change, which is how a commit is
+// traced back to a workload: the setter is "<namespace>:<policy>".
+const commitTemplate = AutomationSubject + `
 
 {{ range $_, $change := .Changed.Changes -}}
-- {{ $change.OldValue }} -> {{ $change.NewValue }}
+- {{ $change.Setter }}: {{ $change.OldValue }} -> {{ $change.NewValue }}
 {{ end -}}
 `
 

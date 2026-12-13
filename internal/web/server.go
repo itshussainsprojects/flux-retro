@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,9 +49,38 @@ type Server struct {
 	UI          fs.FS
 	Log         logr.Logger
 
+	// APIs reports which Flux kinds the cluster serves. nil means all of them.
+	APIs func(ctx context.Context) APIs
+	// ControllerRunning is false in setup mode (CTL-13). nil means running.
+	ControllerRunning func() bool
+	// FluxInstances lists the flux-operator instances, to tailor setup
+	// instructions. nil means none.
+	FluxInstances func(ctx context.Context) []FluxInstance
+	// CanPush overrides the push check (GIT-17); nil uses gitops.CanPush.
+	CanPush func(ctx context.Context, url string, creds gitops.Credentials) gitops.PushCheck
+
 	mu      sync.Mutex
 	pending map[types.NamespacedName]pendingChange
+	logs    map[gitops.RepoRef]cachedLog
+	pushes  map[gitops.RepoRef]cachedPush
 	now     func() time.Time
+}
+
+// APIs is which of the kinds flux-retro needs the API server serves.
+type APIs = flux.APIs
+
+// AllAPIs is a cluster with everything installed.
+var AllAPIs = APIs{Flux: true, Images: true}
+
+func (s *Server) apis(ctx context.Context) APIs {
+	if s.APIs == nil {
+		return AllAPIs
+	}
+	return s.APIs(ctx)
+}
+
+func (s *Server) controllerRunning() bool {
+	return s.ControllerRunning == nil || s.ControllerRunning()
 }
 
 type pendingChange struct {
@@ -86,6 +116,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PUT /api/v1/workloads/{namespace}/{name}/automation", s.api(true, s.setAutomation))
 	mux.Handle("DELETE /api/v1/workloads/{namespace}/{name}/automation", s.api(true, s.untrack))
 	mux.Handle("POST /api/v1/workloads/{namespace}/{name}/image", s.api(true, s.setImage))
+	mux.Handle("PUT /api/v1/workloads/{namespace}/{name}/lock", s.api(true, s.setLock))
+	mux.Handle("POST /api/v1/releases", s.api(true, s.release))
+	mux.Handle("GET /api/v1/history", s.api(false, s.history))
+	mux.Handle("GET /api/v1/setup", s.api(false, s.setup))
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, fail(http.StatusNotFound, "NotFound", "no such endpoint"))
 	})
@@ -174,8 +208,22 @@ func decode(r *http.Request, v any) *apiError {
 	return nil
 }
 
-func (s *Server) inventory() *Inventory {
-	return &Inventory{Reader: s.Reader, Annotations: s.Annotations, Watches: s.Watches, Status: s.Status}
+func (s *Server) inventory(ctx context.Context) *Inventory {
+	return &Inventory{Reader: s.Reader, Annotations: s.Annotations, Watches: s.Watches, Status: s.Status, APIs: s.apis(ctx)}
+}
+
+// visible lists the workloads a user may see, with what they may do.
+func (s *Server) visible(ctx context.Context, u auth.User) ([]Workload, error) {
+	list, err := s.inventory(ctx).List(ctx, func(ns string) bool { return s.Authz.CanView(ctx, u, ns) })
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		w := &list[i]
+		w.CanWrite = s.Authz.CanWrite(ctx, u, w.Namespace, w.Name)
+		w.Pending = s.pendingFor(*w)
+	}
+	return list, nil
 }
 
 func (s *Server) clock() time.Time {
@@ -201,14 +249,9 @@ func (s *Server) me(r *http.Request, u auth.User) (int, any, *apiError) {
 
 func (s *Server) listWorkloads(r *http.Request, u auth.User) (int, any, *apiError) {
 	ctx := r.Context()
-	list, err := s.inventory().List(ctx, func(ns string) bool { return s.Authz.CanView(ctx, u, ns) })
+	list, err := s.visible(ctx, u)
 	if err != nil {
 		return 0, nil, fail(http.StatusInternalServerError, "Internal", "cannot list workloads: %v", err)
-	}
-	for i := range list {
-		w := &list[i]
-		w.CanWrite = s.Authz.CanWrite(ctx, u, w.Namespace, w.Name)
-		w.Pending = s.pendingFor(*w)
 	}
 	if list == nil {
 		list = []Workload{}
@@ -258,8 +301,10 @@ type subject struct {
 // AUTHZ-2). Workloads the caller cannot see are indistinguishable from ones
 // that do not exist.
 func (s *Server) resolve(r *http.Request, u auth.User) (*subject, *apiError) {
-	ctx := r.Context()
-	key := types.NamespacedName{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}
+	return s.lookup(r.Context(), u, types.NamespacedName{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")})
+}
+
+func (s *Server) lookup(ctx context.Context, u auth.User, key types.NamespacedName) (*subject, *apiError) {
 	notFound := fail(http.StatusNotFound, "NotFound", "no Deployment %s", key)
 
 	if (s.Watches != nil && !s.Watches(key.Namespace)) || !s.Authz.CanView(ctx, u, key.Namespace) {
@@ -274,6 +319,9 @@ func (s *Server) resolve(r *http.Request, u auth.User) (*subject, *apiError) {
 	}
 	if !s.Authz.CanWrite(ctx, u, key.Namespace, key.Name) {
 		return nil, fail(http.StatusForbidden, "Forbidden", "you may not change Deployment %s (needs permission to patch it)", key)
+	}
+	if apis := s.apis(ctx); !apis.Flux || !apis.Images {
+		return nil, fail(http.StatusConflict, "SetupIncomplete", "Flux's image controllers are not installed yet; see Setup")
 	}
 	src, err := flux.Discover(ctx, s.Reader, &d)
 	if err != nil {
@@ -301,9 +349,64 @@ func (s *Server) resolve(r *http.Request, u auth.User) (*subject, *apiError) {
 	return sub, nil
 }
 
-// commit applies an edit as the user and maps the outcome to a response
-// (WEB-8, WEB-9).
-func (s *Server) commit(r *http.Request, u auth.User, sub *subject, edit gitops.Edit, subject, action string, done func(Workload) bool) (int, any, *apiError) {
+// change is one commit to make: the edits of one or more workloads that are
+// declared in the same repository and branch.
+type change struct {
+	subject string
+	body    []string
+	action  string
+	items   []changeItem
+}
+
+type changeItem struct {
+	sub  *subject
+	edit gitops.Edit
+	done func(Workload) bool
+}
+
+func (c change) steps() []gitops.Step {
+	steps := make([]gitops.Step, len(c.items))
+	for i, it := range c.items {
+		steps[i] = gitops.Step{Target: it.sub.target, Edit: it.edit}
+	}
+	return steps
+}
+
+func (c change) commit(author *gitops.Identity) gitops.Commit {
+	body := append([]string{}, c.body...)
+	named := map[string]bool{}
+	for _, it := range c.items {
+		line := fmt.Sprintf("Workload: Deployment %s/%s", it.sub.d.Namespace, it.sub.d.Name)
+		if !named[line] {
+			named[line] = true
+			body = append(body, line)
+		}
+	}
+	return gitops.Commit{Subject: c.subject, Body: body, Author: author}
+}
+
+// Plan is what a write would do (WEB-12).
+type Plan struct {
+	Repository string            `json:"repository"`
+	Branch     string            `json:"branch"`
+	Subject    string            `json:"subject"`
+	Message    string            `json:"message"`
+	Author     gitops.Identity   `json:"author"`
+	Head       string            `json:"head"`
+	Changed    bool              `json:"changed"`
+	Workloads  []string          `json:"workloads"`
+	Files      []gitops.FileDiff `json:"files"`
+}
+
+func refusal(problems []gitops.Problem) *apiError {
+	e := fail(http.StatusUnprocessableEntity, problems[0].Reason, "%s", problems[0].Message)
+	e.Reasons = problems
+	return e
+}
+
+// run plans or carries out changes as the user and maps the outcome to a
+// response (WEB-8, WEB-9, WEB-12).
+func (s *Server) run(r *http.Request, u auth.User, changes ...change) (int, any, *apiError) {
 	author := gitops.Identity{Name: u.Name, Email: u.Email}
 	if author.Name == "" {
 		author.Name = u.Username
@@ -311,35 +414,87 @@ func (s *Server) commit(r *http.Request, u auth.User, sub *subject, edit gitops.
 	if author.Email == "" {
 		author.Email = u.Username
 	}
+	dryRun := r.URL.Query().Get("dryRun") == "true"
 	// A Git operation should finish even if the browser goes away, but not
 	// hang forever.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), gitTimeout)
 	defer cancel()
 
-	out, err := s.Writer.Apply(ctx, sub.target, edit, gitops.Commit{
-		Subject: subject,
-		Body:    []string{fmt.Sprintf("Workload: Deployment %s/%s", sub.d.Namespace, sub.d.Name)},
-		Author:  &author,
-	})
-	if err != nil {
-		return 0, nil, fail(http.StatusBadGateway, "GitError", "%v", err)
+	// Several commits are planned before any is made, so a refusal for one
+	// repository stops them all (WEB-13).
+	if dryRun || len(changes) > 1 {
+		plans := make([]Plan, 0, len(changes))
+		changed := false
+		for _, ch := range changes {
+			out, err := s.Writer.CheckAll(ctx, ch.steps(), "")
+			if err != nil {
+				return 0, nil, fail(http.StatusBadGateway, "GitError", "%v", err)
+			}
+			if len(out.Problems) > 0 {
+				return 0, nil, refusal(out.Problems)
+			}
+			commit := ch.commit(&author)
+			src := ch.items[0].sub.src
+			plan := Plan{
+				Repository: gitops.Redact(src.URL), Branch: src.Branch,
+				Subject: "flux-retro: " + commit.Subject, Message: commit.Message(), Author: author,
+				Head: out.Head, Changed: out.Changed, Files: out.Files,
+			}
+			if plan.Files == nil {
+				plan.Files = []gitops.FileDiff{}
+			}
+			for _, it := range ch.items {
+				plan.Workloads = append(plan.Workloads, it.sub.d.Namespace+"/"+it.sub.d.Name)
+			}
+			plans = append(plans, plan)
+			changed = changed || out.Changed
+		}
+		if dryRun {
+			return http.StatusOK, map[string]any{"dryRun": true, "changed": changed, "plans": plans}, nil
+		}
 	}
-	if len(out.Problems) > 0 {
-		e := fail(http.StatusUnprocessableEntity, out.Problems[0].Reason, "%s", out.Problems[0].Message)
-		e.Reasons = out.Problems
-		return 0, nil, e
+
+	type made struct {
+		Commit     string `json:"commit"`
+		Changed    bool   `json:"changed"`
+		Repository string `json:"repository"`
+		Branch     string `json:"branch"`
 	}
-	body := map[string]any{"commit": out.Head, "changed": out.Changed}
-	if !out.Changed {
+	var commits []made
+	changed := false
+	for _, ch := range changes {
+		out, err := s.Writer.ApplyAll(ctx, ch.steps(), ch.commit(&author))
+		if err != nil {
+			return 0, nil, fail(http.StatusBadGateway, "GitError", "%v", err)
+		}
+		if len(out.Problems) > 0 {
+			return 0, nil, refusal(out.Problems)
+		}
+		src := ch.items[0].sub.src
+		commits = append(commits, made{Commit: out.Head, Changed: out.Changed, Repository: gitops.Redact(src.URL), Branch: src.Branch})
+		if !out.Changed {
+			continue
+		}
+		changed = true
+		for _, it := range ch.items {
+			key := client.ObjectKeyFromObject(it.sub.d)
+			s.setPending(key, ch.action, out.Head, it.done)
+			s.Log.Info("committed", "workload", key.String(), "action", ch.action, "commit", out.Head, "user", u.Username)
+		}
+		s.forgetLog(src.RepoRef())
+		if err := flux.RequestReconcile(ctx, s.Client, src.GitRepository); err != nil {
+			s.Log.Info("could not request a GitRepository reconcile", "error", err.Error())
+		}
+	}
+	body := map[string]any{"commit": commits[0].Commit, "changed": changed, "commits": commits}
+	if !changed {
 		return http.StatusOK, body, nil
 	}
-	key := client.ObjectKeyFromObject(sub.d)
-	s.setPending(key, action, out.Head, done)
-	if err := flux.RequestReconcile(ctx, s.Client, sub.src.GitRepository); err != nil {
-		s.Log.Info("could not request a GitRepository reconcile", "error", err.Error())
-	}
-	s.Log.Info("committed", "workload", key.String(), "action", action, "commit", out.Head, "user", u.Username)
 	return http.StatusAccepted, body, nil
+}
+
+func one(sub *subject, edit gitops.Edit, subject, action string, done func(Workload) bool) change {
+	return change{subject: subject, action: action, items: []changeItem{{sub: sub, edit: edit, done: done}}}
 }
 
 type automationRequest struct {
@@ -362,35 +517,15 @@ func (s *Server) setAutomation(r *http.Request, u auth.User) (int, any, *apiErro
 
 	// Work out what the annotations will be, and refuse a result that the
 	// controller would then reject.
-	change := s.Annotations.Render(*req.Automated, req.Policy)
-	result := map[string]string{}
-	for k, v := range sub.d.Annotations {
-		result[k] = v
-	}
-	for _, k := range change.Remove {
-		delete(result, k)
-	}
-	for k, v := range change.Set {
-		result[k] = v
-	}
-	intent, err := s.Annotations.Parse(result)
-	var selected []string
-	if err == nil {
-		selected, err = intent.Select(sub.names.regular, sub.names.init)
-	}
+	ann := s.Annotations.Render(*req.Automated, req.Policy)
+	intent, selected, err := s.after(sub, ann)
 	if err != nil {
 		return 0, nil, fail(http.StatusBadRequest, "InvalidAnnotations", "%v", err)
 	}
 
-	edit := gitops.Edit{Annotations: &change, LiveImages: map[string]string{}}
-	for _, c := range selected {
-		edit.Markers = append(edit.Markers, gitops.MarkerChange{
-			Container: c, Policy: flux.ImagePolicyName(sub.d.Name, c), Present: *req.Automated,
-		})
-		if *req.Automated {
-			edit.LiveImages[c] = sub.images[c]
-		}
-	}
+	// A locked workload keeps its annotation but gets no marker (CTL-12).
+	edit := gitops.Edit{Annotations: &ann, LiveImages: map[string]string{}}
+	s.markers(&edit, sub, selected, *req.Automated && !intent.Locked)
 
 	verb, action := "track", "track"
 	if *req.Automated {
@@ -399,13 +534,55 @@ func (s *Server) setAutomation(r *http.Request, u auth.User) (int, any, *apiErro
 		verb, action = "stop automating", "deautomate"
 	}
 	want := *req.Automated
-	return s.commit(r, u, sub, edit, fmt.Sprintf("%s %s/%s", verb, sub.d.Namespace, sub.d.Name), action,
-		func(w Workload) bool { return w.Tracked && w.Automated == want })
+	return s.run(r, u, one(sub, edit, fmt.Sprintf("%s %s/%s", verb, sub.d.Namespace, sub.d.Name), action,
+		func(w Workload) bool { return w.Tracked && w.Automated == want }))
+}
+
+// after returns what the workload's annotations will ask for once ch is
+// applied, and the containers that will be selected.
+func (s *Server) after(sub *subject, ch annotations.Change) (annotations.Intent, []string, error) {
+	result := map[string]string{}
+	for k, v := range sub.d.Annotations {
+		result[k] = v
+	}
+	for _, k := range ch.Remove {
+		delete(result, k)
+	}
+	for k, v := range ch.Set {
+		result[k] = v
+	}
+	intent, err := s.Annotations.Parse(result)
+	if err != nil {
+		return intent, nil, err
+	}
+	selected, err := intent.Select(sub.names.regular, sub.names.init)
+	return intent, selected, err
+}
+
+// markers adds the marker changes for the selected containers to an edit.
+// Setting a marker is guarded by the live image (CTL-4).
+func (s *Server) markers(edit *gitops.Edit, sub *subject, selected []string, present bool) {
+	for _, c := range selected {
+		edit.Markers = append(edit.Markers, gitops.MarkerChange{
+			Container: c, Policy: flux.ImagePolicyName(sub.d.Name, c), Present: present,
+		})
+		if present {
+			if edit.LiveImages == nil {
+				edit.LiveImages = map[string]string{}
+			}
+			edit.LiveImages[c] = sub.images[c]
+		}
+	}
 }
 
 func wasAutomated(cfg annotations.Config, d *appsv1.Deployment) bool {
 	in, err := cfg.Parse(d.Annotations)
 	return err == nil && in.Automated
+}
+
+func isLocked(cfg annotations.Config, d *appsv1.Deployment) bool {
+	in, err := cfg.Parse(d.Annotations)
+	return err == nil && in.Locked
 }
 
 func (s *Server) untrack(r *http.Request, u auth.User) (int, any, *apiError) {
@@ -419,13 +596,95 @@ func (s *Server) untrack(r *http.Request, u auth.User) (int, any, *apiError) {
 			Container: c, Policy: flux.ImagePolicyName(sub.d.Name, c), Present: false,
 		})
 	}
-	return s.commit(r, u, sub, edit, fmt.Sprintf("untrack %s/%s", sub.d.Namespace, sub.d.Name), "untrack",
-		func(w Workload) bool { return !w.Tracked && w.Invalid == "" })
+	return s.run(r, u, one(sub, edit, fmt.Sprintf("untrack %s/%s", sub.d.Namespace, sub.d.Name), "untrack",
+		func(w Workload) bool { return !w.Tracked && w.Invalid == "" }))
+}
+
+type lockRequest struct {
+	Locked  *bool  `json:"locked"`
+	Message string `json:"message"`
+}
+
+const maxLockMessage = 200
+
+// setLock implements WEB-11.
+func (s *Server) setLock(r *http.Request, u auth.User) (int, any, *apiError) {
+	var req lockRequest
+	if e := decode(r, &req); e != nil {
+		return 0, nil, e
+	}
+	if req.Locked == nil {
+		return 0, nil, fail(http.StatusBadRequest, "BadRequest", `"locked" is required`)
+	}
+	msg := strings.TrimSpace(req.Message)
+	if len(msg) > maxLockMessage || strings.ContainsAny(msg, "\r\n") {
+		return 0, nil, fail(http.StatusBadRequest, "BadRequest", "the lock message must be one line of at most %d characters", maxLockMessage)
+	}
+	sub, e := s.resolve(r, u)
+	if e != nil {
+		return 0, nil, e
+	}
+	ann := s.Annotations.RenderLock(*req.Locked, u.Username, msg)
+	intent, selected, err := s.after(sub, ann)
+	if err != nil {
+		return 0, nil, fail(http.StatusBadRequest, "InvalidAnnotations", "%v", err)
+	}
+	edit := gitops.Edit{Annotations: &ann}
+	if intent.Automated {
+		s.markers(&edit, sub, selected, !*req.Locked)
+	}
+	verb := "unlock"
+	if *req.Locked {
+		verb = "lock"
+	}
+	want := *req.Locked
+	ch := one(sub, edit, fmt.Sprintf("%s %s/%s", verb, sub.d.Namespace, sub.d.Name), verb,
+		func(w Workload) bool { return w.Locked == want })
+	if msg != "" && *req.Locked {
+		ch.body = []string{"Reason: " + msg}
+	}
+	return s.run(r, u, ch)
 }
 
 type imageRequest struct {
 	Container string `json:"container"`
 	Tag       string `json:"tag"`
+}
+
+// tagChange validates a tag change for a workload (WEB-6, WEB-7).
+func (s *Server) tagChange(sub *subject, container, tag string) (changeItem, string, *apiError) {
+	name := sub.d.Namespace + "/" + sub.d.Name
+	if !imageref.ValidTag(tag) {
+		return changeItem{}, "", fail(http.StatusBadRequest, "InvalidTag", "%q is not a valid image tag", tag)
+	}
+	image, ok := sub.images[container]
+	if !ok {
+		return changeItem{}, "", fail(http.StatusBadRequest, "BadRequest", "Deployment %s has no container %q", name, container)
+	}
+	if isLocked(s.Annotations, sub.d) {
+		return changeItem{}, "", fail(http.StatusConflict, "Locked", "%s is locked. Unlock it first.", name)
+	}
+	if wasAutomated(s.Annotations, sub.d) {
+		return changeItem{}, "", fail(http.StatusConflict, "Automated",
+			"%s is automated; automation would immediately replace the tag. Turn automation off first.", name)
+	}
+	item := changeItem{
+		sub:  sub,
+		edit: gitops.Edit{Tag: &gitops.TagChange{Container: container, Tag: tag}},
+		done: func(w Workload) bool {
+			for _, c := range w.Containers {
+				if c.Name == container {
+					return c.Tag == tag
+				}
+			}
+			return true
+		},
+	}
+	old := imageref.Parse(image).Tag
+	if old == "" {
+		old = "(untagged)"
+	}
+	return item, fmt.Sprintf("Tag: %s %s %s -> %s", name, container, old, tag), nil
 }
 
 func (s *Server) setImage(r *http.Request, u auth.User) (int, any, *apiError) {
@@ -440,25 +699,84 @@ func (s *Server) setImage(r *http.Request, u auth.User) (int, any, *apiError) {
 	if e != nil {
 		return 0, nil, e
 	}
-	if _, ok := sub.images[req.Container]; !ok {
-		return 0, nil, fail(http.StatusBadRequest, "BadRequest", "Deployment %s/%s has no container %q", sub.d.Namespace, sub.d.Name, req.Container)
+	item, line, e := s.tagChange(sub, req.Container, req.Tag)
+	if e != nil {
+		return 0, nil, e
 	}
-	if wasAutomated(s.Annotations, sub.d) {
-		// WEB-6
-		return 0, nil, fail(http.StatusConflict, "Automated",
-			"%s/%s is automated; automation would immediately replace the tag. Turn automation off first.", sub.d.Namespace, sub.d.Name)
+	return s.run(r, u, change{
+		subject: fmt.Sprintf("update %s/%s %s to %s", sub.d.Namespace, sub.d.Name, req.Container, req.Tag),
+		body:    []string{line}, action: "update", items: []changeItem{item},
+	})
+}
+
+type releaseRequest struct {
+	Updates []struct {
+		Namespace string `json:"namespace"`
+		Name      string `json:"name"`
+		Container string `json:"container"`
+		Tag       string `json:"tag"`
+	} `json:"updates"`
+}
+
+const maxReleaseUpdates = 200
+
+// release implements WEB-13: several tag changes, one commit per repository
+// and branch.
+func (s *Server) release(r *http.Request, u auth.User) (int, any, *apiError) {
+	var req releaseRequest
+	if e := decode(r, &req); e != nil {
+		return 0, nil, e
 	}
-	edit := gitops.Edit{Tag: &gitops.TagChange{Container: req.Container, Tag: req.Tag}}
-	return s.commit(r, u, sub, edit,
-		fmt.Sprintf("update %s/%s %s to %s", sub.d.Namespace, sub.d.Name, req.Container, req.Tag), "update",
-		func(w Workload) bool {
-			for _, c := range w.Containers {
-				if c.Name == req.Container {
-					return c.Tag == req.Tag
-				}
+	if len(req.Updates) == 0 || len(req.Updates) > maxReleaseUpdates {
+		return 0, nil, fail(http.StatusBadRequest, "BadRequest", `"updates" must list between 1 and %d updates`, maxReleaseUpdates)
+	}
+	ctx := r.Context()
+	var order []gitops.RepoRef
+	byRepo := map[gitops.RepoRef]*change{}
+	seen := map[string]bool{}
+	subs := map[types.NamespacedName]*subject{}
+	for _, up := range req.Updates {
+		key := types.NamespacedName{Namespace: up.Namespace, Name: up.Name}
+		if id := key.String() + "/" + up.Container; seen[id] {
+			return 0, nil, fail(http.StatusBadRequest, "BadRequest", "%s container %s is listed twice", key, up.Container)
+		} else {
+			seen[id] = true
+		}
+		sub, ok := subs[key]
+		if !ok {
+			var e *apiError
+			if sub, e = s.lookup(ctx, u, key); e != nil {
+				return 0, nil, e
 			}
-			return true
-		})
+			subs[key] = sub
+		}
+		item, line, e := s.tagChange(sub, up.Container, up.Tag)
+		if e != nil {
+			return 0, nil, e
+		}
+		repo := sub.src.RepoRef()
+		ch, ok := byRepo[repo]
+		if !ok {
+			ch = &change{action: "update"}
+			byRepo[repo] = ch
+			order = append(order, repo)
+		}
+		// One workload may have several containers updated; its edits must
+		// stay separate steps, but it is named once.
+		ch.items = append(ch.items, item)
+		ch.body = append(ch.body, line)
+	}
+	changes := make([]change, 0, len(order))
+	for _, repo := range order {
+		ch := *byRepo[repo]
+		n := len(ch.items)
+		ch.subject = fmt.Sprintf("update %d images", n)
+		if n == 1 {
+			ch.subject = "update 1 image"
+		}
+		changes = append(changes, ch)
+	}
+	return s.run(r, u, changes...)
 }
 
 // ErrServerClosed is returned by Serve after a clean shutdown.

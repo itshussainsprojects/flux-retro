@@ -2,14 +2,17 @@
 # End-to-end test against real Flux.
 #
 # Creates its own kind cluster with its own kubeconfig (your current context
-# is not touched), installs Flux with the image controllers, runs Gitea in
+# is not touched), installs Flux without the image controllers, runs Gitea in
 # the cluster as the Git server, installs flux-retro from the chart, and then
 # walks the whole story:
 #
-#   1. tick "Automate" through the API  -> commit with annotation + marker
+#   0. setup mode: the guide reports the missing image controllers; installing
+#      them makes flux-retro restart and carry on
+#   1. dry run, then tick "Automate" through the API -> commit with annotation + marker
 #   2. Flux applies it, flux-retro creates the image objects
-#   3. image-automation-controller bumps the tag in Git, Flux rolls it out
-#   4. untick, pick a tag by hand, untrack
+#   3. image-automation-controller bumps the tag in Git, Flux rolls it out;
+#      the history shows it
+#   4. untick, pick a tag by hand, lock, unlock, release, untrack
 #   5. the Flux v1 way: push an annotation to Git, the controller adds the marker
 #
 # Needs: docker, kind, kubectl, helm, flux, git, curl, jq, and network access
@@ -35,11 +38,23 @@ fail() { printf '\n\033[31mFAIL: %s\033[0m\n' "$*" >&2; exit 1; }
 
 cleanup() {
   code=$?
-  for pid in "${PIDS[@]:-}"; do [ -n "$pid" ] && kill "$pid" 2>/dev/null || true; done
   if [ "$code" -ne 0 ]; then
-    echo; echo "--- flux-retro logs ---"
+    # What flux-retro itself says is wrong is on the workloads, not in its log.
+    echo; echo "--- what flux-retro reports per workload ---"
+    curl -sS -m 5 "http://127.0.0.1:$UI_PORT/api/v1/workloads" 2>/dev/null \
+      | jq -c '.workloads[] | {workload: (.namespace + "/" + .name), tracked, automated, inSync, pending, invalid, reasons, source: .source.reason}' 2>/dev/null || true
+    echo "--- can this script still reach the Git server? ---"
+    git_ fetch origin main 2>&1 | tail -3 || true
+    git_ log --format='%h %an %s' -5 origin/main 2>/dev/null || true
+    echo "--- events ---"
+    kubectl get events -A --field-selector reportingComponent=flux-retro 2>/dev/null | tail -15 || true
+    echo "--- Flux ---"
+    kubectl -n flux-system get gitrepository,kustomization 2>/dev/null || true
+    kubectl get imagerepository,imagepolicy,imageupdateautomation -A 2>/dev/null || true
+    echo "--- flux-retro logs ---"
     kubectl -n flux-retro logs deploy/flux-retro --tail=60 2>/dev/null || true
   fi
+  for pid in "${PIDS[@]:-}"; do [ -n "$pid" ] && kill "$pid" 2>/dev/null || true; done
   if [ -z "${KEEP:-}" ]; then
     kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
     rm -rf "$TMP"
@@ -88,6 +103,18 @@ expect() { # expect STATUS METHOD PATH [JSON]
 }
 workload() { curl -sS "http://127.0.0.1:$UI_PORT/api/v1/workloads" | jq -e --arg n "$1" '.workloads[] | select(.namespace=="demo" and .name==$n)'; }
 workload_is() { workload "$1" | jq -e "$2"; }
+setup() { curl -sS "http://127.0.0.1:$UI_PORT/api/v1/setup"; }
+setup_is() { setup | jq -e "$1"; }
+history_has() { curl -sS "http://127.0.0.1:$UI_PORT/api/v1/history" | jq -e "$1"; }
+restarts() { kubectl -n flux-retro get pod -l app.kubernetes.io/name=flux-retro -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}'; }
+restarted() { [ "$(restarts)" -ge 1 ]; }
+UI_PF=
+forward_ui() { # (re)start the port-forward to the UI and pick up the session's CSRF token
+  [ -z "$UI_PF" ] || kill "$UI_PF" 2>/dev/null || true
+  kubectl -n flux-retro port-forward deploy/flux-retro "$UI_PORT:9080" >/dev/null 2>&1 & UI_PF=$!; PIDS+=($UI_PF)
+  wait_for "flux-retro API reachable" 60 curl -fsS "http://127.0.0.1:$UI_PORT/api/v1/me"
+  CSRF=$(curl -fsS "http://127.0.0.1:$UI_PORT/api/v1/me" | jq -r .csrfToken)
+}
 
 say "image"
 docker build -q -t "$IMAGE" "$ROOT"   # always: never test a stale image
@@ -96,8 +123,8 @@ say "kind cluster $CLUSTER (kubeconfig: $KUBECONFIG)"
 kind create cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" --wait 120s
 kind load docker-image "$IMAGE" --name "$CLUSTER"
 
-say "Flux, with the image controllers"
-flux install --components-extra=image-reflector-controller,image-automation-controller
+say "Flux, without the image controllers (they come later, as the setup guide asks)"
+flux install
 
 say "Gitea"
 kubectl create namespace gitea
@@ -198,9 +225,7 @@ helm install flux-retro "$ROOT/charts/flux-retro" --namespace flux-retro --creat
   --set image.repository="${IMAGE%%:*}" --set image.tag="${IMAGE##*:}" --set image.pullPolicy=Never \
   --set insecureNoAuth=true --set devUser=jane@example.com \
   --set scanInterval=1m --set automationInterval=1m --wait --timeout 180s
-kubectl -n flux-retro port-forward deploy/flux-retro "$UI_PORT:9080" >/dev/null 2>&1 & PIDS+=($!)
-wait_for "flux-retro API reachable" 60 curl -fsS "http://127.0.0.1:$UI_PORT/api/v1/me"
-CSRF=$(curl -fsS "http://127.0.0.1:$UI_PORT/api/v1/me" | jq -r .csrfToken)
+forward_ui
 
 say "the pod runs non-root with a read-only root filesystem (DEP-1)"
 kubectl -n flux-retro get pod -l app.kubernetes.io/name=flux-retro \
@@ -208,10 +233,36 @@ kubectl -n flux-retro get pod -l app.kubernetes.io/name=flux-retro \
 curl -fsS "http://127.0.0.1:$UI_PORT/" | grep -q '<title>flux-retro</title>' || fail "the UI is not served"
 curl -fsS "http://127.0.0.1:$UI_PORT/static/app.js" >/dev/null || fail "static assets are not served"
 
+say "0. setup mode (CTL-13, WEB-15): the guide names what is missing"
+setup | jq -r '.steps[] | "\(.state)\t\(.title)"'
+setup_is '.ready == false and .next == "image-controllers" and .controllerRunning == false and .distribution == "install"' >/dev/null \
+  || { setup; fail "setup does not report the missing image controllers"; }
+setup | jq -r '.steps[1].fixes[] | "[\(.label)] \(.text)"'
+setup_is '.steps[1].fixes | any(.text | contains("image-reflector-controller,image-automation-controller"))' >/dev/null \
+  || fail "the guide does not say how to install the image controllers"
+expect 409 PUT /api/v1/workloads/demo/podinfo/automation '{"automated":true}'
+grep -q SetupIncomplete "$TMP/body" || fail "writes are not refused with SetupIncomplete"
+
+say "0b. install the image controllers; flux-retro restarts by itself and the guide moves on"
+flux install --components-extra=image-reflector-controller,image-automation-controller
+wait_for "flux-retro restarted" 240 restarted
+kubectl -n flux-retro rollout status deploy/flux-retro --timeout=180s
+forward_ui
+wait_for "setup: controllers running, push check passed (GIT-17)" 240 \
+  setup_is '.controllerRunning and .steps[1].state == "done" and .steps[2].state == "done" and .steps[2].sources[0].state == "ok" and .next == "first-workload"'
+setup | jq -r '.steps[] | "\(.state)\t\(.title)"'
+
 say "1. inventory: podinfo is visible, untracked and writable"
 workload_is podinfo '.tracked == false and .source.writable == true and .canWrite == true and .containers[0].tag == "6.5.0"' >/dev/null \
   || { workload podinfo; fail "unexpected inventory"; }
 echo "ok"
+
+say "1b. dry run (WEB-12): the plan, and nothing pushed"
+HEAD_BEFORE=$(git_ ls-remote origin main | cut -f1)
+expect 200 PUT '/api/v1/workloads/demo/podinfo/automation?dryRun=true' '{"automated":true,"policy":"semver:^6.0.0"}'
+jq -e '.dryRun and .changed and (.plans[0].files[0].lines | length > 0)' "$TMP/body" >/dev/null || fail "the dry run has no plan"
+jq -r '.plans[0] | "commit to \(.repository) (\(.branch)): \(.subject)", (.files[] | .path, (.lines[] | "  \(.op) \(.text)"))' "$TMP/body"
+[ "$(git_ ls-remote origin main | cut -f1)" = "$HEAD_BEFORE" ] || fail "a dry run pushed a commit"
 
 say "2. tick Automate (WEB-4): one commit adds the annotations and the setter marker"
 expect 202 PUT /api/v1/workloads/demo/podinfo/automation '{"automated":true,"policy":"semver:^6.0.0"}'
@@ -233,9 +284,17 @@ say "4. image-automation-controller pushes the bump, Flux rolls it out"
 wait_for "Git has podinfo:$LATEST" 300 remote_has apps/podinfo.yaml "ghcr.io/stefanprodan/podinfo:$LATEST # {\"\$imagepolicy\": \"demo:podinfo-podinfod\"}"
 git_ log -1 --format='%an <%ae>%n%B' origin/main
 git_ log -1 --format='%B' origin/main | grep -q "$LATEST" || fail "the automation commit message does not name the new tag"
+git_ log -1 --format='%s' origin/main | grep -qx 'flux-retro: update images' || fail "the automation commit does not use flux-retro's subject (FLX-15)"
+git_ log -1 --format='%B' origin/main | grep -q "^- demo:podinfo-podinfod: .*6\.5\.0 -> .*$LATEST\$" || fail "the automation commit does not name its setter (FLX-15)"
 wait_for "cluster runs podinfo:$LATEST" 300 live_image_is podinfo "ghcr.io/stefanprodan/podinfo:$LATEST"
 wait_for "inventory says automated" 60 workload_is podinfo '.automated and .containers[0].status == "automated"'
 kubectl -n demo get imagerepository,imagepolicy,imageupdateautomation
+
+say "4b. history (WEB-14): both commits, traced to the workload, and applied"
+wait_for "history has the automated release, applied" 180 \
+  history_has "[.entries[] | select(.action == \"automation\" and .applied and any(.workloads[]; .name == \"podinfo\") and any(.changes[]; .new == \"$LATEST\" and .container == \"podinfod\"))] | length == 1"
+history_has '[.entries[] | select(.action == "automate" and .author == "jane@example.com")] | length == 1' >/dev/null || fail "the history misses the Automate commit"
+curl -sS "http://127.0.0.1:$UI_PORT/api/v1/history" | jq -r '.entries[] | "\(.commit[0:7]) \(.action)\t\(.author)\tapplied=\(.applied)"'
 
 say "5. manual update is refused while automated (WEB-6)"
 expect 409 POST /api/v1/workloads/demo/podinfo/image '{"container":"podinfod","tag":"6.6.0"}'
@@ -252,6 +311,22 @@ expect 202 POST /api/v1/workloads/demo/podinfo/image '{"container":"podinfod","t
 remote_has apps/podinfo.yaml 'image: ghcr.io/stefanprodan/podinfo:6.6.0' || fail "tag not committed"
 wait_for "cluster runs podinfo:6.6.0" 300 live_image_is podinfo ghcr.io/stefanprodan/podinfo:6.6.0
 wait_for "inventory offers the update again" 120 workload_is podinfo '.containers[0].status == "update-available"'
+
+say "7b. lock (WEB-11): a locked workload refuses tag changes"
+wait_for "no pending change" 180 workload_is podinfo '.pending == null and .inSync'
+expect 202 PUT /api/v1/workloads/demo/podinfo/lock '{"locked":true,"message":"e2e freeze"}'
+remote_has apps/podinfo.yaml 'image-automation.fluxcd.io/locked: "true"' || fail "lock not committed"
+wait_for "inventory says locked" 240 workload_is podinfo '.locked and .lockedBy == "jane@example.com" and .lockedMessage == "e2e freeze" and .pending == null and .inSync'
+expect 409 POST /api/v1/workloads/demo/podinfo/image "{\"container\":\"podinfod\",\"tag\":\"$LATEST\"}"
+grep -q '"Locked"' "$TMP/body" || fail "the refusal is not about the lock"
+expect 202 PUT /api/v1/workloads/demo/podinfo/lock '{"locked":false}'
+remote_lacks apps/podinfo.yaml 'image-automation.fluxcd.io/locked' || fail "lock annotations still present"
+wait_for "inventory says unlocked" 240 workload_is podinfo '(.locked | not) and .pending == null and .inSync'
+
+say "7c. release (WEB-13): the chosen updates in one commit"
+expect 202 POST /api/v1/releases "{\"updates\":[{\"namespace\":\"demo\",\"name\":\"podinfo\",\"container\":\"podinfod\",\"tag\":\"$LATEST\"}]}"
+remote_has apps/podinfo.yaml "image: ghcr.io/stefanprodan/podinfo:$LATEST" || fail "release not committed"
+wait_for "cluster runs podinfo:$LATEST" 300 live_image_is podinfo "ghcr.io/stefanprodan/podinfo:$LATEST"
 
 say "8. untrack (WEB-5): annotations go, the image objects are pruned"
 wait_for "no pending change" 180 workload_is podinfo '.pending == null and .inSync'

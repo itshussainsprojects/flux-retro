@@ -40,6 +40,11 @@ const (
 
 const syncRequeue = 15 * time.Second
 
+// gitRetry is how long to wait before trying again after Git failed
+// (CTL-14). Nothing in the cluster changes when a clone or push fails, so
+// without it no event would ever bring the workload back.
+const gitRetry = 30 * time.Second
+
 // Config is the controller's behaviour switches.
 type Config struct {
 	// ScanAll generates scanners for untracked workloads too (FLX-13).
@@ -76,6 +81,7 @@ type Reconciler struct {
 type workload struct {
 	d         *appsv1.Deployment
 	automated bool
+	locked    bool              // ANN-16: no markers while locked
 	selected  []string          // containers that get a policy
 	images    map[string]string // live image by container
 	source    *flux.Source      // set once discovered
@@ -99,6 +105,7 @@ type pass struct {
 	conflicts    map[string]bool        // desired policies that are not ours
 	invalid      bool                   // some workload has invalid annotations
 	waiting      bool
+	retry        bool // a Git operation failed; come back on our own (CTL-14)
 }
 
 // Reconcile implements reconcile.Reconciler.
@@ -154,8 +161,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 	r.publish(p, workloads)
 
-	if p.waiting {
+	switch {
+	case p.waiting:
 		return reconcile.Result{RequeueAfter: syncRequeue}, nil
+	case p.retry:
+		return reconcile.Result{RequeueAfter: gitRetry}, nil
 	}
 	return reconcile.Result{}, nil
 }
@@ -217,7 +227,7 @@ func (r *Reconciler) desire(p *pass, d *appsv1.Deployment) *workload {
 	}
 	switch {
 	case intent.Tracked:
-		w.automated = intent.Automated
+		w.automated, w.locked = intent.Automated, intent.Locked
 	case r.Config.ScanAll:
 		selected = regular
 	default:
@@ -345,7 +355,7 @@ func create[T client.Object](ctx context.Context, r *Reconciler, want T, existin
 func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 	wantMarked := map[string]bool{}
 	var changes []gitops.MarkerChange
-	if w.automated {
+	if w.automated && !w.locked { // CTL-12
 		for _, c := range w.selected {
 			name := flux.ImagePolicyName(w.d.Name, c)
 			if p.conflicts[name] {
@@ -385,6 +395,8 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 	creds, err := flux.LoadCredentials(ctx, r.APIReader, src)
 	if err != nil {
 		w.report.Add("", ReasonGitError, err.Error())
+		log.FromContext(ctx).Info("git operation failed; will retry", "workload", w.d.Namespace+"/"+w.d.Name, "error", err.Error())
+		p.retry = true
 		return nil
 	}
 
@@ -399,6 +411,8 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 	out, err := r.Writer.Check(ctx, target, edit, src.SHA)
 	if err != nil {
 		w.report.Add("", ReasonGitError, err.Error())
+		log.FromContext(ctx).Info("git operation failed; will retry", "workload", w.d.Namespace+"/"+w.d.Name, "error", err.Error())
+		p.retry = true
 		return nil
 	}
 	if out.Head != src.SHA {
@@ -409,7 +423,7 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 	}
 	if out.Changed && len(out.Problems) == 0 {
 		subject := fmt.Sprintf("stop automating %s/%s", w.d.Namespace, w.d.Name)
-		if w.automated {
+		if w.automated && !w.locked {
 			subject = fmt.Sprintf("automate %s/%s", w.d.Namespace, w.d.Name)
 		}
 		out, err = r.Writer.Apply(ctx, target, edit, gitops.Commit{
@@ -424,9 +438,12 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		}
 		if err != nil {
 			w.report.Add("", ReasonGitError, err.Error())
+			log.FromContext(ctx).Info("git operation failed; will retry", "workload", w.d.Namespace+"/"+w.d.Name, "error", err.Error())
+			p.retry = true
 			return nil
 		}
 		if out.Changed {
+			log.FromContext(ctx).Info("committed", "workload", w.d.Namespace+"/"+w.d.Name, "subject", subject, "commit", out.Head)
 			w.committed = out.Head
 			w.report.LastCommit, w.report.LastCommitTime = out.Head, time.Now()
 			if err := flux.RequestReconcile(ctx, r.Client, src.GitRepository); err != nil {
@@ -470,7 +487,7 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 // one confirmed marker (FLX-9, CTL-8).
 func (r *Reconciler) applyAutomations(ctx context.Context, p *pass, workloads []*workload) error {
 	for _, w := range workloads {
-		if !w.automated || w.source == nil || !w.source.Writable() {
+		if !w.automated || w.locked || w.source == nil || !w.source.Writable() {
 			continue
 		}
 		marked := false

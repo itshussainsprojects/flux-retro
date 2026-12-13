@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -726,5 +727,89 @@ func TestTriggers(t *testing.T) {
 	}
 	if reqs := e.r.requestsFor("default", "default", "kube-system", ""); len(reqs) != 1 || reqs[0].Name != "default" {
 		t.Fatalf("requestsFor = %v", reqs)
+	}
+}
+
+// Spec: CTL-12.
+func TestLockedWorkload(t *testing.T) {
+	const file = "apps/podinfo.yaml"
+	const marker = ` # {"$imagepolicy": "default:podinfo-app"}`
+	locked := P + `locked: "true"`
+	e := newEnv(t, map[string]string{file: manifest("podinfo", podinfoImage, automated)})
+	e.sync(file)
+	e.reconcile()
+	if !strings.Contains(e.remote.File(file), "$imagepolicy") || len(e.automations()) != 1 {
+		t.Fatalf("setup: not automated:\n%s", e.remote.File(file))
+	}
+
+	t.Run("locking removes the marker and the automation, keeps the scanner", func(t *testing.T) {
+		e.push(map[string]string{file: manifest("podinfo", podinfoImage+marker, automated, locked)})
+		e.sync(file)
+		before := e.remote.Commits()
+		e.reconcile()
+		if e.remote.Commits() != before+1 || strings.Contains(e.remote.File(file), "$imagepolicy") {
+			t.Fatalf("marker not removed:\n%s", e.remote.File(file))
+		}
+		if !strings.Contains(e.remote.File(file), `locked: "true"`) || !strings.Contains(e.remote.File(file), `automated: "true"`) {
+			t.Fatalf("annotations were touched:\n%s", e.remote.File(file))
+		}
+		if pol, ok := e.policies()["podinfo-app"]; !ok || pol.Annotations[P+"marked"] != "" {
+			t.Errorf("policy = %v, annotations %v", ok, pol.Annotations)
+		}
+		if len(e.automations()) != 0 || len(e.repos()) != 1 {
+			t.Errorf("automations = %d, repos = %d", len(e.automations()), len(e.repos()))
+		}
+	})
+	t.Run("a locked workload stays unmarked", func(t *testing.T) {
+		e.sync(file)
+		before := e.remote.Commits()
+		e.reconcile()
+		if e.remote.Commits() != before {
+			t.Fatalf("commits %d -> %d", before, e.remote.Commits())
+		}
+	})
+	t.Run("unlocking automates it again", func(t *testing.T) {
+		e.push(map[string]string{file: manifest("podinfo", podinfoImage, automated)})
+		e.sync(file)
+		e.reconcile()
+		if !strings.Contains(e.remote.File(file), "$imagepolicy") {
+			t.Fatalf("marker not restored:\n%s", e.remote.File(file))
+		}
+		e.sync(file)
+		e.reconcile()
+		if len(e.automations()) != 1 {
+			t.Errorf("automations = %d", len(e.automations()))
+		}
+	})
+}
+
+// Spec: CTL-14 — a Git failure is retried without waiting for the cluster to
+// change.
+func TestGitFailureIsRetried(t *testing.T) {
+	const file = "apps/podinfo.yaml"
+	e := newEnv(t, map[string]string{file: manifest("podinfo", podinfoImage, automated)})
+	e.sync(file)
+
+	away := e.remote.Dir + ".away"
+	if err := os.Rename(e.remote.Dir, away); err != nil {
+		t.Fatal(err)
+	}
+	res := e.reconcile()
+	if got := e.reasons("podinfo"); !slices.Contains(got, ReasonGitError) {
+		t.Fatalf("reasons = %v, want %s", got, ReasonGitError)
+	}
+	if res.RequeueAfter != gitRetry {
+		t.Fatalf("RequeueAfter = %v, want %v: nothing else would bring the workload back", res.RequeueAfter, gitRetry)
+	}
+
+	if err := os.Rename(away, e.remote.Dir); err != nil {
+		t.Fatal(err)
+	}
+	res = e.reconcile()
+	if !strings.Contains(e.remote.File(file), "$imagepolicy") {
+		t.Fatalf("the retry did not commit the marker:\n%s", e.remote.File(file))
+	}
+	if slices.Contains(e.reasons("podinfo"), ReasonGitError) {
+		t.Errorf("reasons after recovery = %v", e.reasons("podinfo"))
 	}
 }

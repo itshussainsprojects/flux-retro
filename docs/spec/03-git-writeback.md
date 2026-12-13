@@ -133,3 +133,22 @@ Built from the three layers; each is one commit.
   a tag-only site. Tags are validated against `[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}`.
 - **GIT-12** An operation in which any targeted container cannot be located or
   edited makes no commit at all and returns every reason.
+- **GIT-13** *Dry run.* Every operation can be planned without committing. The
+  plan reports the same problems the real operation would and, when there are
+  none, each file that would change as removed and added lines with their line
+  numbers.
+- **GIT-14** *Release many.* Tag changes for several workloads declared in the
+  same repository and branch land in a single commit whose body names every
+  workload — or, if any of them is refused, not at all.
+- **GIT-15** *Set lock* (UI): write the annotations of ANN-17 into the matched
+  manifest document. Locking removes the workload's markers in the same
+  commit; unlocking an automated workload sets them again, under the guard of
+  CTL-4.
+
+## Reading
+
+- **GIT-16** *Log.* The most recent commits of a branch (SHA, subject, body,
+  author, time) can be read without touching the working clone.
+- **GIT-17** *Push check.* Whether a repository's credentials may push is
+  determined without pushing anything, by opening the receiving side of the
+  transport. A refusal is reported as "cannot push" with the server's reason.

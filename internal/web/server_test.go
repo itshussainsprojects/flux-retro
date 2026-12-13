@@ -652,7 +652,7 @@ func TestWriteValidation(t *testing.T) {
 			t.Fatalf("got %d: %s", r.status, r.body)
 		}
 		reasons, _ := r.json(t)["error"].(map[string]any)["reasons"].([]any)
-		if len(reasons) != 1 || reasons[0].(map[string]any)["Container"] != "app" {
+		if len(reasons) != 1 || reasons[0].(map[string]any)["container"] != "app" {
 			t.Fatalf("reasons = %v", reasons)
 		}
 		if e.remote.SHA() != before || e.workloads("jane")["default/theirs"].Pending != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"text/template"
 	"time"
 
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
@@ -324,6 +325,28 @@ func TestBuilders(t *testing.T) {
 		}
 		if s.PolicySelector == nil || s.PolicySelector.MatchLabels[flux.ManagedByLabel] != flux.ManagedByValue {
 			t.Errorf("policySelector = %+v", s.PolicySelector)
+		}
+	})
+	t.Run("FLX-15 the commit message names the setter of every change", func(t *testing.T) {
+		a := b.Automation("default", flux.Source{GitRepository: fluxtest.GitRepositoryKey, Branch: "main"})
+		tpl, err := template.New("msg").Parse(a.Spec.GitSpec.Commit.MessageTemplate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		type change struct{ OldValue, NewValue, Setter string }
+		data := map[string]any{"Changed": map[string]any{"Changes": []change{
+			{"ghcr.io/x/podinfo:6.5.0", "ghcr.io/x/podinfo:6.7.1", "default:podinfo-app"},
+			{"1.0", "1.1", "shop:cart-cart:tag"},
+		}}}
+		var out strings.Builder
+		if err := tpl.Execute(&out, data); err != nil {
+			t.Fatal(err)
+		}
+		want := flux.AutomationSubject + "\n\n" +
+			"- default:podinfo-app: ghcr.io/x/podinfo:6.5.0 -> ghcr.io/x/podinfo:6.7.1\n" +
+			"- shop:cart-cart:tag: 1.0 -> 1.1\n"
+		if out.String() != want {
+			t.Fatalf("message:\n%s", out.String())
 		}
 	})
 }

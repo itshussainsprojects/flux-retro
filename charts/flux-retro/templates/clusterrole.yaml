@@ -18,6 +18,10 @@ rules:
   - apiGroups: ["image.toolkit.fluxcd.io"]
     resources: ["imagerepositories", "imagepolicies", "imageupdateautomations"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Read-only, and only used to tailor the setup instructions (WEB-15).
+  - apiGroups: ["fluxcd.controlplane.io"]
+    resources: ["fluxinstances"]
+    verbs: ["get", "list"]
   - apiGroups: ["authorization.k8s.io"]
     resources: ["subjectaccessreviews"]
     verbs: ["create"]

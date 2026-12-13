@@ -57,3 +57,26 @@ with annotations.
 - **CTL-11** After pushing a commit the controller requests a reconcile of the
   GitRepository by setting `reconcile.fluxcd.io/requestedAt`, so the change is
   picked up without waiting for the source interval.
+
+## Locking
+
+- **CTL-12** A locked workload (ANN-16) is treated as not automated when
+  markers are converged: markers recorded as present are removed, and no
+  `ImageUpdateAutomation` is kept on its account. Its scanners remain, so the
+  UI keeps showing what is available.
+
+## Retrying
+
+- **CTL-14** When a Git operation fails (clone, fetch, push, credentials) the
+  failure is reported on the workload as `GitError` and the namespace is
+  reconciled again after 30 seconds. A failed Git operation changes nothing
+  in the cluster, so no watch event would otherwise retry it.
+
+## Setup mode
+
+- **CTL-13** flux-retro needs the API server to serve `Kustomization`,
+  `GitRepository` and, at `image.toolkit.fluxcd.io/v1`, `ImageRepository`,
+  `ImagePolicy` and `ImageUpdateAutomation`. If any is missing the controller
+  does not start: the web layer runs alone, lists workloads without image
+  data, and reports what is missing (WEB-15). When the missing kinds appear
+  the process exits so that it is restarted with the controller running.

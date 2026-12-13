@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// Spec: UI-1 UI-2 UI-3 UI-4 UI-5 UI-6 — the page's decisions live in
+// Spec: UI-1 UI-2 UI-3 UI-4 UI-5 UI-6 UI-7 UI-8 UI-9 UI-10 UI-11 UI-12 — the page's decisions live in
 // static/logic.js and are tested with Node's test runner.
 func TestLogic(t *testing.T) {
 	node, err := exec.LookPath("node")
@@ -36,7 +36,7 @@ func TestPageIsSelfContained(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"index.html", "app.js", "logic.js", "style.css", "icon.svg"} {
+	for _, want := range []string{"index.html", "app.js", "logic.js", "style.css", "icon.svg", "icons.svg"} {
 		if files[want] == "" {
 			t.Errorf("%s is not embedded", want)
 		}
@@ -47,7 +47,7 @@ func TestPageIsSelfContained(t *testing.T) {
 		content = strings.ReplaceAll(content, `xmlns="http://www.w3.org/2000/svg"`, "")
 		for _, m := range remote.FindAllString(content, -1) {
 			// Text shown to people (examples in messages) is fine; loading is not.
-			if name == "icon.svg" || name == "index.html" || name == "style.css" {
+			if name == "icon.svg" || name == "icons.svg" || name == "index.html" || name == "style.css" {
 				t.Errorf("%s refers to a remote resource: %s", name, m)
 			}
 		}

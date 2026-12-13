@@ -17,6 +17,7 @@ import (
 
 	"github.com/kingdonb/flux-retro/internal/annotations"
 	"github.com/kingdonb/flux-retro/internal/flux"
+	"github.com/kingdonb/flux-retro/internal/gitops"
 	"github.com/kingdonb/flux-retro/internal/imageref"
 	"github.com/kingdonb/flux-retro/internal/status"
 )
@@ -38,6 +39,9 @@ type Workload struct {
 	Source     Source          `json:"source"`
 	Tracked    bool            `json:"tracked"`
 	Automated  bool            `json:"automated"`
+	Locked     bool            `json:"locked"`
+	LockedBy   string          `json:"lockedBy,omitempty"`
+	LockedMsg  string          `json:"lockedMessage,omitempty"`
 	InSync     bool            `json:"inSync"`
 	CanWrite   bool            `json:"canWrite"`
 	Invalid    string          `json:"invalid,omitempty"`
@@ -57,6 +61,11 @@ type Source struct {
 	URL           string `json:"url,omitempty"`
 	Branch        string `json:"branch,omitempty"`
 	Path          string `json:"path,omitempty"`
+	// Applied is the commit the Kustomization last applied.
+	Applied string `json:"applied,omitempty"`
+
+	repo gitops.RepoRef
+	src  flux.Source
 }
 
 // Container is one container of a workload.
@@ -89,6 +98,9 @@ type Inventory struct {
 	Annotations annotations.Config
 	Watches     func(namespace string) bool
 	Status      *status.Store
+	// APIs says which Flux kinds the cluster serves; kinds that are not
+	// served are not asked for (CTL-13).
+	APIs APIs
 }
 
 // List returns every Deployment in the watched namespaces that view allows.
@@ -98,12 +110,14 @@ func (inv *Inventory) List(ctx context.Context, view func(namespace string) bool
 		return nil, err
 	}
 	var policies imagev1.ImagePolicyList
-	if err := inv.Reader.List(ctx, &policies, client.MatchingLabels(flux.ManagedLabels)); err != nil {
-		return nil, err
-	}
 	var repos imagev1.ImageRepositoryList
-	if err := inv.Reader.List(ctx, &repos, client.MatchingLabels(flux.ManagedLabels)); err != nil {
-		return nil, err
+	if inv.APIs.Images {
+		if err := inv.Reader.List(ctx, &policies, client.MatchingLabels(flux.ManagedLabels)); err != nil {
+			return nil, err
+		}
+		if err := inv.Reader.List(ctx, &repos, client.MatchingLabels(flux.ManagedLabels)); err != nil {
+			return nil, err
+		}
 	}
 	policyByKey := map[types.NamespacedName]*imagev1.ImagePolicy{}
 	for i := range policies.Items {
@@ -147,16 +161,23 @@ func (inv *Inventory) List(ctx context.Context, view func(namespace string) bool
 func (inv *Inventory) build(ctx context.Context, d *appsv1.Deployment,
 	policies map[types.NamespacedName]*imagev1.ImagePolicy, repos map[types.NamespacedName]*imagev1.ImageRepository) (Workload, error) {
 
-	src, err := flux.Discover(ctx, inv.Reader, d)
-	if err != nil {
-		return Workload{}, err
+	src := flux.Source{Reason: flux.ReasonUnmanaged, Message: "Flux is not installed"}
+	if inv.APIs.Flux {
+		var err error
+		if src, err = flux.Discover(ctx, inv.Reader, d); err != nil {
+			return Workload{}, err
+		}
 	}
 	w := Workload{
 		Namespace: d.Namespace, Name: d.Name, InSync: src.InSync,
 		Source: Source{
 			Writable: src.Writable(), Reason: src.Reason, Message: src.Message,
-			URL: src.URL, Branch: src.Branch, Path: src.Locate.Path,
+			URL: gitops.Redact(src.URL), Branch: src.Branch, Path: src.Locate.Path, Applied: src.AppliedSHA,
+			repo: src.RepoRef(), src: src,
 		},
+	}
+	if src.URL == "" {
+		w.Source.URL = ""
 	}
 	if src.Kustomization.Name != "" {
 		w.Source.Kustomization = src.Kustomization.String()
@@ -190,6 +211,7 @@ func (inv *Inventory) build(ctx context.Context, d *appsv1.Deployment,
 		w.Invalid = err.Error()
 	} else {
 		w.Tracked, w.Automated = intent.Tracked, intent.Automated
+		w.Locked, w.LockedBy, w.LockedMsg = intent.Locked, intent.LockedUser, intent.LockedMessage
 	}
 
 	add := func(name, image string, isInit bool) {
@@ -205,7 +227,7 @@ func (inv *Inventory) build(ctx context.Context, d *appsv1.Deployment,
 		switch {
 		case pol != nil:
 			repo := repos[types.NamespacedName{Namespace: d.Namespace, Name: pol.Spec.ImageRepositoryRef.Name}]
-			describe(&c, pol, repo, w.Automated && c.Selected)
+			describe(&c, pol, repo, w.Automated && !w.Locked && c.Selected)
 		case c.Selected:
 			c.Status = StatusScanning // the controller has not created the policy yet
 		}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	autov1 "github.com/fluxcd/image-automation-controller/api/v1"
@@ -18,11 +19,15 @@ import (
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -124,7 +129,18 @@ func run(o options) error {
 	utilruntime.Must(imagev1.AddToScheme(scheme))
 	utilruntime.Must(autov1.AddToScheme(scheme))
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	restConfig := ctrl.GetConfigOrDie()
+	disco, err := discovery.NewDiscoveryClientForConfig(restConfig)
+	if err != nil {
+		return err
+	}
+	detect := func() (flux.APIs, error) { return flux.DetectAPIs(disco) }
+	apis, err := detect()
+	if err != nil {
+		return fmt.Errorf("cannot discover the cluster's APIs: %w", err)
+	}
+
+	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: o.metricsAddr},
 		HealthProbeBindAddress: o.probeAddr,
@@ -160,8 +176,28 @@ func run(o options) error {
 		Status: store,
 		Events: eventSink{mgr.GetEventRecorder("flux-retro")},
 	}
-	if err := reconciler.SetupWithManager(mgr); err != nil {
-		return err
+	// CTL-13: without the Flux kinds there is nothing to watch. Serve the UI,
+	// which explains what is missing, and leave once the kinds appear so the
+	// process is restarted with its controller.
+	ctx, stop := context.WithCancel(ctrl.SetupSignalHandler())
+	defer stop()
+	controllerRunning := apis.Complete()
+	if controllerRunning {
+		if err := reconciler.SetupWithManager(mgr); err != nil {
+			return err
+		}
+	} else {
+		log.Info("SETUP MODE: Flux's image controllers are not installed; serving the setup guide only", "flux", apis.Flux, "images", apis.Images)
+		err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+			if flux.WaitForAPIs(ctx, detect, apiPollInterval) {
+				log.Info("the Flux APIs flux-retro needs are now served; exiting to restart with the controller running")
+				stop()
+			}
+			return nil
+		}))
+		if err != nil {
+			return err
+		}
 	}
 
 	server := &web.Server{
@@ -174,6 +210,10 @@ func run(o options) error {
 		Writer:      writer,
 		UI:          ui.FS(),
 		Log:         ctrl.Log.WithName("web"),
+
+		APIs:              cachedAPIs(apis, detect),
+		ControllerRunning: func() bool { return controllerRunning },
+		FluxInstances:     fluxInstances(mgr.GetAPIReader()),
 	}
 	if o.insecureNoAuth {
 		log.Info("AUTHENTICATION IS DISABLED: every request acts as " + o.devUser + " with full access")
@@ -204,7 +244,49 @@ func run(o options) error {
 	}
 
 	log.Info("starting", "scanMode", o.scanMode, "annotationPrefix", ann.Key(""))
-	return mgr.Start(ctrl.SetupSignalHandler())
+	return mgr.Start(ctx)
+}
+
+const apiPollInterval = 15 * time.Second
+
+// cachedAPIs re-detects the served kinds at most every few seconds while
+// something is missing, and rarely once everything is there.
+func cachedAPIs(first flux.APIs, detect func() (flux.APIs, error)) func(context.Context) flux.APIs {
+	var mu sync.Mutex
+	current, at := first, time.Now()
+	return func(context.Context) flux.APIs {
+		mu.Lock()
+		defer mu.Unlock()
+		ttl := 5 * time.Second
+		if current.Complete() {
+			ttl = 5 * time.Minute
+		}
+		if time.Since(at) > ttl {
+			if apis, err := detect(); err == nil {
+				current = apis
+			}
+			at = time.Now()
+		}
+		return current
+	}
+}
+
+// fluxInstances lists flux-operator's FluxInstances, which flux-retro only
+// reads to word its setup instructions.
+func fluxInstances(reader client.Reader) func(context.Context) []web.FluxInstance {
+	return func(ctx context.Context) []web.FluxInstance {
+		var list unstructured.UnstructuredList
+		list.SetGroupVersionKind(schema.GroupVersionKind{Group: "fluxcd.controlplane.io", Version: "v1", Kind: "FluxInstanceList"})
+		if err := reader.List(ctx, &list); err != nil {
+			return nil
+		}
+		var out []web.FluxInstance
+		for _, item := range list.Items {
+			components, _, _ := unstructured.NestedStringSlice(item.Object, "spec", "components")
+			out = append(out, web.FluxInstance{Namespace: item.GetNamespace(), Name: item.GetName(), Components: components})
+		}
+		return out
+	}
 }
 
 func newOIDC(ctx context.Context, o options) (*auth.OIDC, error) {

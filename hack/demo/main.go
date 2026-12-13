@@ -4,6 +4,11 @@
 // registry or network is needed.
 //
 //	go run ./hack/demo            # then open http://127.0.0.1:9080
+//	go run ./hack/demo --setup no-images --setup-advance 30s
+//
+// The second form starts with a cluster where Flux runs under the Flux
+// Operator without the image controllers, and moves one step further through
+// the setup guide every 30 seconds, as if someone were following it.
 //
 // What is real: everything under internal/ and the UI. What is pretend: the
 // three goroutines at the bottom of this file, which play source/kustomize
@@ -24,6 +29,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -61,6 +67,7 @@ const prefix = annotations.DefaultPrefix
 var registry = map[string][]string{
 	"ghcr.io/stefanprodan/podinfo": {"6.7.1", "6.7.0", "6.6.3", "6.6.2", "6.5.4", "6.5.0", "5.2.1"},
 	"ghcr.io/acme/storefront":      {"2.4.0", "2.3.9", "2.3.8"},
+	"ghcr.io/acme/checkout":        {"1.9.1", "1.9.0", "1.8.2"},
 	"ghcr.io/acme/api":             {"main-20261210", "main-20261202", "main-20261118", "pr-812"},
 	"redis":                        {"7.4.2", "7.4.1", "7.2.7"},
 }
@@ -108,6 +115,27 @@ spec:
       containers:
         - name: web
           image: ghcr.io/acme/storefront:2.3.9 # {"$imagepolicy": "shop:storefront-web"}
+`,
+	"apps/shop/checkout.yaml": `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: shop
+  annotations:
+    ` + prefix + `/automated: "true"
+    ` + prefix + `/locked: "true"
+    ` + prefix + `/locked_user: sam@example.com
+    ` + prefix + `/locked_msg: holding 1.8 until the payment migration is done
+spec:
+  selector:
+    matchLabels: {app: checkout}
+  template:
+    metadata:
+      labels: {app: checkout}
+    spec:
+      containers:
+        - name: checkout
+          image: ghcr.io/acme/checkout:1.8.2
 `,
 	"apps/shop/cart.yaml": `# The cart service and its cache.
 apiVersion: apps/v1
@@ -200,14 +228,30 @@ spec:
           image: nicolaka/netshoot:v0.13
 `
 
+// The stages of the setup guide the demo can pretend to be in.
+var stages = []string{"no-flux", "no-images", "read-only", "ready"}
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:9080", "address of the web UI (loopback only: there is no login)")
 	user := flag.String("user", "jane@example.com", "the user every request acts as")
 	uiDir := flag.String("ui-dir", "", "serve the UI from this directory instead of the embedded copy (edit and reload)")
+	setup := flag.String("setup", "ready", "pretend the cluster is at this stage of setup: "+strings.Join(stages, ", "))
+	advance := flag.Duration("setup-advance", 0, "move to the next setup stage this often, as if someone followed the guide (0: stay)")
 	flag.Parse()
 	if err := auth.CheckNoAuthBind(*addr); err != nil {
 		log.Fatal(err)
 	}
+	var stage atomic.Int32
+	stage.Store(-1)
+	for i, name := range stages {
+		if name == *setup {
+			stage.Store(int32(i))
+		}
+	}
+	if stage.Load() < 0 {
+		log.Fatalf("--setup must be one of %s", strings.Join(stages, ", "))
+	}
+	const noFlux, noImages, readOnly, ready = 0, 1, 2, 3
 
 	dir, err := os.MkdirTemp("", "flux-retro-demo-")
 	if err != nil {
@@ -245,7 +289,7 @@ func main() {
 	bot := gitops.Identity{Name: "flux-retro", Email: "flux-retro@users.noreply.example.com"}
 	writer := &gitops.Writer{Repos: &gitops.Repos{WorkDir: filepath.Join(dir, "work"), Bot: bot}, Annotations: ann}
 	store := &status.Store{}
-	cfg := controller.Config{}
+	cfg := controller.Config{ExcludeNamespaces: []string{"flux-system"}}
 	rec := &controller.Reconciler{
 		Client: c, APIReader: c,
 		Builder: flux.Builder{Annotations: ann, ScanInterval: 5 * time.Minute, AutomationInterval: 5 * time.Minute, Bot: bot},
@@ -256,6 +300,25 @@ func main() {
 		Annotations: ann, Watches: cfg.Watches, Status: store, Writer: writer,
 		Authn: auth.NewNoAuth(*user), Authz: demoAuthz{},
 		UI: ui.FS(), Log: logger.WithName("web"),
+		// The cluster is an in-memory one that serves everything, so the
+		// stage decides what the server is told it serves.
+		APIs: func(context.Context) web.APIs {
+			at := stage.Load()
+			return web.APIs{Flux: at > noFlux, Images: at > noImages, Operator: at > noFlux}
+		},
+		ControllerRunning: func() bool { return stage.Load() > noImages },
+		FluxInstances: func(context.Context) []web.FluxInstance {
+			return []web.FluxInstance{{
+				Namespace: "flux-system", Name: "flux",
+				Components: []string{"source-controller", "kustomize-controller", "helm-controller", "notification-controller"},
+			}}
+		},
+		CanPush: func(ctx context.Context, url string, creds gitops.Credentials) gitops.PushCheck {
+			if stage.Load() <= readOnly {
+				return gitops.PushCheck{Denied: true, Message: "ERROR: The key you are authenticating with has been marked as read only."}
+			}
+			return gitops.CanPush(ctx, url, creds)
+		},
 	}
 	if *uiDir != "" {
 		server.UI = os.DirFS(*uiDir)
@@ -271,9 +334,18 @@ func main() {
 				return
 			case <-tick.C:
 			}
-			p.sync(ctx)
+			at := stage.Load()
+			if at > noFlux {
+				p.sync(ctx)
+			}
+			if at <= noImages {
+				continue // setup mode: no image controllers, and flux-retro's controller is not running
+			}
+			p.installImageControllers(ctx)
 			p.reflect(ctx)
-			p.automate(ctx)
+			if at == ready {
+				p.automate(ctx)
+			}
 			for _, ns := range []string{"shop", "payments", "monitoring"} {
 				if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: ns}}); err != nil && ctx.Err() == nil {
 					logger.Error(err, "reconcile", "namespace", ns)
@@ -281,6 +353,21 @@ func main() {
 			}
 		}
 	}()
+
+	if *advance > 0 {
+		go func() {
+			tick := time.NewTicker(*advance)
+			defer tick.Stop()
+			for stage.Load() < ready {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					logger.Info("setup moved on", "stage", stages[stage.Add(1)])
+				}
+			}
+		}()
+	}
 
 	fmt.Printf("\n  flux-retro demo: http://%s\n  the pretend fleet repository: %s\n  (payments is read-only for %s, to show what that looks like)\n\n", *addr, remote.Dir, *user)
 	if err := server.Serve(ctx, *addr); err != nil && err != web.ErrServerClosed {
@@ -340,6 +427,7 @@ type pretend struct {
 	log    logr.Logger
 	seen   string
 	since  time.Time
+	images bool
 }
 
 func (p *pretend) applied(ctx context.Context) string {
@@ -363,6 +451,26 @@ func (p *pretend) files() map[string]string {
 			return out
 		}
 		out[f.Name], _ = f.Contents()
+	}
+}
+
+// installImageControllers makes the two optional Flux controllers appear,
+// which is what the setup guide waits for.
+func (p *pretend) installImageControllers(ctx context.Context) {
+	if p.images {
+		return
+	}
+	p.images = true
+	for _, name := range []string{"image-reflector-controller", "image-automation-controller"} {
+		d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: name, UID: types.UID("uid-" + name)}}
+		if err := p.c.Create(ctx, d); err != nil {
+			p.log.Error(err, "create", "deployment", name)
+			continue
+		}
+		d.Status.AvailableReplicas = 1
+		if err := p.c.Status().Update(ctx, d); err != nil {
+			p.log.Error(err, "status", "deployment", name)
+		}
 	}
 }
 
@@ -475,7 +583,7 @@ func (p *pretend) automate(ctx context.Context) {
 				return line
 			}
 			if latest := pol.Status.LatestRef.Tag; latest != m[3] {
-				what = append(what, fmt.Sprintf("%s: %s -> %s", m[2], m[3], latest))
+				what = append(what, fmt.Sprintf("- %s:%s: %s:%s -> %s:%s", m[5], m[6], m[2], m[3], m[2], latest))
 				return m[1] + m[2] + ":" + latest + m[4]
 			}
 			return line
@@ -488,6 +596,7 @@ func (p *pretend) automate(ctx context.Context) {
 		return
 	}
 	sort.Strings(what)
-	sha := p.remote.Push("flux-retro: automated image update\n\n"+strings.Join(what, "\n"), changed)
+	// The message is what flux.Builder's commit template renders.
+	sha := p.remote.Push(flux.AutomationSubject+"\n\n"+strings.Join(what, "\n")+"\n", changed)
 	p.log.Info("automation pushed", "revision", sha[:7], "changes", what)
 }

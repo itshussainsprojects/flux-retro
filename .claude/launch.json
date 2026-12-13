@@ -6,6 +6,12 @@
       "runtimeExecutable": "go",
       "runtimeArgs": ["run", "./hack/demo", "--addr", "127.0.0.1:9080", "--ui-dir", "web/ui/static"],
       "port": 9080
+    },
+    {
+      "name": "flux-retro-demo-setup",
+      "runtimeExecutable": "go",
+      "runtimeArgs": ["run", "./hack/demo", "--addr", "127.0.0.1:9081", "--ui-dir", "web/ui/static", "--setup", "no-images"],
+      "port": 9081
     }
   ]
 }

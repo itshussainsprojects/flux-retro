@@ -1,8 +1,10 @@
-// The page: fetches the inventory, renders it, and turns clicks into
-// requests. Every decision it makes is delegated to logic.js.
+// The page: fetches the inventory, the setup report and the history, renders
+// them, and turns clicks into requests. Every decision it makes is delegated
+// to logic.js; this file only builds DOM nodes and talks to the API.
 import * as L from "./logic.js";
 
 const $ = (id) => document.getElementById(id);
+const SVG = "http://www.w3.org/2000/svg";
 
 // h builds an element. No HTML strings anywhere: text is always text.
 function h(tag, attrs, ...children) {
@@ -15,28 +17,53 @@ function h(tag, attrs, ...children) {
     else el.setAttribute(k, v);
   }
   for (const c of children.flat()) {
-    if (c === undefined || c === null || c === false) continue;
+    if (c === undefined || c === null || c === false || c === "") continue;
     el.append(c.nodeType ? c : document.createTextNode(String(c)));
   }
   return el;
 }
 
+// fill replaces an element's children, skipping the same empty values h does.
+function fill(el, ...children) {
+  el.replaceChildren(...children.flat().filter((c) => c !== undefined && c !== null && c !== false && c !== ""));
+}
+
+// icon draws a symbol of the sprite. With a label it is announced and has a
+// tooltip; without one it is decoration.
+function icon(name, { label = "", cls = "" } = {}) {
+  const svg = document.createElementNS(SVG, "svg");
+  svg.setAttribute("class", "icon" + (cls ? " " + cls : ""));
+  const use = document.createElementNS(SVG, "use");
+  use.setAttribute("href", `/static/icons.svg#${name}`);
+  svg.append(use);
+  if (!label) {
+    svg.setAttribute("aria-hidden", "true");
+    return svg;
+  }
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", label);
+  const title = document.createElementNS(SVG, "title");
+  title.textContent = label;
+  svg.prepend(title);
+  return svg;
+}
+
 const state = {
   me: null,
   workloads: [],
+  setup: null,
+  history: [],
+  historyErrors: [],
+  historyLoaded: false,
   loaded: false,
   fingerprint: "",
   filter: { text: "", kind: "all" },
+  selected: new Set(),
+  route: { view: "deploy", workload: null },
+  fixTab: {},
+  drafts: {},
   timer: 0,
 };
-
-const KINDS = [
-  ["all", "All"],
-  ["updates", "Updates"],
-  ["automated", "Automated"],
-  ["problems", "Problems"],
-  ["untracked", "Not tracked"],
-];
 
 class ApiError extends Error {
   constructor(status, code, message, reasons) {
@@ -83,33 +110,54 @@ async function api(method, path, body) {
   return data;
 }
 
+const send = (req) => api(req.method, req.path, req.body);
+
 // ---- loading ----
+
+function wantsHistory() {
+  return state.route.view === "history" || !!state.route.workload;
+}
 
 async function refresh() {
   clearTimeout(state.timer);
   try {
-    const data = await api("GET", "/api/v1/workloads");
+    // The setup report and the history are extras: a failure of either must
+    // not hide the workloads.
+    const [list, setup, history] = await Promise.all([
+      api("GET", "/api/v1/workloads"),
+      api("GET", "/api/v1/setup").catch(() => null),
+      wantsHistory() ? api("GET", "/api/v1/history?limit=100").catch((err) => ({ failed: err.message })) : null,
+    ]);
     banner("");
-    const fingerprint = JSON.stringify(data.workloads);
     state.loaded = true;
-    $("refreshed").textContent = "Updated " + new Date().toLocaleTimeString();
-    if (fingerprint !== state.fingerprint) {
-      state.fingerprint = fingerprint;
-      state.workloads = data.workloads || [];
-      render();
+    if (setup) state.setup = setup;
+    state.workloads = L.withSetup(list.workloads || [], state.setup);
+    if (history) {
+      state.historyLoaded = true;
+      if (history.failed) {
+        state.historyErrors = [{ repository: "", branch: "", message: history.failed }];
+      } else {
+        state.history = history.entries || [];
+        state.historyErrors = history.errors || [];
+      }
     }
+    const present = new Set(state.workloads.map(L.workloadKey));
+    for (const key of [...state.selected]) if (!present.has(key)) state.selected.delete(key);
+    $("refreshed").textContent = "Updated " + new Date().toLocaleTimeString();
+    render();
   } catch (err) {
     if (err.status !== 401) banner(err.message);
   }
   schedule();
 }
 
-// The list refreshes on its own (UI-5): quickly while a change is on its
-// way, slowly otherwise, and not at all in a hidden tab.
+// The page refreshes on its own (UI-5, UI-12): quickly while a change is on
+// its way or setup is being worked on, slowly otherwise, and not at all in a
+// hidden tab.
 function schedule() {
   clearTimeout(state.timer);
   if (document.hidden) return;
-  state.timer = setTimeout(refresh, L.refreshDelay(state.workloads));
+  state.timer = setTimeout(refresh, L.refreshDelay(state.workloads, state.setup));
 }
 
 function banner(text) {
@@ -125,321 +173,914 @@ function toast(text, level) {
 
 // ---- rendering ----
 
-function render() {
-  renderKinds();
-  const list = $("list");
+// render redraws the current view, but only when what it shows has changed,
+// so that a refresh does not disturb someone who is reading or typing.
+function render(force) {
+  state.route = L.parseRoute(location.hash, state.setup);
+  const minute = wantsHistory() ? Math.floor(Date.now() / 60000) : 0;
+  const fingerprint = JSON.stringify([
+    state.route,
+    state.loaded,
+    state.workloads,
+    state.setup,
+    wantsHistory() && [state.historyLoaded, state.history, state.historyErrors, minute],
+    state.filter,
+    [...state.selected],
+    state.fixTab,
+  ]);
+  if (!force && fingerprint === state.fingerprint) return;
+  state.fingerprint = fingerprint;
+
+  const { view } = state.route;
+  for (const name of ["deploy", "history", "setup"]) $("view-" + name).hidden = name !== view;
+  for (const a of $("nav").querySelectorAll("a")) {
+    if (a.dataset.view === view) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  }
+  const sv = L.setupView(state.setup);
+  $("setup-badge").hidden = sv.ready || !sv.total;
+  $("setup-badge").textContent = `${sv.done}/${sv.total}`;
+  $("setup-badge").title = `${sv.done} of ${sv.total} setup steps done`;
+
+  if (!state.loaded) return;
+  if (view === "deploy") renderDeploy(sv);
+  if (view === "history") renderHistory();
+  if (view === "setup") renderSetup(sv);
+  renderDrawer();
+}
+
+// ---- Deploy ----
+
+function renderDeploy(sv) {
+  fill($("cta"),
+    sv.cta
+      ? h(
+          "div",
+          { class: "cta" },
+          h("div", {}, h("h2", {}, sv.cta.title), h("span", { class: "at" }, sv.cta.step), h("p", {}, sv.cta.text)),
+          h("a", { class: "primary go", href: L.routeTo("setup") }, sv.cta.button),
+        )
+      : "",
+  );
+
+  const counts = L.summary(state.workloads);
+  fill($("tiles"),
+    ...L.KINDS.map(([kind, label]) =>
+      h(
+        "button",
+        {
+          type: "button",
+          class: "tile" + (counts[kind] ? "" : " zero") + (kind === "problems" ? " alarm" : ""),
+          "aria-pressed": String(state.filter.kind === kind),
+          title: kind === "all" ? "Show every workload" : `Show only: ${label.toLowerCase()}`,
+          onclick: () => setKind(state.filter.kind === kind ? "all" : kind),
+        },
+        h("span", { class: "n" }, counts[kind]),
+        h("span", { class: "l" }, label),
+      ),
+    ),
+  );
+  $("kind").value = state.filter.kind;
+
   const shown = L.filterWorkloads(state.workloads, state.filter);
+  $("shown").textContent = state.workloads.length ? `${shown.length} of ${state.workloads.length}` : "";
+
+  const release = L.releaseLabel(shown, state.selected);
+  $("release-all").textContent = release.label;
+  $("release-all").disabled = !release.enabled;
+  $("release-all").title = release.enabled ? "" : "No updates can be released by hand right now";
+
+  const list = $("list");
   if (!state.workloads.length) {
-    list.replaceChildren(
-      h("p", { class: "empty" }, "No Deployments to show. Either none exist in the watched namespaces, or you may not list Deployments in any of them."),
+    fill(list,
+      h(
+        "p",
+        { class: "empty" },
+        sv.cta
+          ? "Nothing to deploy yet. The setup guide says what is missing."
+          : "No Deployments to show. Either none exist in the watched namespaces, or you may not list Deployments in any of them.",
+      ),
     );
     return;
   }
   if (!shown.length) {
-    list.replaceChildren(h("p", { class: "empty" }, "No workloads match the filter."));
+    fill(list, h("p", { class: "empty" }, "No workloads match the search and filter."));
     return;
   }
-  list.replaceChildren(...L.groupByNamespace(shown).map(renderNamespace));
+  fill(list, h("div", { class: "card" }, deployTable(shown)));
 }
 
-function renderKinds() {
-  const counts = L.countKinds(state.workloads);
-  $("kinds").replaceChildren(
-    ...KINDS.map(([kind, label]) =>
-      h(
-        "button",
-        {
-          class: "chip",
-          type: "button",
-          "aria-pressed": String(state.filter.kind === kind),
-          onclick: () => {
-            state.filter.kind = kind;
-            render();
-          },
-        },
-        label,
-        h("span", { class: "count" }, counts[kind]),
+function setKind(kind) {
+  state.filter.kind = kind;
+  render();
+}
+
+function releasable(w) {
+  return L.releaseCandidates([w]).length > 0;
+}
+
+function deployTable(shown) {
+  const pickable = shown.filter(releasable).map(L.workloadKey);
+  const allPicked = pickable.length > 0 && pickable.every((k) => state.selected.has(k));
+  const pickAll = h("input", {
+    type: "checkbox",
+    "aria-label": "Select every workload with an update",
+    title: pickable.length ? "Select every workload with an update" : "No updates to select",
+    disabled: !pickable.length,
+    onchange: (e) => {
+      for (const k of pickable) e.target.checked ? state.selected.add(k) : state.selected.delete(k);
+      render();
+    },
+  });
+  pickAll.checked = allPicked;
+  pickAll.indeterminate = !allPicked && pickable.some((k) => state.selected.has(k));
+
+  return h(
+    "table",
+    {},
+    h(
+      "colgroup",
+      {},
+      ...["c-check", "c-workload", "c-image", "c-tag", "c-tag", "c-policy", "c-flag", "c-flag", "c-update"].map((c) =>
+        h("col", { class: c }),
       ),
+    ),
+    h(
+      "thead",
+      {},
+      h(
+        "tr",
+        {},
+        h("th", { class: "check" }, pickAll),
+        h("th", {}, "Workload"),
+        h("th", {}, "Image"),
+        h("th", {}, "Current tag"),
+        h("th", {}, "Latest tag"),
+        h("th", {}, "Policy"),
+        h("th", { class: "flag" }, icon("lock", { label: "Locked" })),
+        h("th", { class: "flag" }, icon("auto", { label: "Automated" })),
+        h("th", { class: "update" }, "Update"),
+      ),
+    ),
+    ...shown.map(workloadRows),
+  );
+}
+
+// subLine is the one line of context under a workload's name: a change on
+// its way, a problem, or why it cannot be changed.
+function subLine(w) {
+  if (w.pending) return h("div", { class: "sub pending" }, L.pendingLabel(w.pending));
+  const notes = L.notices(w);
+  const worst = notes.find((n) => n.level === "error") || notes[0];
+  if (worst) return h("div", { class: "sub" + (worst.level === "error" ? " problem" : ""), title: worst.text }, worst.text);
+  if (!w.source.writable || !w.canWrite) return h("div", { class: "sub" }, L.writeBlock(w));
+  return "";
+}
+
+function tagChip(tag, cls, title) {
+  if (!tag) return h("span", { class: "notag" }, "No tag specified");
+  return h("span", { class: "tag " + cls, title: title || tag }, tag);
+}
+
+function workloadRows(w) {
+  const key = L.workloadKey(w);
+  const id = L.workloadId(w);
+  const span = w.containers.length || 1;
+  const canPick = releasable(w);
+  const pick = h("input", {
+    type: "checkbox",
+    "aria-label": `Select ${id.text}`,
+    title: canPick ? "Include in “Update selected”" : "Nothing here to update by hand",
+    disabled: !canPick,
+    onchange: (e) => {
+      e.target.checked ? state.selected.add(key) : state.selected.delete(key);
+      render();
+    },
+  });
+  pick.checked = state.selected.has(key);
+
+  const lead = [
+    h("td", { class: "check lead", rowspan: span }, pick),
+    h(
+      "td",
+      { rowspan: span },
+      h("a", { class: "wid", href: L.routeTo("deploy", key), title: id.text }, id.prefix, h("strong", {}, id.name)),
+      subLine(w),
+    ),
+  ];
+  const flags = [
+    h("td", { class: "flag", rowspan: span }, w.locked ? icon("lock", { label: L.lockNote(w) }) : ""),
+    h("td", { class: "flag", rowspan: span }, w.automated ? icon("auto", { label: "Automated: Flux releases new tags that match the policy" }) : ""),
+  ];
+
+  const rows = w.containers.map((c, i) => {
+    const latest = L.latestCell(w, c, state.setup);
+    const fresh = L.tagState(c);
+    return h(
+      "tr",
+      {},
+      i === 0 && lead,
+      h(
+        "td",
+        {},
+        h("span", { class: "image", title: c.image }, L.imageShort(c.image)),
+        w.containers.length > 1 && h("div", { class: "cname" }, (c.init ? "init container " : "container ") + c.name),
+      ),
+      h("td", {}, tagChip(c.tag, fresh, fresh === "behind" ? `${c.tag} — the policy selects ${c.latest}` : c.tag)),
+      h(
+        "td",
+        {},
+        latest.kind === "tag" && tagChip(latest.text, "latest"),
+        latest.kind === "note" && h("span", { class: "note", title: latest.title }, latest.text),
+        latest.kind === "error" && h("span", { class: "scanfail", title: latest.title }, latest.text),
+      ),
+      h("td", {}, w.tracked && c.selected && c.policy ? h("span", { class: "policy", title: c.policy }, c.policy) : ""),
+      i === 0 && flags,
+      h("td", { class: "update" }, updateControl(w, c)),
+    );
+  });
+
+  return h(
+    "tbody",
+    {
+      class: "workload" + (state.route.workload === key ? " open" : ""),
+      onclick: (e) => {
+        if (e.target.closest("button, input, a, label, select")) return;
+        location.hash = L.routeTo("deploy", key);
+      },
+    },
+    rows,
+  );
+}
+
+function updateControl(w, c) {
+  const cell = L.updateCell(w, c);
+  if (cell.kind === "text") return h("span", { class: "uptodate", title: cell.title }, cell.label);
+  if (cell.kind === "button") {
+    return h(
+      "button",
+      { type: "button", class: "btn", disabled: !cell.enabled, title: cell.enabled ? `Release ${cell.tag}` : cell.reason, onclick: () => askRelease(w, c, cell.tag) },
+      cell.label,
+    );
+  }
+  return h(
+    "button",
+    { type: "button", class: "link", disabled: !cell.enabled, title: cell.enabled ? "Choose a tag to release" : cell.reason, onclick: () => askTag(w, c) },
+    cell.label,
+  );
+}
+
+// ---- workload detail (UI-7) ----
+
+function closeDrawer() {
+  if (state.route.workload) location.hash = L.routeTo("deploy");
+}
+
+function renderDrawer() {
+  const drawer = $("detail");
+  const key = state.route.workload;
+  if (!key) {
+    drawer.hidden = true;
+    fill(drawer);
+    return;
+  }
+  const close = h("button", { type: "button", class: "x", "aria-label": "Close", title: "Close (Esc)", onclick: closeDrawer }, icon("close"));
+  const w = state.workloads.find((x) => L.workloadKey(x) === key);
+  drawer.hidden = false;
+  if (!w) {
+    fill(drawer,
+      h("div", { class: "drawer-head" }, h("h2", {}, key), close),
+      h("p", { class: "source" }, "This workload is not in the list. It may have been deleted, or you may not view its namespace."),
+    );
+    return;
+  }
+
+  const d = L.detailView(w, state.history);
+  const scroll = drawer.scrollTop;
+  const action = (a, iconName) =>
+    h(
+      "button",
+      { type: "button", class: "btn", disabled: !a.enabled, title: a.enabled ? "" : a.reason, onclick: () => askAction(a.action, w) },
+      iconName && icon(iconName),
+      a.label,
+    );
+
+  const src = d.source;
+  fill(drawer,
+    h("div", { class: "drawer-head" }, h("h2", {}, d.id.prefix, h("strong", {}, d.id.name)), close),
+    src
+      ? h(
+          "p",
+          { class: "source" },
+          h("span", { class: "mono" }, src.repository),
+          ` · branch ${src.branch}`,
+          src.path && ` · ${src.path}`,
+          ` · Kustomization ${src.kustomization}`,
+          src.inSync ? " · in sync" : " · not in sync yet",
+        )
+      : h("p", { class: "source" }, d.block),
+    h("div", { class: "actions" }, action(d.actions.automate, "auto"), action(d.actions.lock, "lock"), action(d.actions.policy), action(d.actions.track)),
+    w.pending && h("div", { class: "note-box pending" }, icon("clock"), L.pendingLabel(w.pending)),
+    d.lock && h("div", { class: "note-box lock" }, icon("lock"), d.lock),
+    src && d.block && !w.pending && h("div", { class: "note-box" }, d.block),
+    noticeList(w),
+    h("h3", {}, w.containers.length === 1 ? "Container" : "Containers"),
+    ...d.containers.map((c) => containerCard(w, c)),
+    h("h3", {}, "History"),
+    drawerHistory(d.history),
+  );
+  drawer.scrollTop = scroll;
+}
+
+function noticeList(w) {
+  const notes = L.notices(w);
+  if (!notes.length) return "";
+  return h("ul", { class: "notices" }, ...notes.map((n) => h("li", { class: n.level }, n.text)));
+}
+
+function containerCard(w, c) {
+  const raw = w.containers.find((x) => x.name === c.name);
+  const draftKey = `${L.workloadKey(w)}/${c.name}`;
+  const other = h("input", {
+    type: "text",
+    placeholder: "another tag",
+    "aria-label": `Another tag for ${c.name}`,
+    autocomplete: "off",
+    spellcheck: "false",
+    value: state.drafts[draftKey] || "",
+    oninput: (e) => {
+      state.drafts[draftKey] = e.target.value;
+    },
+    onkeydown: (e) => {
+      if (e.key === "Enter") releaseOther();
+    },
+  });
+  const releaseOther = () => {
+    const tag = other.value.trim();
+    if (!L.validTag(tag)) {
+      toast("That is not a valid image tag.", "error");
+      other.focus();
+      return;
+    }
+    askRelease(w, raw, tag);
+  };
+  const releaseButton = (onclick, title) =>
+    h("button", { type: "button", class: "btn", disabled: !c.update.enabled, title: c.update.enabled ? title : c.update.reason, onclick }, "Release");
+
+  const meta = [c.policy && `Policy ${c.policy}`, c.lastScan && `scanned ${L.ago(c.lastScan)}`, !c.policy && !w.tracked && "Not tracked: Flux is not scanning this image"]
+    .filter(Boolean)
+    .join(" · ");
+
+  return h(
+    "div",
+    { class: "container" },
+    h(
+      "div",
+      { class: "container-head" },
+      h("span", { class: "name" }, c.name),
+      c.init && h("span", { class: "init" }, "init"),
+      h("div", { class: "img mono" }, c.image),
+      meta && h("div", { class: "meta" }, meta),
+      !c.update.enabled && c.update.reason && h("div", { class: "meta" }, c.update.reason),
+    ),
+    h(
+      "ul",
+      { class: "releases" },
+      ...c.releases.map((r) =>
+        h(
+          "li",
+          {},
+          h(
+            "span",
+            { class: "what" },
+            tagChip(r.tag, r.running ? c.tagState : r.latest ? "latest" : "plain"),
+            r.running && h("span", { class: "mark" }, "running"),
+            r.latest && h("span", { class: "mark" }, "latest"),
+          ),
+          !r.running && releaseButton(() => askRelease(w, raw, r.tag), `Release ${r.tag}`),
+        ),
+      ),
+      !c.tag && !c.releases.length && h("li", {}, h("span", { class: "notag" }, "No tag specified")),
+      c.update.enabled && h("li", {}, other, releaseButton(releaseOther, "Release the tag typed here")),
     ),
   );
 }
 
-const COLUMNS = [
-  ["c-workload", "Workload"],
-  ["c-automate", "Automation"],
-  ["c-container", "Container"],
-  ["c-image", "Image"],
-  ["c-tag", "Running"],
-  ["c-tag", "Latest"],
-  ["c-status", "Status"],
-  ["c-action", ""],
-];
-
-function renderNamespace(group) {
-  const n = group.workloads.length;
+function timelineItem(r) {
   return h(
-    "section",
-    { class: "ns" },
-    h("h2", {}, h("span", { class: "label" }, "Namespace"), group.namespace, h("span", { class: "count" }, `${n} workload${n === 1 ? "" : "s"}`)),
+    "li",
+    {},
+    r.applied ? icon("check", { label: "Applied", cls: "dot" }) : icon("clock", { label: "Waiting for Flux", cls: "dot waiting" }),
+    h(
+      "div",
+      {},
+      h("div", {}, r.what, r.reason && `: ${r.reason}`),
+      ...r.changes.map(changeLine),
+      h("div", { class: "when", title: new Date(r.at).toLocaleString() }, [r.who, r.when, r.sha].filter(Boolean).join(" · ")),
+    ),
+  );
+}
+
+function drawerHistory(entries) {
+  if (!state.historyLoaded) return h("p", { class: "muted" }, "Loading…");
+  if (!entries.length) return h("p", { class: "muted" }, "No changes to this workload in the recent Git history.");
+  return h("ul", { class: "timeline" }, ...L.historyRows(entries.slice(0, 12)).map(timelineItem));
+}
+
+function changeLine(c) {
+  return h(
+    "div",
+    { class: "change" },
+    c.label && h("span", { class: "label" }, c.label),
+    c.old ? h("span", { class: "tag plain" }, c.old) : h("span", { class: "note" }, "none"),
+    h("span", { class: "arrow" }, "→"),
+    h("span", { class: "tag latest" }, c.new),
+  );
+}
+
+// ---- History (UI-11) ----
+
+function renderHistory() {
+  const head = h(
+    "div",
+    { class: "page-head" },
+    h("h1", {}, "History"),
+    h("span", { class: "lede" }, "Every change made here or by Flux's automation, read from the Git log."),
+  );
+  const errors = state.historyErrors.map((e) =>
+    h("div", { class: "banner" }, e.repository ? `Cannot read ${L.repoLabel(e.repository)} (branch ${e.branch}): ${e.message}` : e.message),
+  );
+  if (!state.historyLoaded) {
+    fill($("history"), head, h("p", { class: "empty" }, "Loading history…"));
+    return;
+  }
+  const rows = L.historyRows(state.history);
+  if (!rows.length) {
+    fill($("history"), head, ...errors, h("p", { class: "empty" }, "No changes yet. Automate a workload or release an update, and it shows up here."));
+    return;
+  }
+  fill($("history"),
+    head,
+    ...errors,
     h(
       "div",
       { class: "card" },
       h(
         "table",
-        {},
-        h("colgroup", {}, COLUMNS.map(([cls]) => h("col", { class: cls }))),
-        h("thead", {}, h("tr", {}, COLUMNS.map(([, label]) => h("th", { scope: "col" }, label)))),
-        group.workloads.map(renderWorkload),
+        { class: "history" },
+        h("colgroup", {}, ...["h-when", "h-who", "h-what", "h-changes", "h-sha", "h-state"].map((c) => h("col", { class: c }))),
+        h("thead", {}, h("tr", {}, ...["When", "Who", "What", "Changes", "Commit", "Flux"].map((t) => h("th", {}, t)))),
+        h(
+          "tbody",
+          {},
+          ...rows.map((r) =>
+            h(
+              "tr",
+              {},
+              h("td", { title: new Date(r.at).toLocaleString() }, r.when),
+              h("td", {}, r.who),
+              h("td", {}, h("div", {}, r.what, r.reason && `: ${r.reason}`), ...r.workloads.map((w) => h("div", { class: "sub" }, w))),
+              h("td", {}, ...r.changes.map(changeLine)),
+              h("td", { title: `${r.commit}\n${r.where}` }, h("span", { class: "mono" }, r.sha)),
+              h(
+                "td",
+                {},
+                h("span", { class: "state " + (r.applied ? "applied" : "waiting") }, icon(r.applied ? "check" : "clock"), r.state),
+              ),
+            ),
+          ),
+        ),
       ),
     ),
   );
 }
 
-function renderWorkload(w) {
-  const ctl = L.controls(w);
-  const rows = w.containers.map((c, i) =>
-    h(
-      "tr",
-      { class: "container" },
-      i === 0 && workloadCell(w),
-      i === 0 && automationCell(w, ctl),
-      h("td", {}, c.name, c.init && h("span", { class: "init" }, "init")),
-      h("td", { class: "image" }, c.image),
-      h("td", {}, h("div", { class: "tag" }, c.tag || "—"), c.digest && h("div", { class: "sub mono", title: c.digest }, c.digest.slice(0, 19) + "…")),
-      latestCell(w, c),
-      h("td", {}, h("span", { class: "badge s-" + c.status, title: c.message || undefined }, L.STATUS_LABELS[c.status] || c.status)),
-      actionCell(w, c, ctl),
-    ),
-  );
-  const notes = L.notices(w);
-  if (notes.length) {
-    rows.push(
-      h("tr", { class: "notes" }, h("td", { colspan: COLUMNS.length - 2 }, h("ul", { class: "notices" }, notes.map((n) => h("li", { class: n.level }, n.text))))),
-    );
-    // The first two cells span the note row as well.
+// ---- Setup (UI-12) ----
+
+function renderSetup(sv) {
+  const root = $("setup");
+  if (!sv.total) {
+    fill(root, h("p", { class: "empty" }, "Checking the cluster…"));
+    return;
   }
-  const span = rows.length;
-  for (const cell of rows[0].querySelectorAll("td[data-span]")) cell.rowSpan = span;
-  return h("tbody", { class: "workload" }, rows);
-}
-
-function workloadCell(w) {
-  const src = w.source;
-  const block = L.writeBlock(w);
-  return h(
-    "td",
-    { "data-span": "" },
-    h("div", { class: "wname" }, w.name),
-    src.writable &&
+  fill(root,
+    h(
+      "div",
+      { class: "page-head" },
+      h("h1", {}, sv.ready ? "Image automation is set up" : "Set up image automation"),
+      h("span", { class: "lede" }, `${sv.done} of ${sv.total} steps done`),
+    ),
+    sv.ready &&
       h(
         "div",
-        { class: "source", title: `${L.repoLabel(src.url)} · Kustomization ${src.kustomization} · GitRepository ${src.gitRepository}` },
-        `${L.repoShort(src.url)} @ ${src.branch}`,
-        src.path && src.path !== "./" ? ` · ${src.path}` : "",
+        { class: "allset" },
+        icon("check"),
+        h("div", {}, h("strong", {}, "Everything is in place."), " Pick a workload on the Deploy page and automate it, or release an update by hand."),
+        h("a", { class: "primary", href: L.routeTo("deploy") }, "Go to Deploy"),
       ),
-    w.pending && h("div", { class: "pending", title: "Commit " + w.pending.commit }, L.pendingLabel(w.pending)),
-    block && !w.pending && h("div", { class: "blocked" }, block),
-  );
-}
-
-function automationCell(w, ctl) {
-  const a = ctl.automate;
-  const box = h("input", {
-    type: "checkbox",
-    checked: a.checked,
-    disabled: !a.enabled,
-    "aria-label": `Automate ${w.namespace}/${w.name}`,
-    onclick: (ev) => {
-      // The box only changes once Git has: ask first, then reload.
-      ev.preventDefault();
-      w.automated ? ask("deautomate", w) : ask("automate", w);
-    },
-  });
-  box.checked = !!a.checked;
-  const links = [];
-  if (!w.tracked) links.push(linkButton("Track only", ctl.track, () => ask("track", w)));
-  else links.push(linkButton("Untrack", ctl.untrack, () => ask("untrack", w)));
-  return h(
-    "td",
-    { "data-span": "" },
-    h("label", { class: "automate" + (a.enabled ? "" : " off"), title: a.reason || undefined }, box, "Automate"),
-    w.tracked &&
-      h(
-        "div",
-        { class: "policy" },
-        h("code", { title: "Policy" }, L.currentPolicy(w)),
-        linkButton("Edit", ctl.policy, () => ask("policy", w)),
+    h(
+      "ol",
+      { class: "stepbar", "aria-label": "Progress" },
+      ...sv.steps.map((s) =>
+        h("li", { class: s.state === "done" ? "done" : s.current ? "current" : "", "aria-current": s.current ? "step" : null }, s.state === "done" && icon("check"), s.title),
       ),
-    h("div", { class: "rowlinks" }, links),
+    ),
+    ...sv.steps.map(stepCard),
   );
 }
 
-function latestCell(w, c) {
-  if (!c.selected && w.tracked) return h("td", {}, h("div", { class: "sub" }, "not selected"));
-  if (!w.tracked) return h("td", {}, h("div", { class: "tag muted" }, "—"));
+function stepCard(s) {
+  const open = s.state !== "blocked";
   return h(
-    "td",
-    {},
-    h("div", { class: "tag" + (c.latest && c.latest !== c.tag ? " newer" : "") }, c.latest || "—"),
-    c.policy && c.policy !== L.currentPolicy(w) && h("div", { class: "sub mono" }, c.policy),
-    c.lastScan && h("div", { class: "sub", title: new Date(c.lastScan).toLocaleString() }, "scanned " + ago(c.lastScan)),
+    "section",
+    { class: `step ${s.state}` + (s.current ? " current" : "") },
+    h("div", { class: "num" }, s.state === "done" ? icon("check", { label: "Done" }) : s.number),
+    h(
+      "div",
+      { class: "body" },
+      h("h2", {}, s.title),
+      h("p", {}, s.detail),
+      open && (s.sources || []).length > 0 && h("ul", { class: "sources" }, ...s.sources.map((src) => sourceCheck(s, src))),
+      open && fixes(s.id, s.fixes || []),
+      open && s.waiting && s.state !== "done" && h("div", { class: "waiting-line" }, h("span", { class: "pulse" }), s.waiting),
+    ),
   );
 }
 
-function actionCell(w, c, ctl) {
-  const offer = L.updateOffer(w, c);
-  if (!offer) return h("td", {});
-  if (offer.passive) return h("td", {}, h("span", { class: "passive" }, offer.label));
-  const u = ctl.update[c.name];
+const SOURCE_STATES = { ok: "can push", denied: "read-only", error: "check failed" };
+
+function sourceCheck(step, src) {
   return h(
-    "td",
+    "li",
     {},
     h(
-      "button",
-      {
-        class: "small" + (offer.emphasis ? " emphasis" : ""),
-        type: "button",
-        disabled: !u.enabled,
-        title: u.reason || undefined,
-        onclick: () => ask("update", w, { container: c.name, tag: offer.tag }),
+      "div",
+      { class: "row" },
+      h("span", { class: "pill " + src.state }, SOURCE_STATES[src.state] || src.state),
+      h("span", { class: "mono" }, L.repoLabel(src.url)),
+      h("span", { class: "muted" }, `branch ${src.branch} · GitRepository ${src.gitRepository}`),
+    ),
+    src.message && src.state !== "ok" && h("div", { class: "msg" }, src.message),
+    fixes(`${step.id}:${src.gitRepository}`, src.fixes || []),
+  );
+}
+
+// fixes shows the ways out of a step. Several ways are tabs, like the
+// "Standard | Helm" choice of an install command.
+function fixes(id, list) {
+  if (!list.length) return "";
+  if (list.length === 1) return h("div", { class: "fix alone" }, ...fixBody(list[0]));
+  const picked = list.find((f) => f.label === state.fixTab[id]) || list[0];
+  return h(
+    "div",
+    {},
+    h(
+      "div",
+      { class: "tabs", role: "tablist" },
+      ...list.map((f) =>
+        h(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            "aria-selected": String(f === picked),
+            onclick: () => {
+              state.fixTab[id] = f.label;
+              render();
+            },
+          },
+          f.label,
+        ),
+      ),
+    ),
+    h("div", { class: "fix", role: "tabpanel" }, ...fixBody(picked)),
+  );
+}
+
+function fixBody(f) {
+  return [f.intro && h("p", {}, f.intro), f.text && codeBlock(f.text, f.kind), f.outro && h("p", {}, f.outro)];
+}
+
+function codeBlock(text, kind) {
+  const pre = h("pre", { tabindex: "0" }, text);
+  const label = h("span", {}, "Copy");
+  const button = h(
+    "button",
+    {
+      type: "button",
+      class: "copy",
+      title: kind === "key" ? "Copy the public key" : kind === "yaml" ? "Copy the manifest" : "Copy the command",
+      onclick: async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          label.textContent = "Copied";
+        } catch {
+          // No clipboard access: select the text so it can be copied by hand.
+          const range = document.createRange();
+          range.selectNodeContents(pre);
+          const sel = getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          label.textContent = "Selected";
+        }
+        setTimeout(() => {
+          label.textContent = "Copy";
+        }, 2000);
       },
-      offer.label,
+    },
+    icon("copy"),
+    label,
+  );
+  return h("div", { class: "code" }, pre, button);
+}
+
+// ---- the dialog: say what will happen, show the plan, then commit ----
+//
+// Every write goes through two looks (UI-2, UI-9): what the action means and
+// where it commits, then the dry run's plan — the exact lines Git will get.
+// Nothing is committed before the second confirmation.
+
+const dlg = { spec: null, stage: "", req: null, read: null, token: 0, busy: false };
+
+function ask(spec) {
+  dlg.spec = spec;
+  dlg.req = null;
+  dlg.busy = false;
+  $("dialog-title").textContent = spec.title;
+  if (spec.form) stageForm();
+  else {
+    dlg.req = spec.request();
+    stagePlan();
+  }
+  if (!$("dialog").open) $("dialog").showModal();
+}
+
+function dialogError(err) {
+  const box = $("dialog-error");
+  if (!err) {
+    box.hidden = true;
+    fill(box);
+    return;
+  }
+  const reasons = (err.reasons || []).filter((r) => r.message && r.message !== err.message);
+  fill(box,
+    typeof err === "string" ? err : err.message,
+    reasons.length > 0 &&
+      h("ul", {}, ...reasons.map((r) => h("li", {}, [r.workload, r.container].filter(Boolean).join(" "), r.workload || r.container ? ": " : "", r.message))),
+  );
+  box.hidden = false;
+}
+
+function dialogLines() {
+  const { lines, extra } = dlg.spec;
+  return [...lines.map((line, i) => h("p", { class: i === 0 ? "where" : "" }, line)), extra ? extra() : ""];
+}
+
+function stageForm() {
+  dlg.stage = "form";
+  dlg.token++;
+  dialogError(null);
+  const body = $("dialog-body");
+  fill(body, ...dialogLines());
+  dlg.read = dlg.spec.form(body);
+  $("dialog-plan").hidden = true;
+  $("dialog-back").hidden = true;
+  $("dialog-cancel").textContent = "Cancel";
+  const confirm = $("dialog-confirm");
+  confirm.hidden = false;
+  confirm.disabled = false;
+  confirm.textContent = "Review the change";
+  const first = body.querySelector("input");
+  if (first) setTimeout(() => first.focus(), 0);
+}
+
+async function stagePlan() {
+  dlg.stage = "plan";
+  const token = ++dlg.token;
+  dialogError(null);
+  fill($("dialog-body"), ...dialogLines());
+  const plan = $("dialog-plan");
+  plan.hidden = false;
+  fill(plan, h("p", { class: "muted" }, "Working out what the commit would change…"));
+  $("dialog-back").hidden = !dlg.spec.form;
+  $("dialog-cancel").textContent = "Cancel";
+  const confirm = $("dialog-confirm");
+  confirm.hidden = false;
+  confirm.disabled = true;
+  confirm.textContent = dlg.spec.confirm;
+
+  let view;
+  try {
+    view = L.planView(await send(L.dryRun(dlg.req)));
+  } catch (err) {
+    if (token !== dlg.token) return;
+    plan.hidden = true;
+    confirm.hidden = true;
+    dialogError(err);
+    return;
+  }
+  if (token !== dlg.token) return;
+  if (!view.changed) {
+    fill(plan, h("div", { class: "nothing" }, "Git already says this. There is nothing to commit."));
+    confirm.hidden = true;
+    $("dialog-cancel").textContent = "Close";
+    return;
+  }
+  fill(plan, ...view.plans.filter((p) => p.changed).map(planBlock));
+  confirm.disabled = false;
+  confirm.focus();
+}
+
+function planBlock(p) {
+  return h(
+    "div",
+    {},
+    h("h3", {}, `Commit to ${p.where}`),
+    h("div", { class: "subject" }, p.subject, p.author && h("span", { class: "muted" }, ` — ${p.author}`)),
+    ...p.files.map((f) =>
+      h(
+        "div",
+        { class: "file" },
+        h("div", { class: "path" }, f.path),
+        h(
+          "div",
+          { class: "diff" },
+          ...f.lines.map((l) => h("div", { class: "line " + l.cls }, h("span", { class: "no" }, l.line), h("span", { class: "op" }, l.op), h("span", {}, l.text))),
+        ),
+      ),
     ),
   );
 }
 
-function linkButton(label, ctl, onclick) {
-  return h("button", { class: "link", type: "button", disabled: !ctl.enabled, title: ctl.reason || undefined, onclick }, label);
-}
-
-function ago(iso) {
-  const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
-  if (s < 90) return `${s}s ago`;
-  if (s < 5400) return `${Math.round(s / 60)}m ago`;
-  if (s < 129600) return `${Math.round(s / 3600)}h ago`;
-  return `${Math.round(s / 86400)}d ago`;
-}
-
-// ---- dialogs ----
-
-const POLICY_HINT =
-  "semver:^1.2.0 · semver:* · glob:main-* · regexp:^v\\d+$ · numerical:asc · alphabetical:desc";
-
-// ask opens the confirmation for an action; nothing is sent before the user
-// confirms (UI-2).
-function ask(action, w, detail = {}) {
-  const text = L.confirmation(action, w, state.me, detail);
-  const body = [h("p", { class: "where" }, text.lines[0]), ...text.lines.slice(1).map((l) => h("p", {}, l))];
-  let build;
-
-  if (action === "automate" || action === "track" || action === "policy") {
-    const input = h("input", { id: "f-policy", type: "text", value: L.currentPolicy(w), autocomplete: "off", spellcheck: "false" });
-    body.push(
-      h("div", { class: "field" }, h("label", { for: "f-policy" }, "Policy"), input, h("div", { class: "hint" }, POLICY_HINT)),
-    );
-    build = () => {
-      const automated = action === "automate" ? true : action === "track" ? false : !!w.automated;
-      const req = L.automationRequest(w, automated, input.value);
-      if (action === "policy" && !("policy" in req.body)) throw new Error("The policy is unchanged.");
-      return req;
-    };
-  } else if (action === "update") {
-    const c = w.containers.find((c) => c.name === detail.container);
-    const choices = L.tagChoices(c);
-    const input = h("input", { id: "f-tag", type: "text", value: detail.tag || "", autocomplete: "off", spellcheck: "false", placeholder: c.tag });
-    const buttons = choices.map((t) =>
-      h("button", { type: "button", class: "small", "aria-pressed": String(t === input.value), onclick: () => pick(t) }, t),
-    );
-    const pick = (t) => {
-      input.value = t;
-      mark();
-    };
-    const mark = () => buttons.forEach((b) => b.setAttribute("aria-pressed", String(b.textContent === input.value.trim())));
-    input.addEventListener("input", mark);
-    body.push(
-      h(
-        "div",
-        { class: "field" },
-        h("label", { for: "f-tag" }, `New tag for ${c.name} (running ${c.tag || "untagged"})`),
-        input,
-        choices.length
-          ? h("div", { class: "hint" }, "Tags from Flux's last scan — or type any tag:")
-          : h("div", { class: "hint" }, w.tracked ? "No other tags are known yet; type any tag." : "This workload is not scanned; type any tag."),
-        choices.length ? h("div", { class: "choices" }, buttons) : null,
-      ),
-    );
-    build = () => {
-      if (!L.validTag(input.value)) throw new Error("That is not a valid image tag.");
-      if (input.value.trim() === c.tag) throw new Error(`${c.name} already runs ${c.tag}.`);
-      return L.updateRequest(w, c.name, input.value);
-    };
-  } else if (action === "untrack") {
-    build = () => L.untrackRequest(w);
-  } else {
-    build = () => L.automationRequest(w, false);
+async function submitDialog(e) {
+  e.preventDefault();
+  if (dlg.busy || !dlg.spec) return;
+  if (dlg.stage === "form") {
+    const got = dlg.read();
+    if (got.error) {
+      dialogError(got.error);
+      return;
+    }
+    dlg.req = got.req;
+    stagePlan();
+    return;
   }
-
-  openDialog(text.title, body, text.confirm, async () => {
-    const req = build();
-    const res = await api(req.method, req.path, req.body);
-    if (res.changed) toast(`Committed ${L.shortSHA(res.commit)} to ${w.source.branch}. Waiting for Flux to apply it.`);
-    else toast("Git already says so — nothing to commit.");
-  });
-}
-
-let submit = null;
-
-function openDialog(title, body, confirm, onConfirm) {
-  $("dialog-title").textContent = title;
-  $("dialog-body").replaceChildren(...body);
-  $("dialog-confirm").textContent = confirm;
-  showDialogError(null);
-  setBusy(false);
-  submit = onConfirm;
-  $("dialog").showModal();
-  const first = $("dialog-body").querySelector("input");
-  (first || $("dialog-confirm")).focus();
-  if (first) first.select();
-}
-
-function setBusy(busy) {
-  $("dialog-confirm").disabled = busy;
-  $("dialog-cancel").disabled = busy;
-}
-
-function showDialogError(err) {
-  const box = $("dialog-error");
-  box.hidden = !err;
-  if (!err) return box.replaceChildren();
-  const reasons = (err.reasons || []).map((r) => h("li", {}, `${r.reason}${r.container ? ` (${r.container})` : ""}: ${r.message}`));
-  box.replaceChildren(err.message, reasons.length ? h("ul", {}, reasons) : null);
-}
-
-$("dialog-form").addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  if (!submit) return;
-  setBusy(true);
-  showDialogError(null);
+  const confirm = $("dialog-confirm");
+  dlg.busy = true;
+  confirm.disabled = true;
+  confirm.textContent = "Committing…";
   try {
-    await submit();
+    const res = await send(dlg.req);
     $("dialog").close();
+    toast(res.changed === false ? "Nothing to commit: Git already says so." : `Committed ${L.shortSHA(res.commit)}. Waiting for Flux to apply it.`);
+    state.selected.clear();
     refresh();
   } catch (err) {
-    showDialogError(err);
-    setBusy(false);
+    confirm.disabled = false;
+    confirm.textContent = dlg.spec.confirm;
+    dialogError(err);
+  } finally {
+    dlg.busy = false;
   }
-});
+}
 
+function field(label, input, hint) {
+  return h("div", { class: "field" }, h("label", { for: input.id }, label), input, hint && h("div", { class: "hint" }, hint));
+}
+
+function askAction(action, w) {
+  const text = L.confirmation(action, w, state.me);
+  switch (action) {
+    case "automate":
+      return ask({ ...text, request: () => L.automationRequest(w, true) });
+    case "deautomate":
+    case "track":
+      return ask({ ...text, request: () => L.automationRequest(w, false) });
+    case "untrack":
+      return ask({ ...text, request: () => L.untrackRequest(w) });
+    case "unlock":
+      return ask({ ...text, request: () => L.lockRequest(w, false) });
+    case "lock":
+      return ask({
+        ...text,
+        form: (body) => {
+          const input = h("input", { id: "f-reason", type: "text", maxlength: L.MAX_LOCK_MESSAGE, autocomplete: "off", placeholder: "for example: holding 1.4 until the migration is done" });
+          body.append(field("Why? (optional)", input, "Shown to everyone who looks at this workload, and recorded in the commit."));
+          return () => (L.validLockMessage(input.value) ? { req: L.lockRequest(w, true, input.value) } : { error: `Keep the reason on one line, ${L.MAX_LOCK_MESSAGE} characters at most.` });
+        },
+      });
+    case "policy":
+      return ask({
+        ...text,
+        form: (body) => {
+          const current = L.currentPolicy(w);
+          const input = h("input", { id: "f-policy", type: "text", value: current, autocomplete: "off", spellcheck: "false" });
+          const pick = (p) => h("button", { type: "button", class: "btn", onclick: () => ((input.value = p), input.focus()) }, p);
+          body.append(
+            field("Policy", input, "Which tags count as newer: semver:<range>, glob:<pattern>, regexp:<pattern>, numerical or alphabetical."),
+            h("div", { class: "choices" }, ...["semver:*", "semver:^1.0.0", "semver:~1.4", "glob:main-*", "numerical"].map(pick)),
+          );
+          return () => {
+            const req = L.automationRequest(w, !!w.automated, input.value);
+            if (!input.value.trim()) return { error: "Type a policy." };
+            if (!req.body.policy) return { error: `${current} is already the policy.` };
+            return { req };
+          };
+        },
+      });
+  }
+  throw new Error("unknown action " + action);
+}
+
+function tagChange(c, tag) {
+  return h(
+    "div",
+    { class: "change" },
+    h("span", { class: "label" }, c.name),
+    c.tag ? h("span", { class: "tag plain" }, c.tag) : h("span", { class: "note" }, "no tag"),
+    h("span", { class: "arrow" }, "→"),
+    h("span", { class: "tag latest" }, tag),
+  );
+}
+
+// askRelease releases one known tag: straight to the plan.
+function askRelease(w, c, tag) {
+  ask({
+    ...L.confirmation("update", w, state.me, { container: c.name }),
+    extra: () => tagChange(c, tag),
+    request: () => L.updateRequest(w, c.name, tag),
+  });
+}
+
+// askTag asks which tag to release first.
+function askTag(w, c) {
+  ask({
+    ...L.confirmation("update", w, state.me, { container: c.name }),
+    form: (body) => {
+      const input = h("input", { id: "f-tag", type: "text", autocomplete: "off", spellcheck: "false", placeholder: c.tag || "tag" });
+      const choices = L.tagChoices(c);
+      body.append(
+        field(`Tag for ${L.imageShort(c.image)}`, input, c.tag ? `Running now: ${c.tag}` : "No tag is set in Git yet."),
+        choices.length > 0 &&
+          h("div", { class: "choices" }, ...choices.map((t) => h("button", { type: "button", class: "btn", onclick: () => ((input.value = t), input.focus()) }, t))),
+      );
+      return () => {
+        const tag = input.value.trim();
+        if (!L.validTag(tag)) return { error: "That is not a valid image tag." };
+        if (tag === c.tag) return { error: `${tag} is the tag already running.` };
+        return { req: L.updateRequest(w, c.name, tag) };
+      };
+    },
+  });
+}
+
+// askReleaseAll releases every available update, or the selected ones, in
+// one commit per repository (UI-10).
+function askReleaseAll() {
+  // What is hidden by the search or the filter is left alone.
+  const items = L.releaseCandidates(L.filterWorkloads(state.workloads, state.filter), state.selected);
+  if (!items.length) return;
+  ask({
+    ...L.releaseConfirmation(items, state.me),
+    extra: () =>
+      h(
+        "ul",
+        { class: "updates" },
+        ...items.map(({ w, c, tag }) => h("li", {}, h("span", {}, L.workloadId(w).text), tagChange(c, tag))),
+      ),
+    request: () => L.releaseRequest(items),
+  });
+}
+
+// ---- wiring ----
+
+$("dialog-form").addEventListener("submit", submitDialog);
 $("dialog-cancel").addEventListener("click", () => $("dialog").close());
+$("dialog-back").addEventListener("click", stageForm);
 $("dialog").addEventListener("close", () => {
-  submit = null;
+  dlg.token++;
+  dlg.spec = null;
 });
 
-// ---- start ----
+$("filter").addEventListener("input", (e) => {
+  state.filter.text = e.target.value;
+  render();
+});
+$("kind").append(...L.KINDS.map(([kind, label]) => h("option", { value: kind }, kind === "all" ? "All workloads" : label)));
+$("kind").addEventListener("change", (e) => setKind(e.target.value));
+$("release-all").addEventListener("click", askReleaseAll);
 
-$("filter").addEventListener("input", (ev) => {
-  state.filter.text = ev.target.value;
-  if (state.loaded) render();
+addEventListener("hashchange", () => {
+  const had = wantsHistory();
+  render();
+  // History is only fetched for the views that show it.
+  if (wantsHistory() && (!had || !state.historyLoaded)) refresh();
+});
+addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("dialog").open && state.route.workload) closeDrawer();
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refresh();
 });
 
 $("logout").addEventListener("click", async () => {
@@ -450,10 +1091,6 @@ $("logout").addEventListener("click", async () => {
   }
 });
 
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) refresh();
-});
-
 async function start() {
   try {
     state.me = await api("GET", "/api/v1/me");
@@ -461,13 +1098,12 @@ async function start() {
     if (err.status !== 401) banner(err.message);
     return;
   }
-  $("user").replaceChildren(
+  fill($("user"),
     state.me.name || state.me.username,
-    state.me.authDisabled && h("span", { class: "dev", title: "Started with --insecure-no-auth: everyone is this user" }, "auth disabled"),
+    state.me.authDisabled ? h("span", { class: "dev", title: "Started with --insecure-no-auth: everyone is this user" }, "auth disabled") : "",
   );
-  $("user").title = state.me.username;
   $("logout").hidden = !!state.me.authDisabled;
-  renderKinds();
+  state.route = L.parseRoute(location.hash, null);
   refresh();
 }
 

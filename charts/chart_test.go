@@ -219,6 +219,7 @@ func TestChart(t *testing.T) {
 			"image.toolkit.fluxcd.io/imagerepositories":      all,
 			"image.toolkit.fluxcd.io/imagepolicies":          all,
 			"image.toolkit.fluxcd.io/imageupdateautomations": all,
+			"fluxcd.controlplane.io/fluxinstances":           {"get", "list"},
 			"authorization.k8s.io/subjectaccessreviews":      {"create"},
 			"/events":              {"create", "patch"},
 			"events.k8s.io/events": {"create", "patch"},

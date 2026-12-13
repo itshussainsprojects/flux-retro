@@ -36,8 +36,8 @@ type RepoRef struct {
 
 // Identity is a Git author or committer.
 type Identity struct {
-	Name  string
-	Email string
+	Name  string `json:"name"`
+	Email string `json:"email"`
 }
 
 // Commit describes the commit to make for a change.

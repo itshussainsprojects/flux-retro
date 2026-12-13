@@ -72,3 +72,14 @@ Enabled with `--legacy-annotations`.
   unrelated annotations are untouched. A request that names no policy leaves
   an existing `P/policy` as it is; a request that names the default policy
   removes the key. Untracking removes every `P/` annotation.
+
+## Locking
+
+- **ANN-16** `P/locked: "true"` locks a workload: neither automation nor a
+  manual tag change may alter its images through flux-retro. `"false"` and an
+  absent key mean unlocked; any other value is invalid (ANN-2). Locking is
+  independent of tracking: `P/locked` alone does not make a workload tracked.
+- **ANN-17** Locking writes `P/locked: "true"`, `P/locked_user` (who locked
+  it) and, when a reason is given, `P/locked_msg`; without a reason an
+  existing `P/locked_msg` is removed. Unlocking removes all three. The user
+  and message are informational and never interpreted.

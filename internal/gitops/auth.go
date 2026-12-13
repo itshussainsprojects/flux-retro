@@ -25,7 +25,31 @@ type Credentials struct {
 	BearerToken string
 	CAFile      []byte
 	Identity    []byte // SSH private key, PEM
+	PublicKey   []byte // SSH public key, authorized_keys format (identity.pub)
 	KnownHosts  []byte
+}
+
+// AuthorizedKey returns the SSH public key to register with the Git host, in
+// authorized_keys format, or "" when there is none. The key is public; it is
+// safe to show (WEB-15).
+func (c Credentials) AuthorizedKey() string {
+	if pub := strings.TrimSpace(string(c.PublicKey)); pub != "" {
+		return pub
+	}
+	if len(c.Identity) == 0 {
+		return ""
+	}
+	var signer ssh.Signer
+	var err error
+	if c.Password != "" {
+		signer, err = ssh.ParsePrivateKeyWithPassphrase(c.Identity, []byte(c.Password))
+	} else {
+		signer, err = ssh.ParsePrivateKey(c.Identity)
+	}
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
 }
 
 // CredentialsFromSecret maps a secret's data to Credentials.
@@ -36,6 +60,7 @@ func CredentialsFromSecret(data map[string][]byte) Credentials {
 		BearerToken: string(data["bearerToken"]),
 		CAFile:      data["ca.crt"],
 		Identity:    data["identity"],
+		PublicKey:   data["identity.pub"],
 		KnownHosts:  data["known_hosts"],
 	}
 }

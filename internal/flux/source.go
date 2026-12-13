@@ -55,6 +55,8 @@ type Source struct {
 	Revision string // GitRepository artifact revision
 	SHA      string
 	InSync   bool // DSC-8
+	// AppliedSHA is the commit the Kustomization last applied.
+	AppliedSHA string
 }
 
 // Writable reports whether the workload can be written back to Git.
@@ -91,6 +93,7 @@ func Discover(ctx context.Context, c client.Reader, d *appsv1.Deployment) (Sourc
 		return s, err
 	}
 
+	s.AppliedSHA = RevisionSHA(ks.Status.LastAppliedRevision)
 	s.Locate = locate.Source{
 		Path:            ks.Spec.Path,
 		TargetNamespace: ks.Spec.TargetNamespace,

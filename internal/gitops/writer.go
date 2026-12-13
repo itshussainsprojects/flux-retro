@@ -53,9 +53,10 @@ type Edit struct {
 
 // Problem is a reason an Edit could not be carried out.
 type Problem struct {
-	Container string // "" when it concerns the whole workload
-	Reason    string
-	Message   string
+	Workload  string `json:"workload,omitempty"`  // namespace/name, set when several workloads are edited together
+	Container string `json:"container,omitempty"` // "" when it concerns the whole workload
+	Reason    string `json:"reason"`
+	Message   string `json:"message"`
 }
 
 func (p Problem) String() string {
@@ -70,6 +71,14 @@ type Outcome struct {
 	Head     string
 	Changed  bool // Apply: a commit was pushed. Check: a commit would be needed.
 	Problems []Problem
+	// Files is what Check found would change (GIT-13). Apply leaves it empty.
+	Files []FileDiff
+}
+
+// Step is one workload's part of a change that spans several workloads.
+type Step struct {
+	Target Target
+	Edit   Edit
 }
 
 // Writer performs workload operations against Git.
@@ -81,14 +90,46 @@ type Writer struct {
 // Check reports what Apply would do, without committing. See Repos.Inspect
 // for the meaning of wantSHA.
 func (w *Writer) Check(ctx context.Context, t Target, e Edit, wantSHA string) (Outcome, error) {
+	return w.CheckAll(ctx, []Step{{Target: t, Edit: e}}, wantSHA)
+}
+
+// CheckAll is Check for several workloads of one repository and branch.
+func (w *Writer) CheckAll(ctx context.Context, steps []Step, wantSHA string) (Outcome, error) {
 	var out Outcome
-	err := w.Repos.Inspect(ctx, t.Repo, t.Creds, wantSHA, func(head string, tree *Tree) error {
+	if len(steps) == 0 {
+		return out, errors.New("nothing to check")
+	}
+	first := steps[0].Target
+	err := w.Repos.Inspect(ctx, first.Repo, first.Creds, wantSHA, func(head string, tree *Tree) error {
 		out.Head = head
-		out.Problems = w.plan(tree, t, e)
-		out.Changed = len(out.Problems) == 0 && tree.Dirty()
-		return nil
+		out.Problems = w.planAll(tree, steps)
+		if len(out.Problems) > 0 {
+			return nil
+		}
+		out.Changed = tree.Dirty()
+		files, err := tree.diff()
+		out.Files = files
+		return err
 	})
 	return out, err
+}
+
+// planAll plans every step against the same tree, so that edits to a shared
+// file build on each other. With a single step, problems are not labelled.
+func (w *Writer) planAll(tree *Tree, steps []Step) []Problem {
+	var problems []Problem
+	for _, st := range steps {
+		if st.Target.Repo != steps[0].Target.Repo {
+			return []Problem{{Reason: yamledit.ReasonInternal, Message: "workloads of different repositories cannot share a commit"}}
+		}
+		for _, p := range w.plan(tree, st.Target, st.Edit) {
+			if len(steps) > 1 {
+				p.Workload = st.Target.Namespace + "/" + st.Target.Name
+			}
+			problems = append(problems, p)
+		}
+	}
+	return problems
 }
 
 // errProblems aborts a Change without committing.
@@ -96,9 +137,19 @@ var errProblems = errors.New("edit refused")
 
 // Apply carries out an Edit as one commit.
 func (w *Writer) Apply(ctx context.Context, t Target, e Edit, commit Commit) (Outcome, error) {
+	return w.ApplyAll(ctx, []Step{{Target: t, Edit: e}}, commit)
+}
+
+// ApplyAll carries out the edits of several workloads of one repository and
+// branch as a single commit, or none of them (GIT-14).
+func (w *Writer) ApplyAll(ctx context.Context, steps []Step, commit Commit) (Outcome, error) {
 	var out Outcome
-	res, err := w.Repos.Change(ctx, t.Repo, t.Creds, commit, func(tree *Tree) error {
-		out.Problems = w.plan(tree, t, e)
+	if len(steps) == 0 {
+		return out, errors.New("nothing to apply")
+	}
+	first := steps[0].Target
+	res, err := w.Repos.Change(ctx, first.Repo, first.Creds, commit, func(tree *Tree) error {
+		out.Problems = w.planAll(tree, steps)
 		if len(out.Problems) > 0 {
 			return errProblems
 		}

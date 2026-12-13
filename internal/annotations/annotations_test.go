@@ -233,3 +233,49 @@ func TestRender(t *testing.T) {
 		}
 	})
 }
+
+func TestLock(t *testing.T) {
+	c := Config{}
+	t.Run("ANN-16 locked true locks without tracking", func(t *testing.T) {
+		in := mustParse(t, c, map[string]string{p + "locked": "true", p + "locked_user": "jane", p + "locked_msg": "freeze"})
+		if !in.Locked || in.Tracked || in.Automated {
+			t.Fatalf("got %+v", in)
+		}
+		if in.LockedUser != "jane" || in.LockedMessage != "freeze" {
+			t.Fatalf("got user %q message %q", in.LockedUser, in.LockedMessage)
+		}
+	})
+	t.Run("ANN-16 false and absent are unlocked", func(t *testing.T) {
+		for _, ann := range []map[string]string{{p + "locked": "false"}, {p + "automated": "true"}} {
+			if in := mustParse(t, c, ann); in.Locked {
+				t.Fatalf("%v: locked", ann)
+			}
+		}
+	})
+	t.Run("ANN-16 other values are invalid", func(t *testing.T) {
+		if _, err := c.Parse(map[string]string{p + "locked": "yes"}); err == nil {
+			t.Fatal("expected an error")
+		}
+	})
+	t.Run("ANN-17 locking records who and why", func(t *testing.T) {
+		got := c.RenderLock(true, " jane@example.com ", "release freeze")
+		want := Change{Set: map[string]string{
+			p + "locked": "true", p + "locked_user": "jane@example.com", p + "locked_msg": "release freeze",
+		}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %+v", got)
+		}
+	})
+	t.Run("ANN-17 locking without a reason drops an old one", func(t *testing.T) {
+		got := c.RenderLock(true, "jane", "")
+		if _, ok := got.Set[p+"locked_msg"]; ok || !reflect.DeepEqual(got.Remove, []string{p + "locked_msg"}) {
+			t.Fatalf("got %+v", got)
+		}
+	})
+	t.Run("ANN-17 unlocking removes all three", func(t *testing.T) {
+		got := c.RenderLock(false, "jane", "ignored")
+		if len(got.Set) != 0 || !reflect.DeepEqual(got.Remove, []string{p + "locked", p + "locked_msg", p + "locked_user"}) {
+			t.Fatalf("got %+v", got)
+		}
+	})
+}

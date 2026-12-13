@@ -55,6 +55,10 @@ type Policy struct {
 type Intent struct {
 	Tracked   bool
 	Automated bool
+	// Locked means nothing may change the workload's images (ANN-16).
+	Locked        bool
+	LockedUser    string
+	LockedMessage string
 
 	containers []string // nil means "all regular containers"
 	values     map[string]string
@@ -86,6 +90,17 @@ func (c Config) Parse(ann map[string]string) (Intent, error) {
 			in.Tracked = true
 		default:
 			return Intent{}, fmt.Errorf("%s must be \"true\" or \"false\", got %q", c.Key("automated"), automated)
+		}
+	}
+
+	if locked, ok := in.values["locked"]; ok {
+		switch locked {
+		case "true":
+			in.Locked = true
+			in.LockedUser, in.LockedMessage = in.values["locked_user"], in.values["locked_msg"]
+		case "false":
+		default:
+			return Intent{}, fmt.Errorf("%s must be \"true\" or \"false\", got %q", c.Key("locked"), locked)
 		}
 	}
 
@@ -280,6 +295,26 @@ func (c Config) Render(automated bool, policy *string) Change {
 		} else {
 			ch.Set[c.Key("policy")] = p
 		}
+	}
+	return ch
+}
+
+// RenderLock returns the annotation edits that lock or unlock a workload
+// (ANN-17).
+func (c Config) RenderLock(locked bool, user, message string) Change {
+	if !locked {
+		return Change{Remove: []string{c.Key("locked"), c.Key("locked_msg"), c.Key("locked_user")}}
+	}
+	ch := Change{Set: map[string]string{c.Key("locked"): "true"}}
+	if user = strings.TrimSpace(user); user != "" {
+		ch.Set[c.Key("locked_user")] = user
+	} else {
+		ch.Remove = append(ch.Remove, c.Key("locked_user"))
+	}
+	if message = strings.TrimSpace(message); message != "" {
+		ch.Set[c.Key("locked_msg")] = message
+	} else {
+		ch.Remove = append(ch.Remove, c.Key("locked_msg"))
 	}
 	return ch
 }

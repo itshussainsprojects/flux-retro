@@ -71,11 +71,21 @@ repository in a temporary directory, with small stand-ins for the Flux
 controllers. Click around; `git log` in the repository path it prints shows what
 each click committed.
 
+To walk through the setup guide instead, start it on a cluster that has no
+Flux yet and let it move on every 30 seconds, as if someone were following
+along:
+
+```bash
+go run ./hack/demo --setup no-flux --setup-advance 30s
+```
+
 ## Install
 
-flux-retro needs Flux v2 with the image controllers
-(`flux install --components-extra=image-reflector-controller,image-automation-controller`)
-and a `GitRepository` whose credentials can push.
+flux-retro needs Flux v2 with the image controllers and a `GitRepository`
+whose credentials can push. You do not have to get that right first: install
+flux-retro on whatever Flux you have, open it, and the **Setup** page says what
+is missing and how to fix it for your kind of installation (see
+[Setup guide](#the-setup-guide)).
 
 ```bash
 helm install flux-retro ./charts/flux-retro \
@@ -112,6 +122,8 @@ kubectl -n flux-retro port-forward deploy/flux-retro 9080:9080
 | `P/policy.<container>` | The same, for one container. |
 | `P/containers: a,b` | Only these containers. Default: every regular container. |
 | `P/filter`, `P/extract` | A tag filter and extraction pattern, as in `ImagePolicy.spec.filterTags`. |
+| `P/locked: "true"` | Hold the workload where it is: automation is suspended and the UI will not change its tags. |
+| `P/locked_user`, `P/locked_msg` | Who locked it and why. Written by the UI, shown to everyone. |
 
 Policy expressions: `semver:^1.2.0`, `semver:*`, `glob:main-*`,
 `regexp:^v\d+$`, `numerical:asc`, `alphabetical:desc`.
@@ -125,17 +137,58 @@ down.
 
 ## The dashboard
 
-- Every Deployment you may see, grouped by namespace, one row per container:
-  the running tag, the latest tag by policy, and a status.
-- **Automate**: a checkbox. Ticking it commits the annotation and the setter
-  marker in one commit. The confirmation names the repository and branch.
-- **Update to …**: a one-click update to the latest tag, or to any tag you
-  pick. It commits the new tag; it is disabled while automation is on, because
-  automation would immediately replace it.
+Three views: **Deploy**, **History** and **Setup**.
+
+**Deploy** is one table of every Deployment you may see, one row per
+container: image, current tag, the latest tag its policy selects, the policy,
+whether it is locked, whether it is automated, and an **Update** button when
+there is something newer. The tiles above it count workloads, automated,
+locked, updates available, problems and untracked, and filter the table when
+clicked.
+
+- **Update** releases the policy's latest tag for one container. **Update
+  all…** releases every available update, or the ones you ticked, in one
+  commit per repository.
+- Click a row for the workload's detail: **Automate** / **Stop automating**,
+  **Lock** / **Unlock** (with a reason), **Policy…**, **Track only** /
+  **Untrack**, the tags Flux knows about with a **Release** button each, a box
+  for any other tag, and the workload's own history.
+- Every change is shown before it is made. The dialog names the repository,
+  branch and author, then shows the dry run: the exact lines the commit will
+  add and remove. Nothing is pushed until you confirm that.
 - A change shows as pending, with its commit SHA, until Flux has applied it.
 - A control that cannot work is disabled and says why: the workload is not
-  applied by a Flux Kustomization, it comes from a HelmRelease, or you may not
-  patch it.
+  applied by a Flux Kustomization, it comes from a HelmRelease, it is locked,
+  or you may not patch it.
+
+**History** is the Git log, read back: who released, automated, locked or
+untracked what, which tags changed, and whether Flux has applied the commit
+yet. Flux's own automated releases are listed too.
+
+### The setup guide
+
+![The setup guide](docs/images/setup.jpg)
+
+flux-retro starts even when the cluster is not ready for it, and **Setup**
+walks through what is missing. It checks four things and waits on the first one
+that is not true, refreshing by itself:
+
+1. **Flux is installed.**
+2. **Flux's image controllers are installed.** They are optional components
+   and often absent. The fix is tailored to how Flux got there: a
+   `kubectl patch` of the `FluxInstance` for the Flux Operator, the
+   `flux bootstrap` command with `--components-extra` for a bootstrapped
+   cluster, or `flux install`.
+3. **Flux's Git credentials can push.** Flux only needs to read, so a
+   read-only deploy key is the usual state. The check asks the Git server
+   without pushing anything; when the key is read-only, the page shows the
+   public key and where to register it with write access.
+4. **A workload is tracked.**
+
+Until step 2 is done flux-retro runs in setup mode: the page and the API work,
+its controller does not, and the process restarts by itself once the image
+APIs appear. While anything is missing, Deploy carries a banner that names the
+next step.
 
 ## Who may do what
 
@@ -154,7 +207,8 @@ committer is always flux-retro's own identity.
 
 ## What flux-retro may do
 
-- Read Deployments, Kustomizations and GitRepositories cluster-wide.
+- Read Deployments, Kustomizations and GitRepositories cluster-wide, and
+  `FluxInstance` objects, to tailor the setup guide.
 - Manage `ImageRepository`, `ImagePolicy` and `ImageUpdateAutomation` objects.
 - Read Secrets (`get` only) in the namespaces listed in `gitSecretNamespaces`
   (default `flux-system`): the Git credentials the `GitRepository` already
@@ -197,7 +251,9 @@ that would alter anything but the intended scalar is abandoned.
   `--no-cross-namespace-refs`.
 - The tag picker offers what Flux reports (the policy's latest and the ten
   most recent tags of the last scan), plus free text. It does not list a
-  registry.
+  registry, so it cannot say how old a tag is or how many versions behind a
+  workload is.
+- One cluster. There is no promotion between environments.
 - One replica. Status and pending changes are in memory; a restart recomputes
   them.
 - The default annotation prefix lives under `fluxcd.io`, as the original brief
@@ -207,7 +263,7 @@ that would alter anything but the intended scalar is abandoned.
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 119 numbered requirements, each cited by at least one test.
+of truth: 141 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests
