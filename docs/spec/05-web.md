@@ -49,19 +49,28 @@ Authorization is delegated to Kubernetes RBAC through `SubjectAccessReview`
 for the signed-in user's username and groups. flux-retro keeps no permission
 model of its own.
 
-- **AUTHZ-1** A user sees a workload when they may `list` `deployments.apps`
-  in its namespace.
-- **AUTHZ-2** A user may change a workload (automation, tracking, tag) when
-  they may `patch` that `deployments.apps` object. Otherwise `403`.
-- **AUTHZ-5** A workload rendered by a HelmRelease (DSC-2) is changed by
-  changing the HelmRelease, so the user must also be allowed to `patch` that
-  `helmreleases.helm.toolkit.fluxcd.io` object. Otherwise `403`, and the
-  workload is listed as one they cannot write.
+- **AUTHZ-1** A user sees a Deployment when they may `list`
+  `deployments.apps` in its namespace, and a chart or a FluxInstance
+  likewise. A StatefulSet, DaemonSet or CronJob is seen as AUTHZ-7 says.
+- **AUTHZ-2** A user may change a Deployment (automation, tracking, tag)
+  when they may `patch` that `deployments.apps` object. Otherwise `403`.
+  Other kinds: AUTHZ-6, AUTHZ-7.
+- **AUTHZ-5** A pod workload rendered by a HelmRelease (DSC-2), of any
+  kind, is changed by changing the HelmRelease, so the user must also be
+  allowed to `patch` that `helmreleases.helm.toolkit.fluxcd.io` object.
+  Otherwise `403`, and the workload is listed as one they cannot write.
 - **AUTHZ-6** A chart is changed by whoever may `patch` its
   `ocirepositories.source.toolkit.fluxcd.io` object, a FluxInstance by
   whoever may `patch` its `fluxinstances.fluxcd.controlplane.io` object.
   Permission on a Deployment of the same name counts for nothing, and a
   kind that is not a workload's is refused without asking.
+- **AUTHZ-7** A StatefulSet, DaemonSet or CronJob is seen by whoever may
+  `list` `statefulsets.apps`, `daemonsets.apps` or `cronjobs.batch` in its
+  namespace, and changed by whoever may `patch` that object. Permission on
+  a Deployment of the same name counts for nothing: who may list
+  Deployments only sees no row of another kind, a write to one is `404`
+  for them, and the history (WEB-14) leaves out a commit that names one.
+  AUTHZ-5 holds for each of them.
 - **AUTHZ-3** Decisions are cached per user for at most 30 seconds.
 - **AUTHZ-4** A failed review (API error) denies.
 
@@ -110,7 +119,7 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   reasons. A write that made no change answers `200` with the current head.
 - **WEB-9** After a successful write the server requests a reconcile of the
   GitRepository (CTL-11) and remembers the change as *pending* for the
-  workload until the live Deployment reflects it or 10 minutes pass.
+  workload until the live object reflects it or 10 minutes pass.
 - **WEB-10** Every response carries `Content-Security-Policy` (self only, no
   framing), `X-Content-Type-Options: nosniff` and `Referrer-Policy:
   no-referrer`. API responses are `Cache-Control: no-store`.
@@ -141,6 +150,7 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   earlier version than `from`. A change that sets nothing running (track
   only, stop automating, lock, untrack) has an empty `rollout`.
 - **WEB-17** A workload in WEB-2 has a `kind`: `Deployment`,
+  `StatefulSet`, `DaemonSet`, `CronJob` (the pod workloads, DSC-19),
   `OCIRepository` (a chart) or `FluxInstance`. A chart or FluxInstance has
   one entry in `containers`, its version line (ANN-19), with the name being
   scanned as `image` and the version as `tag`; `follows` is the range it
@@ -148,11 +158,13 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   chart lists the HelmReleases that install it in `usedBy`; and one with no
   version to change (DSC-11) is reported as not writable, with the reason.
   Every write endpoint takes `?kind=` to name a workload that is not a
-  Deployment, and an update in WEB-13 takes `kind`; anything else there is
-  `400`. A workload that follows a range is refused with `409` and
-  `FollowsRange`. A change that is waiting (WEB-9), the history (WEB-14,
-  whose entries name the kind) and the commit lines tell a chart from a
-  Deployment of the same name. Versions of a FluxInstance are spelled as
+  Deployment, and an update in WEB-13 takes `kind`; with none the workload
+  is a Deployment, and anything but these six kinds is `400`. A name is
+  looked up among the workloads of that kind only. A workload that follows
+  a range is refused with `409` and `FollowsRange`. A change that is
+  waiting (WEB-9), its trail (WEB-24), the history (WEB-14, whose entries
+  name the kind) and the commit lines tell workloads of one name and
+  different kinds apart. Versions of a FluxInstance are spelled as
   Git spells its version: with a leading `v` or without.
 - **WEB-18** A FluxInstance carries `flux`: the version `running`; the `cap`
   of FLX-19; the `components` that are not rows (DSC-12); whether it is
@@ -170,7 +182,7 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
     of the Kustomization that applies the FluxInstance. flux-retro shows
     them and adds no file to a repository;
   - `operator-not-found` when no operator Deployment is found.
-- **WEB-19** A Deployment that a HelmRelease renders names that release's
+- **WEB-19** A pod workload that a HelmRelease renders names that release's
   chart in `chart`, where the chart is an OCIRepository (DSC-10): its
   namespace and name, whether it is `automated`, and the range it
   `follows`, if any. Each of its containers says how the HelmRelease's
@@ -181,7 +193,7 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   is the chart's own and moves with the chart.
 - **WEB-20** A HelmRelease is upgraded one way: through its chart, or
   through an image tag in its values, not both from here. Turning
-  automation on for a Deployment a HelmRelease renders is refused with
+  automation on for a pod workload a HelmRelease renders is refused with
   `409` and `ChartAutomated` when the release's chart is automated or
   follows a range. Stopping automation, tracking, locking and setting a
   tag are not refused: what is already there can be changed and taken
@@ -197,7 +209,7 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
 - **WEB-22** `PUT …/automation?kind=OCIRepository` with
   `{"automated": true, "unpin": true}` also hands the images of the
   HelmReleases that install the chart over to it: for every container of a
-  Deployment such a release renders whose `pin` is `"tag"` (WEB-19), the
+  pod workload such a release renders whose `pin` is `"tag"` (WEB-19), the
   same commit removes that tag from the values (GIT-18), and the subject
   says that the chart now decides the image. It does so whether or not the
   chart was automated before, so a pin left behind can be removed later.
@@ -234,7 +246,7 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   and, when it is the one to do, instructions tailored to how Flux was installed — a flux-operator
   `FluxInstance`, `flux bootstrap`, or a plain install. For an SSH source the
   instructions include the public key to register. The response also says
-  whether the controller is running. When the user sees Deployments but none
+  whether the controller is running. When the user sees workloads but none
   whose manifest can be written back, the push step does not wait in silence:
   it says how many there are and why they cannot be changed (rendered by a
   HelmRelease, not applied by a Flux Kustomization, or from a source that
@@ -280,16 +292,18 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   `rollout`; for a change that sets or removes a tag itself, `rollout`
   alone; for tracking, `scan` and `select`. The parts of `rollout` are the
   objects that take the version up: a chart's OCIRepository and each
-  HelmRelease that installs it, or a Deployment and the HelmRelease that
+  HelmRelease that installs it, or a pod workload and the HelmRelease that
   renders it. A HelmRelease's part ends when the release turns Ready
-  after the upgrade, not when Helm began it, and a Deployment's part is not
-  looked at before it runs what was asked for and the release that renders
-  it has upgraded: a Deployment that was rolled out before the change
-  still says so. A step's end is the time the object itself reports where
+  after the upgrade, not when Helm began it, and a pod workload's part is
+  not looked at before the object holds what was asked for and the release
+  that renders it has upgraded: a workload that was rolled out before the
+  change still says so. What ends a pod workload's part is WEB-28. A
+  step's end is the time the object itself reports where
   that lies within the step, and the time flux-retro saw it otherwise. A
   step that was done before the change was made has the note `before`,
   and a `write` with nothing to write, because Git already has the version
-  the policy selects, has the note `nothing`; both take no time. The trail
+  the policy selects, has the note `nothing`; both take no time. A part of
+  `rollout` may have the note `next-run` or `manual` (WEB-28). The trail
   ends with `outcome` `live`, or `unseen` when it has not finished ten
   minutes after it began, and is then kept for an hour. It is followed
   whether or not anyone has the page open, is visible to everyone who may
@@ -339,6 +353,22 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   Setup makes it, not by what a list carried. `error`, a repository that
   could not be reached, refuses nothing: the write is tried. `refused`
   (GIT-19) is no verdict on credentials and is not carried.
+
+- **WEB-28** *Rolled out, by kind.* A Deployment's part of `rollout`
+  (WEB-24) ends when its status is of the current generation and every
+  replica asked for is updated and available. A StatefulSet's ends when
+  its status is of the current generation, as many replicas are ready as
+  are asked for, and `updateRevision` equals `currentRevision`. A
+  DaemonSet's ends when its status is of the current generation and as
+  many pods are updated and available as are scheduled; a DaemonSet that
+  no node runs is rolled out. A CronJob's ends once the object holds the
+  version, with the note `next-run`: its next run uses it, and no run is
+  waited for, whether or not the CronJob is suspended. A StatefulSet or
+  DaemonSet that replaces pods only when they are deleted (`OnDelete`, or
+  for a StatefulSet a partition above 0) ends likewise, with the note
+  `manual`. Only a Deployment reports when it was rolled out; the other
+  ends are the time flux-retro saw them. A `rollout` entry of the plan
+  (WEB-16) for a CronJob says `nextRun: true`.
 
 ## UI
 

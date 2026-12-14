@@ -100,9 +100,13 @@ func (s *Server) log(ctx context.Context, src flux.Source) ([]gitops.LogEntry, e
 	return entries, err
 }
 
+// kindsNamed is every kind a commit's lines may name. A Deployment is named
+// in a Workload line and not in a Tag line.
+var kindsNamed = strings.Join(append(append([]string{}, flux.PodKinds...), flux.KindChart, flux.KindInstance), "|")
+
 var (
-	workloadLine = regexp.MustCompile(`^Workload: (Deployment|OCIRepository|FluxInstance) ([^/\s]+)/(\S+)$`)
-	tagLine      = regexp.MustCompile(`^Tag: (?:(OCIRepository|FluxInstance) )?([^/\s]+)/(\S+) (\S+) (\S+) -> (\S+)$`)
+	workloadLine = regexp.MustCompile(`^Workload: (` + kindsNamed + `) ([^/\s]+)/(\S+)$`)
+	tagLine      = regexp.MustCompile(`^Tag: (?:(` + kindsNamed + `) )?([^/\s]+)/(\S+) (\S+) (\S+) -> (\S+)$`)
 	setterLine   = regexp.MustCompile(`^- ([^:\s]+):([^:\s]+)(?::tag)?: (\S+) -> (\S+)$`)
 	requestedBy  = regexp.MustCompile(`^Requested-by: (.*?)(?: <([^>]*)>)?$`)
 )
@@ -164,7 +168,7 @@ func parseCommit(c gitops.LogEntry, owner map[string]policyOwner) (HistoryEntry,
 			add(m[1], m[2], m[3])
 		} else if m := tagLine.FindStringSubmatch(line); m != nil {
 			add(m[1], m[2], m[3])
-			e.Changes = append(e.Changes, HistoryChange{Kind: m[1], Namespace: m[2], Name: m[3], Container: m[4], Old: m[5], New: m[6]})
+			e.Changes = append(e.Changes, HistoryChange{Kind: refTo(m[1], "", "").Kind, Namespace: m[2], Name: m[3], Container: m[4], Old: m[5], New: m[6]})
 		} else if m := setterLine.FindStringSubmatch(line); m != nil {
 			ch := HistoryChange{Namespace: m[1], Setter: m[1] + ":" + m[2], Old: tagOf(m[3]), New: tagOf(m[4])}
 			if o, ok := owner[ch.Setter]; ok {
@@ -228,7 +232,7 @@ func (s *Server) history(r *http.Request, u auth.User) (int, any, *apiError) {
 	}
 	entries := []HistoryEntry{}
 	failures := []failure{}
-	canView := map[string]bool{}
+	canView := map[[2]string]bool{}
 	for _, ref := range order {
 		st := repos[ref]
 		log, err := s.log(ctx, st.src)
@@ -258,10 +262,14 @@ func (s *Server) history(r *http.Request, u auth.User) (int, any, *apiError) {
 			allowed := true
 			e.Applied = true
 			for _, w := range e.Workloads {
-				ok, asked := canView[w.Namespace]
+				kind := w.Kind
+				if kind == "" {
+					kind = flux.KindDeployment
+				}
+				ok, asked := canView[[2]string{kind, w.Namespace}]
 				if !asked {
-					ok = s.Authz.CanView(ctx, u, w.Namespace) && (s.Watches == nil || s.Watches(w.Namespace))
-					canView[w.Namespace] = ok
+					ok = s.Authz.CanViewKind(ctx, u, kind, w.Namespace) && (s.Watches == nil || s.Watches(w.Namespace))
+					canView[[2]string{kind, w.Namespace}] = ok
 				}
 				allowed = allowed && ok
 				at := oldest

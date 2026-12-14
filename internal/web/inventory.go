@@ -11,7 +11,6 @@ import (
 
 	"github.com/Masterminds/semver/v3"
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
-	appsv1 "k8s.io/api/apps/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -34,19 +33,21 @@ const (
 	StatusAutomated       = "automated"
 )
 
-// Workload is one row as the API presents it (WEB-2): a Deployment, or
-// something with a single version line, a chart or a FluxInstance (WEB-17).
+// Workload is one row as the API presents it (WEB-2): a pod workload
+// (DSC-19), or something with a single version line, a chart or a
+// FluxInstance (WEB-17).
 type Workload struct {
 	Namespace string `json:"namespace"`
 	Name      string `json:"name"`
-	// Kind is "Deployment", "OCIRepository" (a chart) or "FluxInstance".
+	// Kind is "Deployment", "StatefulSet", "DaemonSet", "CronJob",
+	// "OCIRepository" (a chart) or "FluxInstance".
 	Kind string `json:"kind"`
 	// Follows is the range a chart or a FluxInstance follows by itself: Flux
 	// upgrades it with no commit, and there is no pin to change (DSC-11).
 	Follows string `json:"follows,omitempty"`
 	// UsedBy names the HelmReleases that install a chart.
 	UsedBy []string `json:"usedBy,omitempty"`
-	// Chart is the chart of the HelmRelease that renders a Deployment: the
+	// Chart is the chart of the HelmRelease that renders a pod workload: the
 	// other way that release can be upgraded (WEB-19).
 	Chart *ChartLine `json:"chart,omitempty"`
 	// Flux says how a FluxInstance and its operator are installed (WEB-18).
@@ -113,8 +114,9 @@ type Container struct {
 	// policy's range does not select (WEB-3).
 	Newest string `json:"newest,omitempty"`
 	// SharedWith names the container this one shares its place in the
-	// values of a HelmRelease with, as <deployment>/<container>: the policy
-	// and what it reports are that container's (FLX-21).
+	// values of a HelmRelease with, as <deployment>/<container>, or with
+	// the kind's word in front for another kind: the policy and what it
+	// reports are that container's (FLX-21).
 	SharedWith string `json:"sharedWith,omitempty"`
 	// NeedsCredentials says the scan failed because the registry will not
 	// list this image's tags to Flux as it is set up (WEB-3).
@@ -150,15 +152,15 @@ type Inventory struct {
 }
 
 // List returns every workload in the watched namespaces that view allows.
-func (inv *Inventory) List(ctx context.Context, view func(namespace string) bool) ([]Workload, error) {
-	var deps appsv1.DeploymentList
-	if err := inv.Reader.List(ctx, &deps); err != nil {
+// view is asked once for each kind and namespace (AUTHZ-1, AUTHZ-7).
+func (inv *Inventory) List(ctx context.Context, view func(kind, namespace string) bool) ([]Workload, error) {
+	pods, err := flux.ListPods(ctx, inv.Reader, "", nil)
+	if err != nil {
 		return nil, err
 	}
 	var others []*flux.Workload
 	users := map[types.NamespacedName][]types.NamespacedName{}
 	if inv.APIs.Flux {
-		var err error
 		if others, users, err = flux.Others(ctx, inv.Reader, inv.APIs, ""); err != nil {
 			return nil, err
 		}
@@ -182,33 +184,35 @@ func (inv *Inventory) List(ctx context.Context, view func(namespace string) bool
 		repoByKey[client.ObjectKeyFromObject(&repos.Items[i])] = &repos.Items[i]
 	}
 
-	visible := map[string]bool{}
-	shown := func(namespace string) bool {
+	visible := map[[2]string]bool{}
+	shown := func(kind, namespace string) bool {
 		if inv.Watches != nil && !inv.Watches(namespace) {
 			return false
 		}
-		ok, asked := visible[namespace]
+		ok, asked := visible[[2]string{kind, namespace}]
 		if !asked {
-			ok = view(namespace)
-			visible[namespace] = ok
+			ok = view(kind, namespace)
+			visible[[2]string{kind, namespace}] = ok
 		}
 		return ok
 	}
 	var out []Workload
 	// components lists, per FluxInstance, the Deployments its operator
-	// installed. They are not rows: their version is the FluxInstance's.
+	// installed. What it installed is not a row, of whatever kind: its
+	// version is the FluxInstance's.
 	components := map[types.NamespacedName][]string{}
 	var rows []*flux.Workload
-	for i := range deps.Items {
-		d := &deps.Items[i]
-		if part := flux.PartOfInstance(d.Labels); inv.APIs.Instances && part.Name != "" {
-			components[part] = append(components[part], d.Name)
+	for _, wl := range pods {
+		if part := flux.PartOfInstance(wl.Object.GetLabels()); inv.APIs.Instances && part.Name != "" {
+			if wl.Kind == flux.KindDeployment {
+				components[part] = append(components[part], wl.Name())
+			}
 			continue
 		}
-		if !shown(d.Namespace) {
+		if !shown(wl.Kind, wl.Namespace()) {
 			continue
 		}
-		rows = append(rows, flux.ForDeployment(d))
+		rows = append(rows, wl)
 	}
 	// Lines of one HelmRelease that lead to one place in its values have
 	// one policy between them (DSC-17).
@@ -236,7 +240,7 @@ func (inv *Inventory) List(ctx context.Context, view func(namespace string) bool
 	}
 	var operator *flux.Operator
 	for _, wl := range others {
-		if !shown(wl.Namespace()) {
+		if !shown(wl.Kind, wl.Namespace()) {
 			continue
 		}
 		w, err := inv.build(ctx, wl, policyByKey, repoByKey, nil)
@@ -421,7 +425,7 @@ func (inv *Inventory) build(ctx context.Context, wl *flux.Workload,
 	for _, name := range wl.Init {
 		add(name, wl.Images[name], true)
 	}
-	if wl.Kind == flux.KindDeployment && src.HelmRelease.Name != "" {
+	if flux.IsPodKind(wl.Kind) && src.HelmRelease.Name != "" {
 		if err := inv.describeRelease(ctx, &w, wl.Images); err != nil {
 			return Workload{}, err
 		}

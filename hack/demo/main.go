@@ -78,6 +78,9 @@ var registry = map[string][]string{
 	"redis":                        {"7.4.2", "7.4.1", "7.2.7"},
 	"ghcr.io/acme/catalog":         {"3.2.0", "3.1.1", "3.1.0"},
 	"ghcr.io/acme/mailer":          {"0.10.0", "0.9.5", "0.9.4"},
+	"ghcr.io/acme/orders-db":       {"16.4.0", "16.3.1", "16.3.0"},
+	"ghcr.io/acme/log-agent":       {"2.2.0", "2.1.3", "2.1.2"},
+	"ghcr.io/acme/reports":         {"1.3.0", "1.2.1", "1.2.0"},
 	"ghcr.io/acme/alerts":          {"0.5.0", "0.4.2", "0.4.1"},
 	// Charts, and Flux itself, are versions in a registry like any other.
 	"ghcr.io/acme/reviews":                               {"1.6.0", "1.5.2", "1.4.0"},
@@ -212,6 +215,56 @@ spec:
       containers:
         - name: mailer
           image: ghcr.io/acme/mailer:0.9.4
+`,
+	// One of each other kind of pod workload: they are rows as a Deployment is.
+	"apps/shop/orders-db.yaml": `apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: orders-db
+  namespace: shop
+spec:
+  serviceName: orders-db
+  selector:
+    matchLabels: {app: orders-db}
+  template:
+    metadata:
+      labels: {app: orders-db}
+    spec:
+      containers:
+        - name: db
+          image: ghcr.io/acme/orders-db:16.3.0
+`,
+	"apps/shop/log-agent.yaml": `apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: log-agent
+  namespace: shop
+spec:
+  selector:
+    matchLabels: {app: log-agent}
+  template:
+    metadata:
+      labels: {app: log-agent}
+    spec:
+      containers:
+        - name: agent
+          image: ghcr.io/acme/log-agent:2.1.2
+`,
+	"apps/shop/reports.yaml": `apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: reports
+  namespace: shop
+spec:
+  schedule: "0 3 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: report
+              image: ghcr.io/acme/reports:1.2.0
 `,
 	"apps/payments/invoices.yaml": `apiVersion: apps/v1
 kind: Deployment
@@ -500,8 +553,8 @@ func main() {
 	}
 	for _, m := range manifests(fleet) {
 		switch kindOf(m) {
-		case "Deployment":
-			objs = append(objs, fluxtest.Deployment(t, m))
+		case "Deployment", "StatefulSet", "DaemonSet", "CronJob":
+			objs = append(objs, fluxtest.Object(t, m))
 		case "OCIRepository":
 			objs = append(objs, pulled(fluxtest.Chart(t, m)))
 		case "HelmRelease":
@@ -652,6 +705,7 @@ func main() {
 type demoAuthz struct{}
 
 func (demoAuthz) CanView(context.Context, auth.User, string) bool                 { return true }
+func (demoAuthz) CanViewKind(context.Context, auth.User, string, string) bool     { return true }
 func (demoAuthz) CanWriteRelease(context.Context, auth.User, string, string) bool { return true }
 func (demoAuthz) CanWriteKind(_ context.Context, _ auth.User, _, namespace, _ string) bool {
 	return namespace != "payments"
@@ -690,11 +744,11 @@ func kindOf(doc string) string {
 }
 
 // deployments are the documents the pretend kustomize-controller applies as
-// Deployments.
+// pod workloads: Deployments, StatefulSets, DaemonSets and CronJobs.
 func deployments(docs []string) []string {
 	var out []string
 	for _, doc := range docs {
-		if kindOf(doc) == "Deployment" {
+		if flux.IsPodKind(kindOf(doc)) {
 			out = append(out, doc)
 		}
 	}
@@ -890,6 +944,19 @@ func (p *pretend) rollOut(ctx context.Context) {
 		}
 		if err := p.c.Status().Update(ctx, d); err != nil {
 			p.log.Info("could not roll out", "deployment", d.Name, "error", err.Error())
+		}
+	}
+	// A StatefulSet and a DaemonSet say that their pods run the template; a
+	// CronJob has nothing to say until its next run.
+	for _, kind := range []string{flux.KindStatefulSet, flux.KindDaemonSet} {
+		pods, err := flux.ListPods(ctx, p.c, "", nil)
+		if err != nil {
+			return
+		}
+		for _, w := range pods {
+			if w.Kind == kind {
+				fluxtest.RolledOut(&demoT{}, p.c, kind, client.ObjectKeyFromObject(w.Object))
+			}
 		}
 	}
 }
