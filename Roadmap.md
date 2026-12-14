@@ -9,7 +9,7 @@ cluster; each section says what that check is.
 | [0.0.1](#001) | First release: Deployments from plain manifests | Released |
 | [0.0.2](#002) | Reachable on a home network: Gateway API, LAN mode | Released |
 | [0.1.0](#010) | Automate HelmReleases | Released; [how it was checked](#before-it-is-released) |
-| [0.1.1](#011) | Track all, and the rough edges 0.1.0 leaves | Planned, next |
+| [0.1.1](#011) | Track all, and the rough edges 0.1.0 leaves | In candidates |
 | [0.2.0](#020) | Sign-in with Pocket ID, over TLS; what this project is | Planned |
 | [0.3.0](#030) | StatefulSets, DaemonSets and CronJobs | Planned |
 | [0.4.0](#040) | From `flux bootstrap` to the Flux Operator; push to a review branch | Planned |
@@ -707,10 +707,22 @@ down while 0.1.0 was checked.
   The release workflow runs it before it publishes, so that a candidate
   cannot be made from a commit that does not install.
 
-**Before it is released:** on the cluster, what is left untracked there is
-tracked in one commit, and a row applied from a GitRepository whose key
-cannot push is seen disabled, with the reason. The end-to-end run passes in
-the workflow that publishes the candidate.
+**Where it stands.** All of it is written, each piece built by itself and
+read again by someone who did not write it, then merged and read once more
+where the pieces meet. That last reading found two places where one piece
+undid another: "Track all" offered a release whose values name the image
+in a shape that is not read, and the refusal for such values looked at the
+HelmRelease's own document and not at what its patches make of it. Both
+are fixed. The end-to-end run passes on the merged branch.
+
+**Before it is released:** the end-to-end run passes in the workflow that
+publishes the candidate. On the cluster: "Track all" plans one commit for
+each repository for everything untracked there, and makes that commit for
+the fixture's rows; automating something tracked before no longer waits
+for the automation's interval. The cluster has no GitRepository with a key
+that cannot push, so a row disabled for its key stands on the tests and
+the demo, and the release says so. Tracking the cluster's own workloads
+for good is its owner's to do.
 
 ## 0.2.0
 

@@ -217,6 +217,11 @@ clicked.
 - **Update** releases the policy's latest tag for one container. **Update
   all…** releases every available update, or the ones you ticked, in one
   commit per repository.
+- **Track all…** starts scanning for every workload nobody tracks, or the
+  ones you ticked, in one commit per repository. A HelmRelease is tracked
+  by its chart where it has one. Nothing is automated by it.
+- A row whose GitRepository cannot be pushed to says so, with the way to
+  Setup, and offers nothing that would fail.
 - Click a row for the workload's detail: **Automate** / **Stop automating**,
   **Lock** / **Unlock** (with a reason), **Policy…**, **Track only** /
   **Untrack**, the tags Flux knows about with a **Release** button each, a box
@@ -328,8 +333,7 @@ that would alter anything but the intended scalar is abandoned.
 ## Limitations
 
 The [roadmap](Roadmap.md) says which of these are planned, and for which
-release: tracking many workloads at once, and the limits marked so below,
-in 0.1.1; sign-in with Pocket ID in 0.2.0; the other kinds of workload in
+release: sign-in with Pocket ID in 0.2.0; the other kinds of workload in
 0.3.0.
 
 - `apps/v1` Deployments only. StatefulSets, DaemonSets and CronJobs are not
@@ -339,16 +343,14 @@ in 0.1.1; sign-in with Pocket ID in 0.2.0; the other kinds of workload in
   default is shown and not changed.
 - Chart versions from an `OCIRepository` only. A `HelmRepository` or
   `HelmChart` version is not followed.
-- A HelmRelease whose values are set by an overlay patch is refused. While
-  a release's upgrade has failed, its marker is neither added nor removed,
-  so automating it waits until it is fixed; a tag set by hand is still
-  committed. Two Deployments of one release that run the same image share
-  one line of values: both are updated, and the second reads as if another
-  policy had it. An image the values name in a shape flux-retro does not
-  read shows as decided by the chart. (0.1.1)
-- A row applied from a GitRepository whose key cannot push still offers its
-  buttons, and fails at the commit. Setup says which GitRepositories those
-  are. (0.1.1)
+- HelmRelease values set by a kustomize overlay are edited in the patch
+  file. A JSON6902 patch addressed by index, a patch from a remote base,
+  and values that more than one patch could decide are refused.
+- Two Deployments of one release that run the same image share one place
+  in the values: one policy and one marker update both.
+- A release whose upgrade failed can be changed, and says that it failed.
+  A chart or a FluxInstance that is not ready is not told apart from one
+  still on its way.
 - Flagger: a change reads as live when the HelmRelease has upgraded, which
   is before Flagger has promoted it. The `-primary` Deployment is a row of
   its own that cannot be changed.
@@ -389,7 +391,7 @@ in 0.1.1; sign-in with Pocket ID in 0.2.0; the other kinds of workload in
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 199 numbered requirements, each cited by at least one test.
+of truth: 213 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests
