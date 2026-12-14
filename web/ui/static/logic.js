@@ -1646,3 +1646,19 @@ export function routeTo(view, workload) {
   if (view === "deploy" && workload) return `#/deploy/${workload.split("/").map(encodeURIComponent).join("/")}`;
   return `#/${view}`;
 }
+
+// withFreshToken makes a change, and when flux-retro refuses it for its CSRF
+// token asks for the current one and makes it once more (UI-32). A restart
+// of flux-retro (an upgrade, a rollback, a pod moved) makes the token an
+// open page holds out of date in LAN mode, where it lives in the process.
+// The token is read from flux-retro's own address, which another site cannot
+// do, so a second try is no weaker than the first.
+export async function withFreshToken(call, refresh) {
+  try {
+    return await call();
+  } catch (err) {
+    if (!err || err.status !== 403 || err.code !== "CSRF") throw err;
+    await refresh();
+    return call();
+  }
+}
