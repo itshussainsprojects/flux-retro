@@ -24,7 +24,9 @@
 - **AUTH-6** Unauthenticated API requests get `401` with a JSON body;
   unauthenticated page requests are redirected to `/auth/login`. After login
   the user returns to the local path they asked for; absolute or
-  scheme-relative return targets are ignored.
+  scheme-relative return targets are ignored, and so is a target with a
+  control character in it, which a browser would drop to read another
+  host.
 - **AUTH-7** State-changing requests must carry the session's CSRF token in
   `X-CSRF-Token`; otherwise `403`. The token is issued via `GET /api/v1/me`.
 - **AUTH-8** `POST /auth/logout` clears the session cookie.
@@ -72,6 +74,14 @@
   audience is a list, the user name is in `preferred_username`, the groups
   are in `groups` by name, and `email_verified` is `false` until the address
   is verified there.
+- **AUTH-15** The name and the address from the issuer become the author of
+  commits (GIT-4), so they are made fit for it first: control characters
+  and line breaks become spaces, `<` and `>` are dropped, and runs of
+  spaces are one. An address is used only when it is a single plain
+  address and `email_verified`, where the token has it, is `true`;
+  otherwise the user name stands in for it, as it does for a name that is
+  left empty. A person who may edit their own name at the issuer cannot
+  add a line to a commit, nor sign one with an address nobody verified.
 
 ## Authorization
 

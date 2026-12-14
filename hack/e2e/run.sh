@@ -37,6 +37,7 @@ UI_PORT=${UI_PORT:-19080}
 GIT_USER=fluxbot
 GIT_PASS=$(LC_ALL=C tr -dc 'a-zA-Z0-9' </dev/urandom | head -c 24 || true)
 PIDS=()
+CREATED=
 
 say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 fail() { printf '\n\033[31mFAIL: %s\033[0m\n' "$*" >&2; exit 1; }
@@ -61,7 +62,10 @@ cleanup() {
     kubectl -n flux-retro logs deploy/flux-retro --tail=60 2>/dev/null || true
   fi
   for pid in "${PIDS[@]:-}"; do [ -n "$pid" ] && kill "$pid" 2>/dev/null || true; done
-  if [ -z "${KEEP:-}" ]; then
+  if [ -z "$CREATED" ]; then
+    # Not ours: a cluster of that name was there before this run.
+    rm -rf "$TMP"
+  elif [ -z "${KEEP:-}" ]; then
     kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
     rm -rf "$TMP"
   else
@@ -148,7 +152,11 @@ say "image"
 docker build -q -t "$IMAGE" "$ROOT"   # always: never test a stale image
 
 say "kind cluster $CLUSTER (kubeconfig: $KUBECONFIG)"
+if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
+  fail "a kind cluster named $CLUSTER already exists, perhaps kept by an earlier run. Delete it first: kind delete cluster --name $CLUSTER"
+fi
 kind create cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" --wait 120s
+CREATED=1
 kind load docker-image "$IMAGE" --name "$CLUSTER"
 
 say "Flux, without the image controllers (they come later, as the setup guide asks)"

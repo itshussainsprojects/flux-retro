@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
@@ -385,8 +386,15 @@ func (o *OIDC) userFromClaims(claims map[string]any) (User, error) {
 		}
 	}
 	u := User{Username: o.cfg.UsernamePrefix + username}
-	u.Name, _ = claims["name"].(string)
-	u.Email, _ = claims["email"].(string)
+	name, _ := claims["name"].(string)
+	u.Name = identity(name)
+	// An address the issuer says is not verified, or one that is not a plain
+	// address, does not become the author of commits (AUTH-15).
+	if email, _ := claims["email"].(string); identity(email) == email && strings.Count(email, "@") == 1 && !strings.Contains(email, " ") {
+		if verified, present := claims["email_verified"]; !present || verified == true {
+			u.Email = email
+		}
+	}
 	if u.Name == "" {
 		u.Name = username
 	}
@@ -407,9 +415,28 @@ func (o *OIDC) userFromClaims(claims map[string]any) (User, error) {
 
 // SafeReturnTo accepts only local paths as post-login destinations (AUTH-6).
 func SafeReturnTo(target string) string {
+	// A browser drops tabs and line breaks from an address, so "/\t/host"
+	// would be read as "//host": any control character refuses the target.
 	if !strings.HasPrefix(target, "/") || strings.HasPrefix(target, "//") ||
-		strings.ContainsAny(target, "\\\r\n") || strings.HasPrefix(target, "/auth/") {
+		strings.ContainsAny(target, "\\") || strings.HasPrefix(target, "/auth/") ||
+		strings.IndexFunc(target, unicode.IsControl) >= 0 {
 		return "/"
 	}
 	return target
+}
+
+// identity makes a name or an address from the issuer fit to stand in a
+// commit's author line and trailer (AUTH-15): control characters, angle
+// brackets and runs of spaces would let it add lines or fields there.
+func identity(s string) string {
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsControl(r), unicode.IsSpace(r):
+			return ' '
+		case r == '<' || r == '>':
+			return -1
+		}
+		return r
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
 }

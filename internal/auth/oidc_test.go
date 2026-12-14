@@ -321,7 +321,7 @@ func TestLoginFlow(t *testing.T) {
 		if got := resp.Header.Get("Location"); got != "/?filter=prod" {
 			t.Fatalf("Location = %q", got)
 		}
-		for _, evil := range []string{"https://evil.example", "//evil.example", "/\\evil.example", "javascript:alert(1)", "", "/auth/login"} {
+		for _, evil := range []string{"https://evil.example", "//evil.example", "/\\evil.example", "javascript:alert(1)", "", "/auth/login", "/\t/evil.example", "/\n/evil.example", "/\x7f/evil.example"} {
 			if got := SafeReturnTo(evil); got != "/" {
 				t.Errorf("SafeReturnTo(%q) = %q", evil, got)
 			}
@@ -441,7 +441,8 @@ func TestClaimMapping(t *testing.T) {
 		if status != http.StatusOK {
 			t.Fatalf("whoami = %d", status)
 		}
-		if s.User.Username != "oidc:jane" || strings.Join(s.User.Groups, ",") != "oidc:admin" || s.User.Email != "jane@example.com" {
+		if s.User.Username != "oidc:jane" || strings.Join(s.User.Groups, ",") != "oidc:admin" || s.User.Email != "" {
+			// The address is not verified, so it is not used (AUTH-15).
 			t.Fatalf("user = %+v", s.User)
 		}
 	})

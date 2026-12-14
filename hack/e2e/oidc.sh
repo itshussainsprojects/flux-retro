@@ -346,11 +346,12 @@ jq -e --arg issuer "$ISSUER" '.issuer == $issuer and (.code_challenge_methods_su
   and (.end_session_endpoint | startswith($issuer))' "$TMP/discovery.json" >/dev/null || fail "the discovery document is not what flux-retro needs"
 echo "Pocket ID $(pocket_id GET /api/version/current | jq -r .currentVersion)"
 
-say "Pocket ID: two groups, a person in each, and the client"
+say "Pocket ID: two groups, a person in each, and the client; alice's address is verified, bob's is not"
 for pair in alice:team-a bob:team-b; do
   who=${pair%%:*} group=${pair##*:}
+  verified=false; [ "$who" = alice ] && verified=true
   gid=$(pocket_id POST /api/admin/user-groups "{\"name\":\"$group\",\"friendlyName\":\"$group\"}" | jq -r .id)
-  pocket_id POST /api/admin/users "{\"username\":\"$who\",\"email\":\"$who@example.com\",\"firstName\":\"$who\",\"lastName\":\"Example\",\"displayName\":\"$who Example\"}" \
+  pocket_id POST /api/admin/users "{\"username\":\"$who\",\"email\":\"$who@example.com\",\"firstName\":\"$who\",\"lastName\":\"Example\",\"displayName\":\"$who Example\",\"emailVerified\":$verified}" \
     | jq -r .id >"$TMP/$who.id"
   pocket_id PUT "/api/admin/user-groups/$gid/users" "{\"userIds\":[\"$(cat "$TMP/$who.id")\"]}" \
     | jq -r '"\(.users[0].username) is in \(.name)"'
@@ -455,11 +456,11 @@ for who in alice bob; do
 done
 echo "ok: the session cookie is Secure, HttpOnly and SameSite=Lax (AUTH-3)"
 
-say "4. who they are: the user name and the groups Pocket ID has (AUTH-5)"
-for pair in alice:team-a bob:team-b; do
-  who=${pair%%:*} group=${pair##*:}
+say "4. who they are: the user name and the groups Pocket ID has (AUTH-5); only a verified address is kept (AUTH-15)"
+for pair in alice:team-a:alice@example.com bob:team-b:; do
+  IFS=: read -r who group email <<<"$pair"
   me "$who" | jq -c '{username, name, email, groups, authMode}'
-  me "$who" | jq -e --arg who "$who" --arg group "$group" '.username == $who and .groups == [$group] and .email == ($who + "@example.com")
+  me "$who" | jq -e --arg who "$who" --arg group "$group" --arg email "$email" '.username == $who and .groups == [$group] and (.email // "") == $email
     and .name == ($who + " Example") and .authMode == "oidc" and (.authDisabled | not) and (.csrfToken | length > 20)' >/dev/null \
     || fail "$who is not who Pocket ID says"
 done

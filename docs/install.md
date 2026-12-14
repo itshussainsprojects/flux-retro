@@ -273,6 +273,7 @@ Create a confidential client (one with a client secret) with:
 | Setting | Value |
 | --- | --- |
 | Redirect URL | `https://<your host>/auth/callback` |
+| Post-logout redirect URL | `https://<your host>/`, with the slash at the end, where the provider supports signing out from the application. |
 | Flow | Authorization code. PKCE is used and may be required. |
 | Scopes | `openid`, `profile`, `email`, `groups` |
 
@@ -547,7 +548,9 @@ httpRoute:
   addresses Pocket ID has verified: flux-retro refuses an unverified address
   as a user name, as the Kubernetes API server does. Addresses count as
   verified when a person confirms theirs, when an administrator marks it, or
-  for new addresses when Pocket ID runs with `EMAILS_VERIFIED=true`.
+  for new addresses when Pocket ID runs with `EMAILS_VERIFIED=true`. With
+  either claim, an address that is not verified is not used as the author
+  of commits: the user name stands in for it.
 - **`scopes` and `groupsClaim`.** The defaults are right: `openid`,
   `profile`, `email`, `groups`, and the `groups` claim.
 - **`redirectURL`** must be `https://` and must be the callback URL of the
@@ -737,6 +740,9 @@ what the signed-in person may do:
 | --- | --- |
 | see a workload | `list` on `deployments.apps` |
 | change one (automate, lock, release, set a policy) | `patch` on that `deployments.apps` object |
+| change a Deployment a HelmRelease renders | also `patch` on that `helmreleases.helm.toolkit.fluxcd.io` object |
+| change a chart | `patch` on its `ocirepositories.source.toolkit.fluxcd.io` object |
+| change Flux itself | `patch` on its `fluxinstances.fluxcd.controlplane.io` object |
 
 So the built-in `view` and `edit` roles are enough:
 
@@ -939,6 +945,7 @@ Set these with `--set`, in a values file, or under `values:` in a HelmRelease.
 | `git.authorName`, `git.authorEmail` | `flux-retro`, a no-reply address | The committer of every commit, and the author of the ones no person asked for. |
 | `image.repository`, `image.tag`, `image.pullPolicy`, `imagePullSecrets` | the published image, at the chart's version | For a mirror or a private copy of the image. |
 | `resources`, `nodeSelector`, `tolerations`, `affinity`, `podAnnotations`, `podLabels` | modest requests | The usual pod settings. |
+| `hostAliases` | none | Fixed addresses for names, in the pod alone: for an issuer whose name resolves, inside the cluster, to an address the pod cannot reach. See [The values](#4-the-values). |
 | `lanMode.enabled`, `lanMode.user`, `lanMode.hosts` | off | No sign-in, served through the route or ingress, on a network you trust. See [LAN mode](#lan-mode). |
 | `insecureNoAuth`, `devUser` | `false` | No login; reachable by port-forward only. For a first look. |
 | `extraArgs` | none | Extra command-line flags. |
@@ -958,9 +965,12 @@ Leave `--version` out for the newest release.
 
 With Flux, a new release that matches `ref.semver` is installed by itself.
 
-Nothing is stored in the pod. What flux-retro knows is in Git and in the
-cluster, so an upgrade or a restart only costs the few seconds it takes to
-read them again.
+What flux-retro knows is in Git and in the cluster, so an upgrade or a
+restart only costs the few seconds it takes to read them again. The one thing
+the pod keeps is the list of sessions that signed out, which a restart
+forgets ([Signing out](#8-signing-out)). Upgrading from 0.1 to 0.2 signs
+everyone out once: sessions from before carry no ID, and a session without
+one is no session.
 
 Published tags are never moved, and there is no `latest`. Besides releases,
 every commit on `main` is published as an image tagged

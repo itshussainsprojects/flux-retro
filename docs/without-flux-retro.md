@@ -274,12 +274,17 @@ remove what remains with `kubectl`. Two things first:
   With the annotations gone it does what untracking does. Keep the
   annotations or take the label off.
 
-Two things change without it:
+Three things change without it:
 
 - **Commits are applied later.** flux-retro asked Flux to fetch each commit
   the automation pushed. Now one is applied when the `GitRepository` next
   fetches: at its `interval`, or at once with a
   [webhook receiver](https://fluxcd.io/flux/guides/webhook-receivers/).
+- **A new marker waits for the automation's interval.** flux-retro asked
+  the `ImageUpdateAutomation` for a run when a marker appeared on a line
+  that was tracked already, because the policy had not changed and nothing
+  else would wake it. Now that line is written at the automation's next
+  `interval`, or at once with `flux reconcile image update <name>`.
 - **An automated Flux version stops rising.** flux-retro kept the range of a
   `FluxInstance`'s policy, `<name>.flux`, no later than the newest Flux the
   installed Flux Operator ships, and raised it as the operator was upgraded.

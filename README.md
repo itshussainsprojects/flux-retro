@@ -296,11 +296,14 @@ next step.
 ## Who may do what
 
 Login is OpenID Connect (authorization code with PKCE). The session lives in an
-encrypted, HTTP-only cookie; nothing is stored server-side.
+encrypted, HTTP-only cookie. The one thing kept server-side is the list of
+sessions that signed out, in memory, so a restart forgets it.
 
 flux-retro has no permission model of its own. It asks Kubernetes: you see a
 namespace's workloads if you may `list deployments` there, and you may change a
-workload if you may `patch` that Deployment. The OIDC claims become the
+workload if you may `patch` the object the change is written to: the
+Deployment, the HelmRelease that renders it, the chart's OCIRepository or the
+FluxInstance. The OIDC claims become the
 Kubernetes username and groups, using the same flag names as kube-apiserver
 (`oidc.usernameClaim`, `oidc.groupsClaim`, and the prefixes), so the RBAC you
 already have applies.
@@ -348,8 +351,7 @@ that would alter anything but the intended scalar is abandoned.
 ## Limitations
 
 The [roadmap](Roadmap.md) says which of these are planned, and for which
-release: sign-in with Pocket ID in 0.2.0; the other kinds of workload in
-0.3.0.
+release: the other kinds of workload in 0.3.0.
 
 - `apps/v1` Deployments only. StatefulSets, DaemonSets and CronJobs are not
   handled yet.
@@ -406,7 +408,7 @@ release: sign-in with Pocket ID in 0.2.0; the other kinds of workload in
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 221 numbered requirements, each cited by at least one test.
+of truth: 222 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests

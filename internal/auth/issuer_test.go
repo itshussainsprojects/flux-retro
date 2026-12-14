@@ -357,8 +357,41 @@ func TestPocketIDClaims(t *testing.T) {
 			t.Fatalf("whoami = %d", status)
 		}
 		u := s.User
-		if u.Username != "alice" || strings.Join(u.Groups, ",") != "team-a" || u.Name != "Alice Example" || u.Email != "alice@example.com" {
+		// The address is not verified, so it is not used (AUTH-15).
+		if u.Username != "alice" || strings.Join(u.Groups, ",") != "team-a" || u.Name != "Alice Example" || u.Email != "" {
 			t.Fatalf("user = %+v", u)
+		}
+	})
+
+	t.Run("AUTH-15 a name and an address the person typed cannot add to a commit", func(t *testing.T) {
+		o := &OIDC{cfg: Config{UsernameClaim: "preferred_username", GroupsClaim: "groups"}}
+		for _, c := range []struct {
+			name, email  string
+			verified     any
+			wantN, wantE string
+		}{
+			{"Alice\nWorkload: Deployment kube-system/coredns\nx", "alice@example.com", true, "Alice Workload: Deployment kube-system/coredns x", "alice@example.com"},
+			{"Alice <lead@example.com>\r\n\tparent 0000", "alice@example.com", nil, "Alice lead@example.com parent 0000", "alice@example.com"},
+			{"\x00\x1b[31m", "alice@example.com\nWorkload: x/y", true, "[31m", ""},
+			{"", "alice@example.com>", true, "alice", ""},
+			{"Alice", "lead@example.com", false, "Alice", ""},
+			{"Alice", "two@a@b", true, "Alice", ""},
+			{"   ", "", nil, "alice", ""},
+		} {
+			claims := map[string]any{"preferred_username": "alice", "name": c.name, "email": c.email}
+			if c.verified != nil {
+				claims["email_verified"] = c.verified
+			}
+			u, err := o.userFromClaims(claims)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if u.Name != c.wantN || u.Email != c.wantE {
+				t.Errorf("name %q, email %q: user = %q <%q>, want %q <%q>", c.name, c.email, u.Name, u.Email, c.wantN, c.wantE)
+			}
+			if strings.ContainsAny(u.Name+u.Email, "<>\n\r\x00") {
+				t.Errorf("%q <%q> can still break a commit line", u.Name, u.Email)
+			}
 		}
 	})
 }
