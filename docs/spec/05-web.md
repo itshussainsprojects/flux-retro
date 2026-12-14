@@ -114,7 +114,9 @@ model of its own.
   says the kind also when the workload is gone or not seen. What holds a
   shared line (FLX-21) does not depend on who looks: a container that
   shares its line with one of a kind the user may not list still names
-  that holder. AUTHZ-5 holds for each of them.
+  that holder. Nor does a plan's `notes` (WEB-21, WEB-22) name one or its
+  images: that the values of a release keep a tag only such a workload
+  runs is said without naming it. AUTHZ-5 holds for each of them.
 - **AUTHZ-3** Decisions are cached per user for at most 30 seconds.
 - **AUTHZ-4** A failed review (API error) denies.
 
@@ -263,9 +265,11 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   HelmReleases that install it, in the same commit: for each such release
   whose image tags are automated, the commit turns its automation
   annotation to `"false"` and removes its markers, and the subject says
-  so. A release declared in another repository or branch, or one the user
-  may not change, is left as it is, and the plan's `notes` say that its
-  image tag is still automated and where to stop it.
+  so. Whichever pod workload of the release the user may see and change
+  carries that edit, whatever its kind or its place by name. A release
+  declared in another repository or branch, or one the user may not
+  change, is left as it is, and the plan's `notes` say that its image tag
+  is still automated and where to stop it.
 - **WEB-22** `PUT …/automation?kind=OCIRepository` with
   `{"automated": true, "unpin": true}` also hands the images of the
   HelmReleases that install the chart over to it: for every container of a

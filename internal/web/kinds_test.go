@@ -788,3 +788,103 @@ func TestSharedLineAcrossKinds(t *testing.T) {
 		t.Fatalf("remote file:\n%s", got)
 	}
 }
+
+// newMixedReleaseEnv is a cluster whose HelmRelease releases/podinfo, with
+// its chart, renders StatefulSet default/a-db and Deployment default/b-web,
+// running the given images. By name the StatefulSet comes first.
+func newMixedReleaseEnv(t *testing.T, db, web string) *env {
+	t.Helper()
+	e := newEnv(t)
+	release, chart := ledRelease("6.5.0"), releaseChartManifest(`tag: "6.5.0"`)
+	e.remote.Push("add a release and its chart", map[string]string{chartFile: release, releaseChartFile: chart})
+	hr := fluxtest.HelmRelease(t, release)
+	for _, o := range []client.Object{
+		hr, fluxtest.Chart(t, chart),
+		fluxtest.RenderedObject(t, hr, podManifest(flux.KindStatefulSet, "a-db", db)),
+		fluxtest.RenderedObject(t, hr, manifest("b-web", "default", web)),
+	} {
+		if err := e.c.Create(t.Context(), o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fluxtest.Sync(t, e.c, e.remote.SHA())
+	return e
+}
+
+// chartPlan is the one plan of a dry run of automating the release's chart.
+func (e *env) chartPlan(user string, body map[string]any) Plan {
+	e.t.Helper()
+	r := e.do("PUT", ofKind(auto("podinfo-chart"), flux.KindChart)+"&dryRun=true", user, body)
+	if r.status != http.StatusOK {
+		e.t.Fatalf("status = %d: %s", r.status, r.body)
+	}
+	var out struct{ Plans []Plan }
+	decodeInto(e.t, r, &out)
+	if len(out.Plans) != 1 {
+		e.t.Fatalf("plans = %+v", out.Plans)
+	}
+	return out.Plans[0]
+}
+
+// Spec: WEB-21 WEB-22 AUTHZ-7 — any workload a release renders that the
+// user may see and change carries the change of the release's annotations,
+// whatever comes first by name, and the plan names none the user may not see.
+func TestReleaseRenderingKindsTheUserMayNotSee(t *testing.T) {
+	chartPath := ofKind(auto("podinfo-chart"), flux.KindChart)
+
+	t.Run("WEB-21 WEB-22 a Deployment carries the release's change when the StatefulSet before it is not seen", func(t *testing.T) {
+		e := newMixedReleaseEnv(t, "ghcr.io/acme/proxy:1.0.0", "ghcr.io/stefanprodan/podinfo:6.5.0")
+		if r := e.do("PUT", auto("b-web"), "jane", map[string]any{"automated": true}); r.status != http.StatusAccepted {
+			t.Fatalf("status = %d: %s", r.status, r.body)
+		}
+		e.syncReleaseAndChart()
+		// Ivy may change the chart, the HelmRelease and the Deployment, and
+		// sees no StatefulSet.
+		p := e.chartPlan("ivy", map[string]any{"automated": true})
+		if len(p.Notes) != 0 {
+			t.Errorf("notes = %q", p.Notes)
+		}
+		if !strings.Contains(p.Subject, "not the image tag of releases/podinfo") {
+			t.Errorf("subject = %q", p.Subject)
+		}
+		r := e.do("PUT", chartPath, "ivy", map[string]any{"automated": true, "unpin": true})
+		if r.status != http.StatusAccepted {
+			t.Fatalf("status = %d: %s", r.status, r.body)
+		}
+		if got, want := e.remote.File(chartFile), unpinned(); got != want {
+			t.Fatalf("release: the tag and the annotations should be gone:\n%s", got)
+		}
+		msg := e.remote.Head().Message
+		if !strings.Contains(msg, "Workload: Deployment default/b-web") || strings.Contains(msg, "a-db") {
+			t.Errorf("message:\n%s", msg)
+		}
+	})
+
+	t.Run("AUTHZ-7 WEB-21 WEB-22 the plan does not name a workload the user may not see", func(t *testing.T) {
+		e := newMixedReleaseEnv(t, "ghcr.io/stefanprodan/podinfo:6.5.0", "ghcr.io/acme/proxy:1.0.0")
+		if r := e.do("PUT", ofKind(auto("a-db"), flux.KindStatefulSet), "jane", map[string]any{"automated": true}); r.status != http.StatusAccepted {
+			t.Fatalf("status = %d: %s", r.status, r.body)
+		}
+		e.syncReleaseAndChart()
+		p := e.chartPlan("ivy", map[string]any{"automated": true, "unpin": true})
+		if len(p.Notes) != 1 || !strings.Contains(p.Notes[0], "HelmRelease releases/podinfo") || !strings.Contains(p.Notes[0], "may not see") {
+			t.Fatalf("notes = %q", p.Notes)
+		}
+		for _, hidden := range []string{"a-db", "StatefulSet", "stefanprodan"} {
+			if strings.Contains(p.Notes[0], hidden) {
+				t.Errorf("the note names %q: %q", hidden, p.Notes[0])
+			}
+		}
+		// The tag stays, so the release stays tracked; its automation ends.
+		if !strings.Contains(p.Subject, "not the image tag of releases/podinfo") || strings.Contains(p.Subject, "decide") {
+			t.Errorf("subject = %q", p.Subject)
+		}
+		r := e.do("PUT", chartPath, "ivy", map[string]any{"automated": true, "unpin": true})
+		if r.status != http.StatusAccepted {
+			t.Fatalf("status = %d: %s", r.status, r.body)
+		}
+		if got := e.remote.File(chartFile); !strings.Contains(got, P+`automated: "false"`) || !strings.Contains(got, "tag: 6.5.0") {
+			t.Fatalf("release:\n%s", got)
+		}
+	})
+}

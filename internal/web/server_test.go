@@ -74,12 +74,14 @@ func (headerAuth) Disabled() bool { return false }
 
 // tableAuthz: jane may see and change everything in default; bob may only
 // look; helen sees only the namespace charts; nobody else sees anything.
+// Ivy sees and patches Deployments, HelmReleases and charts, and sees no
+// other kind of workload.
 // team-b is invisible to bob.
 type tableAuthz struct{}
 
 func (tableAuthz) CanView(_ context.Context, u auth.User, ns string) bool {
 	switch u.Username {
-	case "jane@example.com", "dana@example.com", "cora@example.com", "pat@example.com":
+	case "jane@example.com", "dana@example.com", "cora@example.com", "pat@example.com", "ivy@example.com":
 		return true
 	case "bob@example.com":
 		return ns == "default"
@@ -95,12 +97,12 @@ func (tableAuthz) CanView(_ context.Context, u auth.User, ns string) bool {
 func (a tableAuthz) CanViewKind(ctx context.Context, u auth.User, kind, ns string) bool {
 	switch kind {
 	case flux.KindStatefulSet, flux.KindDaemonSet, flux.KindCronJob:
-		return u.Username != "pat@example.com" && a.CanView(ctx, u, ns)
+		return u.Username != "pat@example.com" && u.Username != "ivy@example.com" && a.CanView(ctx, u, ns)
 	}
 	return a.CanView(ctx, u, ns)
 }
 func (tableAuthz) CanWrite(_ context.Context, u auth.User, ns, name string) bool {
-	if u.Username == "pat@example.com" {
+	if u.Username == "pat@example.com" || u.Username == "ivy@example.com" {
 		return true
 	}
 	return u.Username == "jane@example.com" || u.Username == "dana@example.com" || u.Username == "cora@example.com"
@@ -108,13 +110,13 @@ func (tableAuthz) CanWrite(_ context.Context, u auth.User, ns, name string) bool
 
 // Dana may patch Deployments but no HelmRelease.
 func (tableAuthz) CanWriteRelease(_ context.Context, u auth.User, ns, name string) bool {
-	return u.Username == "jane@example.com"
+	return u.Username == "jane@example.com" || u.Username == "ivy@example.com"
 }
 
 // Jane may patch every chart and FluxInstance; Dana none. Cora may patch
 // charts and Deployments, and no HelmRelease.
 func (tableAuthz) CanWriteKind(_ context.Context, u auth.User, kind, ns, name string) bool {
-	return u.Username == "jane@example.com" || u.Username == "cora@example.com"
+	return u.Username == "jane@example.com" || u.Username == "cora@example.com" || u.Username == "ivy@example.com"
 }
 
 type env struct {

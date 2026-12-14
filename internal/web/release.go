@@ -165,61 +165,101 @@ func (s *Server) leadReleases(ctx context.Context, u auth.User, sub *subject, ch
 		if hr.Spec.Values != nil {
 			values = hr.Spec.Values.Raw
 		}
+		// Which workloads the user may change in this commit, and why not
+		// the others. A workload of a kind the user may not see is never
+		// named, nor its images (AUTHZ-7).
+		type part struct {
+			dep          *subject // nil when it cannot join the commit
+			why          string   // why not, for one the user may see
+			hidden       bool
+			pins, pinned []string
+		}
+		parts := make([]part, len(rendered))
+		for i, d := range rendered {
+			key := client.ObjectKeyFromObject(d.Object)
+			if !s.Authz.CanViewKind(ctx, u, d.Kind, key.Namespace) {
+				parts[i].hidden = true
+				continue
+			}
+			dep, e := s.lookup(ctx, u, d.Kind, key)
+			switch {
+			case e != nil:
+				parts[i].why = e.Message + "."
+			case dep.src.RepoRef() != sub.src.RepoRef():
+				parts[i].why = "it is declared in another repository or branch, so it is not part of this commit."
+			default:
+				parts[i].dep = dep
+			}
+		}
 		// What each workload of the release has to hand over, and whether
 		// anything in the values keeps deciding a tag afterwards.
 		locked := isLocked(s.Annotations, hr.Annotations)
-		parts := make([]struct{ pins, pinned []string }, len(rendered))
-		anyPins, keptAny := false, false
+		anyPins, keptAny, keptHidden := false, false, false
 		if unpin {
-			for i, d := range rendered {
-				for _, c := range append(append([]string{}, d.Regular...), d.Init...) {
-					image := imageref.Parse(d.Images[c]).Name
-					switch pin := locate.ValuesPin(values, d.Images[c]); {
-					case pin == locate.PinTag && locked:
-						kept(image, "the release is locked, and a lock holds its image where it is.")
-						keptAny = true
-					case pin == locate.PinTag:
-						parts[i].pins, parts[i].pinned = append(parts[i].pins, c), append(parts[i].pinned, image)
-						anyPins = true
-					case pin == locate.PinImage:
-						kept(image, "it is written as one string with the image's name, and flux-retro removes a tag only where it has a line of its own.")
-						keptAny = true
-					case pin == locate.PinOther:
-						kept(image, "a digest or a variable sets it, which flux-retro does not edit.")
-						keptAny = true
+			seen := map[string]bool{}
+			for _, hidden := range []bool{false, true} {
+				for i, d := range rendered {
+					if parts[i].hidden != hidden {
+						continue
+					}
+					for _, c := range append(append([]string{}, d.Regular...), d.Init...) {
+						image := imageref.Parse(d.Images[c]).Name
+						pin := locate.ValuesPin(values, d.Images[c])
+						if hidden {
+							// A line a workload the user sees also runs is said
+							// of that one already.
+							if pin != "" && !seen[d.Images[c]] {
+								keptAny, keptHidden = true, true
+							}
+							continue
+						}
+						seen[d.Images[c]] = true
+						switch {
+						case pin == locate.PinTag && locked:
+							kept(image, "the release is locked, and a lock holds its image where it is.")
+							keptAny = true
+						case pin == locate.PinTag && parts[i].dep == nil:
+							kept(image, "%s", parts[i].why)
+							keptAny = true
+						case pin == locate.PinTag:
+							parts[i].pins, parts[i].pinned = append(parts[i].pins, c), append(parts[i].pinned, image)
+							anyPins = true
+						case pin == locate.PinImage:
+							kept(image, "it is written as one string with the image's name, and flux-retro removes a tag only where it has a line of its own.")
+							keptAny = true
+						case pin == locate.PinOther:
+							kept(image, "a digest or a variable sets it, which flux-retro does not edit.")
+							keptAny = true
+						}
 					}
 				}
 			}
 		}
+		if keptHidden {
+			ch.notes = append(ch.notes, fmt.Sprintf("The values of HelmRelease %s keep deciding the tags of workloads it renders that you may not see.", release)+
+				" New versions of the chart will not change those images until those tags are taken out.")
+		}
 		// With every tag handed over, no line is left for a policy of the
 		// release to follow: it is untracked in the same commit (WEB-22).
 		letGo := anyPins && !keptAny && len(s.Annotations.RenderUntrack(hr.Annotations).Remove) > 0
+		// The annotations are the HelmRelease's, so one workload it renders
+		// is enough to carry their change: the first that can join the
+		// commit, whatever its kind. The controller takes any other marker
+		// of the release away once the annotation is off.
+		carrier := slices.IndexFunc(parts, func(p part) bool { return p.dep != nil })
+		if carrier < 0 && automated {
+			why := "no workload it renders is one you may see."
+			if i := slices.IndexFunc(parts, func(p part) bool { return !p.hidden }); i >= 0 {
+				why = parts[i].why
+			}
+			still("%s", why)
+		}
 
-		for i := range rendered {
-			pins, pinned := parts[i].pins, parts[i].pinned
-			// The annotations are the HelmRelease's, so one workload it
-			// renders is enough to carry their change; the controller takes
-			// any other marker of the release away once the annotation is off.
-			untrack := letGo && i == 0
-			stop := automated && i == 0 && !untrack
-			if !stop && !untrack && len(pins) == 0 {
-				continue
-			}
-			refused := func(format string, args ...any) {
-				if (stop || untrack) && automated {
-					still(format, args...)
-				}
-				for _, image := range pinned {
-					kept(image, format, args...)
-				}
-			}
-			dep, e := s.lookup(ctx, u, rendered[i].Kind, client.ObjectKeyFromObject(rendered[i].Object))
-			if e != nil {
-				refused("%s.", e.Message)
-				continue
-			}
-			if dep.src.RepoRef() != sub.src.RepoRef() {
-				refused("it is declared in another repository or branch, so it is not part of this commit.")
+		for i, p := range parts {
+			dep, pins := p.dep, p.pins
+			untrack := letGo && i == carrier
+			stop := automated && i == carrier && !untrack
+			if dep == nil || (!stop && !untrack && len(pins) == 0) {
 				continue
 			}
 			edit := gitops.Edit{LiveImages: map[string]string{}}
