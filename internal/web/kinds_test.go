@@ -357,13 +357,26 @@ func TestLockOtherKinds(t *testing.T) {
 
 	for _, k := range otherKinds {
 		t.Run("WEB-11 GIT-15 CTL-12 locking a "+k.kind+" writes its own document", func(t *testing.T) {
+			before := map[string]string{}
+			for p := range kindFiles {
+				before[p] = e.remote.File(p)
+			}
 			if r := e.do("PUT", ofKind(auto(k.name), k.kind), "jane", map[string]any{"automated": true}); r.status != http.StatusAccepted {
 				t.Fatalf("automate: status = %d: %s", r.status, r.body)
 			}
 			e.syncKinds(k.path)
 			automated := e.remote.File(k.path)
-			if !strings.Contains(automated, "$imagepolicy") {
+			at := strings.Index(automated, "$imagepolicy")
+			if at < 0 {
 				t.Fatalf("automating set no marker:\n%s", automated)
+			}
+			// The marker is on the image line, under jobTemplate for a CronJob.
+			line := automated[strings.LastIndex(automated[:at], "\n")+1 : at]
+			if !strings.Contains(line, "image: ghcr.io/") {
+				t.Errorf("the marker is not on the image line:\n%s", automated)
+			}
+			if k.kind == flux.KindCronJob && !strings.Contains(automated[:at], "jobTemplate:") {
+				t.Errorf("the marker is not under jobTemplate:\n%s", automated)
 			}
 
 			// AUTHZ-7: patching Deployments is not enough to lock it.
@@ -391,6 +404,11 @@ func TestLockOtherKinds(t *testing.T) {
 			if got := e.remote.File("apps/plain.yaml"); got != deployment {
 				t.Errorf("the Deployment default/plain changed:\n%s", got)
 			}
+			for p, was := range before {
+				if got := e.remote.File(p); p != k.path && got != was {
+					t.Errorf("%s changed:\n%s", p, got)
+				}
+			}
 			if msg := e.remote.Head().Message; !strings.Contains(msg, "flux-retro: lock "+k.word+" default/"+k.name+"\n") || !strings.Contains(msg, "Reason: freeze") {
 				t.Errorf("message:\n%s", msg)
 			}
@@ -409,6 +427,41 @@ func TestLockOtherKinds(t *testing.T) {
 				t.Errorf("lock then unlock is not the identity:\n%s", got)
 			}
 		})
+	}
+}
+
+// Spec: WEB-11 GIT-15 — a Deployment and a StatefulSet of the same name in
+// one file: locking the StatefulSet writes its document and leaves the
+// Deployment's as it was.
+func TestLockKindInSharedFile(t *testing.T) {
+	e := newEnv(t)
+	deployment := e.remote.File("apps/plain.yaml")
+	sts := podManifest(flux.KindStatefulSet, "plain", "ghcr.io/acme/db:1.0.0")
+	e.remote.Push("add a StatefulSet to the Deployment's file", map[string]string{"apps/plain.yaml": deployment + "---\n" + sts})
+	if err := e.c.Create(t.Context(), fluxtest.Object(t, sts)); err != nil {
+		t.Fatal(err)
+	}
+	fluxtest.Sync(t, e.c, e.remote.SHA())
+
+	if r := e.do("PUT", ofKind(lock("plain"), flux.KindStatefulSet), "jane", map[string]any{"locked": true, "message": "freeze"}); r.status != http.StatusAccepted {
+		t.Fatalf("lock: status = %d: %s", r.status, r.body)
+	}
+	docs := strings.Split(e.remote.File("apps/plain.yaml"), "---\n")
+	if len(docs) != 2 {
+		t.Fatalf("%d documents:\n%s", len(docs), e.remote.File("apps/plain.yaml"))
+	}
+	if docs[0] != deployment {
+		t.Errorf("the Deployment's document changed:\n%s", docs[0])
+	}
+	if !strings.Contains(docs[1], "kind: StatefulSet") || !strings.Contains(docs[1], P+`locked: "true"`) || !strings.Contains(docs[1], P+`locked_msg: "freeze"`) {
+		t.Errorf("the StatefulSet's document has no lock:\n%s", docs[1])
+	}
+	fluxtest.Sync(t, e.c, e.remote.SHA(), docs[1])
+	if w, _ := e.row("jane", flux.KindStatefulSet, "default", "plain"); !w.Locked {
+		t.Error("the StatefulSet default/plain is not locked")
+	}
+	if d, _ := e.row("jane", flux.KindDeployment, "default", "plain"); d.Locked {
+		t.Error("the Deployment default/plain reads as locked")
 	}
 }
 

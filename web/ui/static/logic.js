@@ -596,11 +596,13 @@ function block(w) {
   if (!w.source.writable) {
     // What an operator made names its maker (DSC-20): it may well carry
     // the labels of a Kustomization, copied from the operator's resource.
+    // The label is the same for every maker, so a bulk action counts them
+    // as one reason.
     const made = w.source.reason === "Unmanaged" && /^made by /.test(w.source.message || "");
     const text = made
       ? "M" + w.source.message.slice(1)
       : SOURCE_REASONS[w.source.reason] || w.source.message || "No writable Git source";
-    return { label: text, text };
+    return { label: made ? "Made by an operator, not declared in Git" : text, text };
   }
   if (w.follows) return { label: "Flux follows a range", text: followsNote(w) };
   if (!w.canWrite) return { label: "Read-only for you", text: `Read-only: you may not patch this ${kindOf(w)}` };

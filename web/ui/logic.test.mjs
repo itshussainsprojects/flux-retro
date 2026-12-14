@@ -1544,11 +1544,22 @@ test("UI-27 UI-4 DSC-20 a row an operator made is left out as made by it, not as
     name: "prometheus-k8s",
     source: { writable: false, reason: "Unmanaged", message: "made by Prometheus k8s, not declared in Git" },
   });
+  const other = untracked({
+    kind: "StatefulSet",
+    name: "alertmanager-main",
+    source: { writable: false, reason: "Unmanaged", message: "made by Alertmanager main, not declared in Git" },
+  });
   const loose = untracked({ name: "loose", source: { writable: false, reason: "Unmanaged", message: "not applied by a Flux Kustomization" } });
-  const { left } = trackCandidates(rows([made, loose]));
+  const { left } = trackCandidates(rows([made, other, loose]));
   assert.deepEqual(left.map((l) => [l.w.name, l.label, l.text]), [
+    ["alertmanager-main", "Made by an operator, not declared in Git", "Made by Alertmanager main, not declared in Git"],
     ["loose", "Not applied by a Flux Kustomization", "Not applied by a Flux Kustomization"],
-    ["prometheus-k8s", "Made by Prometheus k8s, not declared in Git", "Made by Prometheus k8s, not declared in Git"],
+    ["prometheus-k8s", "Made by an operator, not declared in Git", "Made by Prometheus k8s, not declared in Git"],
+  ]);
+  // Counted by reason: two makers are one reason.
+  assert.deepEqual(leftOut(left).reasons, [
+    { label: "Made by an operator, not declared in Git", count: 2 },
+    { label: "Not applied by a Flux Kustomization", count: 1 },
   ]);
   // The row says the same under its name.
   assert.equal(writeBlock(made), "Made by Prometheus k8s, not declared in Git");

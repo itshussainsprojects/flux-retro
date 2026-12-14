@@ -31,10 +31,6 @@ by its kind's own rule; the CronJob's ends once it holds the version, and no
 run is waited for. It proves that the commit installs and works against real
 Flux, which the checks cannot. It builds its own image and pushes nothing.
 
-Sign-in has an end-to-end run of its own, `make e2e-oidc`
-([oidc.sh](../hack/e2e/oidc.sh)). CI does not run it. Run it by hand before
-a release that changes sign-in.
-
 It takes about a quarter of an hour, and pulls images from ghcr.io and Docker
 Hub, so it does not run for a pull request or on `main`. The job is stopped
 after 45 minutes. On a tag the image job waits for it, and the chart job for
@@ -54,6 +50,10 @@ The flux CLI in the job is pinned in the workflow, as the action's tag and as
 its `version`; the script installs the controllers of that version. kind,
 kubectl, Helm and jq are the ones on the runner; the job prints the version
 of each before it starts.
+
+Sign-in has an end-to-end run of its own, `make e2e-oidc`
+([oidc.sh](../hack/e2e/oidc.sh)). CI does not run it. Run it by hand before
+a release that changes sign-in.
 
 "Started once" means `docker run <image> --help`: enough to know that the
 binary runs in the final image, as its non-root user, before anything is
