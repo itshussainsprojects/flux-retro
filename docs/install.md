@@ -554,7 +554,15 @@ httpRoute:
   client, character for character.
 - **`issuerURL`** is the address people's browsers use, and the pod must
   reach Pocket ID under that same address. On a home network, check that the
-  name resolves inside the cluster to something that serves it.
+  name resolves inside the cluster to something that serves it. Where it
+  resolves to a public address the cluster cannot reach, give the pod the
+  address it can, for flux-retro alone:
+
+  ```yaml
+  hostAliases:
+    - ip: 192.0.2.10            # Pocket ID's address on the inside
+      hostnames: [id.example.com]
+  ```
 
 Then [install](#4-install), or upgrade.
 

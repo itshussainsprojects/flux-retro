@@ -172,6 +172,14 @@ resources:
   limits:
     memory: 512Mi
 
+# Names the pod resolves to fixed addresses, as in the pod spec. For an
+# issuer whose name resolves, inside the cluster, to an address the pod
+# cannot reach, such as a public address from inside the same network:
+#   hostAliases:
+#     - ip: 192.0.2.10
+#       hostnames: [id.example.com]
+hostAliases: []
+
 nodeSelector: {}
 tolerations: []
 affinity: {}

@@ -96,3 +96,7 @@
   trusted for the issuer and for nothing else. Rendering fails when both a
   ConfigMap and a Secret are named, or the key is empty. Nothing is mounted
   by default, in LAN mode or with `insecureNoAuth`.
+- **DEP-16** `hostAliases` is passed to the pod as it is, so a name such as
+  the issuer's can resolve, for flux-retro alone, to an address the pod can
+  reach: on a home network a public name often resolves to an address that
+  cannot be reached from inside it. Nothing is set by default.

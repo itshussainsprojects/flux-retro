@@ -623,6 +623,19 @@ func TestChart(t *testing.T) {
 		render(t, "--set", "lanMode.enabled=true", "--set", "lanMode.hosts[0]=retro.lan")
 	})
 
+	t.Run("DEP-16 host aliases for the pod", func(t *testing.T) {
+		pod, _ := container(t, render(t, "--set", "insecureNoAuth=true"))
+		if dig(pod, "hostAliases") != nil {
+			t.Errorf("hostAliases set by default: %v", dig(pod, "hostAliases"))
+		}
+		pod, _ = container(t, render(t, "--set", "insecureNoAuth=true",
+			"--set", "hostAliases[0].ip=192.0.2.10", "--set", "hostAliases[0].hostnames[0]=id.example.com"))
+		a := list(pod, "hostAliases")
+		if len(a) != 1 || str(a[0], "ip") != "192.0.2.10" || len(list(a[0], "hostnames")) != 1 || list(a[0], "hostnames")[0] != "id.example.com" {
+			t.Errorf("hostAliases = %v", a)
+		}
+	})
+
 	t.Run("DEP-15 a private CA for the issuer", func(t *testing.T) {
 		const arg = "--oidc-ca-file=/etc/flux-retro/oidc-ca/ca.crt"
 		// caVolume finds the CA volume and checks that it is mounted read-only
