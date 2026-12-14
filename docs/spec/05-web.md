@@ -376,7 +376,8 @@ A single embedded page with no build step and no third-party requests. It has
 three views: Deploy, History and Setup.
 
 - **UI-1** Deploy lists workloads in one table, one row per container,
-  identified as `namespace:deployment/name`, with image, current tag, latest
+  identified as `namespace:<kind>/name` (`deployment`, and the kinds of
+  UI-31 and UI-18), with image, current tag, latest
   tag, policy, a lock indicator, an Automate control (UI-14) and an update
   control. A tag is shown as *current* when it is the latest and *behind*
   otherwise. Summary counts (workloads, automated, locked, updates, problems)
@@ -462,8 +463,8 @@ three views: Deploy, History and Setup.
   detail say that the operator must be upgraded first. Notes of a plan
   (WEB-18) are shown with it.
 - **UI-21** A HelmRelease is one row, `<namespace>:helmrelease/<name>`. Its
-  chart, where that is a workload (WEB-17), and the Deployments it renders
-  (WEB-19) are lines of that row and not rows of their own: the chart
+  chart, where that is a workload (WEB-17), and the pod workloads it
+  renders (WEB-19), of any kind, are lines of that row and not rows of their own: the chart
   first, then each image. The row has one place in the address, which the
   address of any of its lines leads to, one detail and one history, made
   of its lines'. A chart that several releases install is a line of each.
@@ -552,6 +553,17 @@ three views: Deploy, History and Setup.
   their dialogs count them among what is left out (UI-27); "Update all"
   says the same of an update it leaves out for any other reason. A
   verdict of `error`, and a row without a verdict, disable nothing.
+- **UI-31** A StatefulSet, DaemonSet or CronJob is identified as
+  `namespace:statefulset/name`, `:daemonset/` or `:cronjob/`, has an
+  address of its own beside a Deployment of the same name, and reads as a
+  Deployment does: containers, tags, the same controls, "Track all"
+  (UI-27) and "Update all" (UI-10) included. Every request it makes names
+  the kind (WEB-17). Where a HelmRelease renders two workloads of one
+  name, their lines say the kind. The `rollout` step of its last change
+  (UI-26) says for `next-run` that the CronJob's next run uses the
+  version, and for `manual` that pods take it when they are replaced;
+  neither says the version is running. The review of a change (UI-17)
+  says of a CronJob that the version runs from its next run.
 - **UI-13** When there is no sign-in the page says so next to the user's name
   on every view, `LAN mode` (AUTH-10) or `auth disabled` (AUTH-9), with what
   that means, and offers no sign-out.
