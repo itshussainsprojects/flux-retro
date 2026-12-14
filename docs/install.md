@@ -210,6 +210,21 @@ By default flux-retro may read Secrets only in `flux-system`. If a
 `GitRepository` and its Secret live in another namespace, list every such
 namespace in `gitSecretNamespaces`.
 
+Listing a namespace lets flux-retro read any Secret in it whose name it
+knows. Where other Secrets are kept beside the Git credentials, name the
+Secrets in `gitSecrets` and leave the namespace out of
+`gitSecretNamespaces`:
+
+```yaml
+gitSecretNamespaces: []
+gitSecrets:
+  - flux-system/fleet-push-auth
+```
+
+flux-retro can then read that Secret and nothing else in `flux-system`. The
+Secret to name is the one in `spec.secretRef` of the `GitRepository` that is
+pushed with; Setup shows it on each entry of its push step.
+
 The Setup page asks the Git server whether the credentials may push, without
 pushing anything. Its verdict is about a `GitRepository`'s credentials, not
 about a branch: two entries for one repository are two `GitRepository`
@@ -625,7 +640,8 @@ Set these with `--set`, in a values file, or under `values:` in a HelmRelease.
 | `service.type`, `service.port` | `ClusterIP`, `80` | The Service in front of the web listener. |
 | `watchNamespaces` | all | Manage only these namespaces. |
 | `excludeNamespaces` | `kube-system`, `kube-public`, `kube-node-lease` | Never manage these. |
-| `gitSecretNamespaces` | `flux-system` | Where flux-retro may read Git credentials. |
+| `gitSecretNamespaces` | `flux-system` | Namespaces where flux-retro may read Git credentials: any Secret in them. |
+| `gitSecrets` | none | Single Secrets flux-retro may read, as `<namespace>/<name>`, in place of their whole namespace. |
 | `scanMode` | `annotated` | `all` also scans workloads nobody annotated, so the dashboard shows updates for everything. Mind registry rate limits. |
 | `scanInterval`, `automationInterval` | `5m`, `5m` | How often Flux scans registries and looks for tags to commit. |
 | `annotationPrefix` | `image-automation.fluxcd.io` | The prefix of the annotations. Use a domain you own if you prefer. |
@@ -724,7 +740,7 @@ Deployment (`kubectl describe deploy <name>`).
 | A change is refused with `PushRefused`, or Setup says "last commit refused" | The credentials are fine and a rule on the branch turned the commit down, usually one that requires pull requests. See [A branch that refuses commits](#a-branch-that-refuses-commits). |
 | Setup shows one repository twice, with different verdicts | Two `GitRepository` objects follow it with different Secrets. Each entry says which one, and which Secret. |
 | An SSH repository fails with a message about `known_hosts` | The Secret needs a `known_hosts` entry for the Git host. `flux create secret git` writes one. |
-| Git fails for a `GitRepository` outside `flux-system` | Its Secret is in a namespace that is not in `gitSecretNamespaces`, so flux-retro may not read it. |
+| Git fails for a `GitRepository` outside `flux-system`, or Setup says "secret not readable" | Its Secret is not in `gitSecrets`, and its namespace is not in `gitSecretNamespaces`, so flux-retro may not read it. Setup shows the value to add for either. Naming the Secret lets flux-retro read that one; listing the namespace lets it read any Secret there whose name it knows. |
 | A workload shows `ImageMismatch` | The image in the cluster is not the image in Git, so someone changed it by hand or Flux has not caught up. flux-retro waits rather than guess. |
 | An `ImageUpdateAutomation` is not ready, with a message about cross-namespace references | Flux runs with `--no-cross-namespace-refs`. flux-retro's automation refers to the `GitRepository` from the workload's namespace, which that setting forbids. |
 | A change stays pending | Flux has not applied the commit yet. A Kustomization applies a commit as soon as its `GitRepository` has fetched it, and flux-retro asks for that fetch after each commit, so this is normally seconds. If it lasts, the source cannot fetch or the Kustomization cannot apply: `flux get sources git` and `flux get kustomizations` say which. |

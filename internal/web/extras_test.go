@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"strings"
@@ -13,8 +14,11 @@ import (
 	"github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -691,6 +695,19 @@ func TestPushFixes(t *testing.T) {
 	})
 }
 
+// noSecrets is a reader that answers every read of a Secret with an error.
+type noSecrets struct {
+	client.Reader
+	err *error
+}
+
+func (r noSecrets) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Secret); ok {
+		return *r.err
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
 // Spec: WEB-23 DSC-15 GIT-19.
 func TestPushWithAnotherGitRepository(t *testing.T) {
 	e := newEnv(t)
@@ -758,6 +775,41 @@ func TestPushWithAnotherGitRepository(t *testing.T) {
 		}
 		if r := e.do("GET", "/api/v1/workloads", "jane", nil); strings.Contains(string(r.body), "s3cret") {
 			t.Fatal("the response carries the secret")
+		}
+	})
+
+	t.Run("WEB-23 DEP-3 a secret flux-retro may not read is said, with the values that let it", func(t *testing.T) {
+		reader := e.s.APIReader
+		defer func() { e.s.APIReader = reader }()
+		forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "fleet-push-auth", errors.New("cannot get resource \"secrets\" in the namespace \"flux-system\""))
+		var failWith error = forbidden
+		e.s.APIReader = noSecrets{Reader: reader, err: &failWith}
+		before := len(probes)
+		// The Git host is not asked: there is nothing to ask it with.
+		st, src := source()
+		if st.State == StepDone || src.State != "no-access" || src.PushWith != "flux-system/fleet-push" || !strings.Contains(src.Message, "forbidden") || len(probes) != before {
+			t.Fatalf("step %s, source %+v, %d probes", st.State, src, len(probes)-before)
+		}
+		pushed := flux.Source{GitRepository: fluxtest.GitRepositoryKey, PushRepository: types.NamespacedName{Namespace: "flux-system", Name: "fleet-push"}, SecretName: "fleet-push-auth"}
+		fixes := secretFixes(pushed, forbidden)
+		if len(fixes) != 2 {
+			t.Fatalf("fixes = %+v", fixes)
+		}
+		// The narrowest grant comes first: the one secret, then its namespace.
+		if one := fixes[0]; one.Kind != "yaml" || one.Text != "gitSecrets:\n  - flux-system/fleet-push-auth" || !strings.Contains(one.Intro, "may not read it") ||
+			!strings.Contains(one.Intro, "GitRepository flux-system/fleet-push") || !strings.Contains(one.Outro, "no other in flux-system") {
+			t.Fatalf("fix = %+v", one)
+		}
+		if all := fixes[1]; all.Kind != "yaml" || all.Text != "gitSecretNamespaces:\n  - flux-system" || !strings.Contains(all.Outro, "any secret in flux-system") {
+			t.Fatalf("fix = %+v", all)
+		}
+		// A secret that is not there is not a matter of access.
+		failWith = apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, "fleet-push-auth")
+		if _, src := source(); src.State != "no-access" || !strings.Contains(src.Message, "not found") {
+			t.Fatalf("source %+v", src)
+		}
+		if fixes := secretFixes(pushed, failWith); len(fixes) != 1 || fixes[0].Kind != "" || !strings.Contains(fixes[0].Intro, "could not be read") {
+			t.Fatalf("fixes = %+v", fixes)
 		}
 	})
 

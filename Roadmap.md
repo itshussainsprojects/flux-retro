@@ -436,6 +436,23 @@ Found on the cluster with rc.6 and fixed in the candidate `0.1.0-rc.7`:
 
 None of the three had run on the cluster when the candidate was made.
 
+Found on the cluster with rc.7 and fixed in the candidate `0.1.0-rc.8`:
+
+- *The GitRepository to push with was chosen, and its secret could not be
+  read.* Everything applied from the deployed branch is now pushed with
+  the GitRepository beside it that holds the key. That key is in
+  `flux-system`, and the cluster's install lets flux-retro read Secrets in
+  the fixture's namespace only, on purpose: `flux-system` holds other
+  Secrets. Setup called it a repository that "could not be reached", and
+  said it was not about permissions. A secret that cannot be read is now
+  its own verdict, "secret not readable", the Git host is not asked, and
+  the entry shows the value that lets flux-retro read it.
+- *Read access to Secrets was all of a namespace or none of it.* The
+  chart's new value `gitSecrets` names single Secrets as
+  `<namespace>/<name>`; the Role in that namespace then carries their names
+  and nothing else there can be read. `gitSecretNamespaces` is unchanged
+  and still defaults to `flux-system`.
+
 ### Needed by both
 
 - **Write access to the branch Flux deploys.** flux-retro's own commits and

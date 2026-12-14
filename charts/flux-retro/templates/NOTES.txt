@@ -57,7 +57,16 @@ For example:
   kubectl create rolebinding retro-edit -n <namespace> --clusterrole=edit --user=<{{ .Values.oidc.usernamePrefix }}{{ .Values.oidc.usernameClaim }}>
 {{- end }}
 
-Git credentials are read from Secrets in: {{ join ", " .Values.gitSecretNamespaces | default "(none — write-back will fail)" }}
+{{- if or .Values.gitSecretNamespaces .Values.gitSecrets }}
+{{- with .Values.gitSecretNamespaces }}
+Git credentials are read from any Secret in: {{ join ", " . }}
+{{- end }}
+{{- with .Values.gitSecrets }}
+Git credentials are read from these Secrets only: {{ join ", " . }}
+{{- end }}
+{{- else }}
+Git credentials cannot be read from any Secret: write-back will fail.
+{{- end }}
 The Flux deploy key or token of each GitRepository needs write access.
 
 To automate a Deployment, annotate it in Git:

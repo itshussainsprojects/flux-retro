@@ -295,8 +295,8 @@ HTTPS.
   where the Flux Operator says which Flux versions it installs.
 - Manage `ImageRepository`, `ImagePolicy` and `ImageUpdateAutomation` objects.
 - Read Secrets (`get` only) in the namespaces listed in `gitSecretNamespaces`
-  (default `flux-system`): the Git credentials the `GitRepository` already
-  uses. It has no cluster-wide Secret access and no Git credentials of its own.
+  (default `flux-system`), or only the Secrets named in `gitSecrets`: the
+  Git credentials the `GitRepository` already uses. It has no cluster-wide Secret access and no Git credentials of its own.
 - Create SubjectAccessReviews, to ask Kubernetes about the signed-in user.
 
 It does not write Deployments, HelmReleases or any other workload. The pod runs as non-root with a read-only root

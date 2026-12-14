@@ -250,7 +250,13 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   there is no secret, with two ways out: a GitRepository beside it to push
   with, given as a manifest for the same repository and branch, or a secret
   for the GitRepository itself; `denied` when a secret's credentials may
-  not push; `error` when the repository could not be reached. A workload's
+  not push; `no-access` when the secret could not be read, in which case
+  the Git host is not asked, and where the cause is that flux-retro may not
+  read that secret (DEP-3) there are two ways out, the narrower first: the
+  secret's entry for `gitSecrets`, or its namespace for
+  `gitSecretNamespaces`, each with what it lets flux-retro read; `error`
+  when the
+  repository could not be reached. A workload's
   `source` carries `pushWith` too. A commit refused by a branch rule
   (GIT-19) is answered `409 PushRefused` with that message, and remembered
   for its repository and branch until a commit to it goes through: its
@@ -390,8 +396,8 @@ three views: Deploy, History and Setup.
   decide and is not known here. A tag written as part of one `image:`
   string is not offered: the way says it has to be taken out by hand.
 - **UI-25** Setup shows each entry of the push step (WEB-23) with its
-  state in words ("can push", "no credentials", "read-only key", "last
-  commit refused", "check failed") and one sentence saying whose
+  state in words ("can push", "no credentials", "secret not readable",
+  "read-only key", "last commit refused", "check failed") and one sentence saying whose
   credentials were checked: the GitRepository Flux deploys from, the one
   commits are pushed with when that is another, and the secret or that
   there is none. The detail of a workload names the GitRepository it is

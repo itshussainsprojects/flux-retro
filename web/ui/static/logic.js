@@ -44,6 +44,7 @@ export function repoLabel(url) {
 export const SOURCE_STATES = {
   ok: "can push",
   "no-credentials": "no credentials",
+  "no-access": "secret not readable",
   denied: "read-only key",
   refused: "last commit refused",
   error: "check failed",

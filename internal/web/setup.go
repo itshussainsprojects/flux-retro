@@ -13,6 +13,7 @@ import (
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/kingdonb/flux-retro/internal/auth"
@@ -84,9 +85,10 @@ type SourceCheck struct {
 	Secret   string `json:"secret,omitempty"`
 	URL      string `json:"url"`
 	Branch   string `json:"branch"`
-	// State is ok, no-credentials, denied, refused or error. Refused is a
-	// push the host turned down for a rule on the branch; the credentials
-	// themselves are in order.
+	// State is ok, no-credentials, no-access, denied, refused or error.
+	// No-access is a secret flux-retro could not read, so the Git host was
+	// never asked. Refused is a push the host turned down for a rule on the
+	// branch; the credentials themselves are in order.
 	State   string `json:"state"`
 	Message string `json:"message,omitempty"`
 	Fixes   []Fix  `json:"fixes,omitempty"`
@@ -122,10 +124,11 @@ type cachedPush struct {
 // pushCheck asks whether a source's credentials may push, remembering the
 // answer for a while: long when it is yes, briefly when it is no so that a
 // fix is noticed quickly.
-func (s *Server) pushCheck(ctx context.Context, src flux.Source) (gitops.PushCheck, gitops.Credentials) {
+func (s *Server) pushCheck(ctx context.Context, src flux.Source) (gitops.PushCheck, gitops.Credentials, error) {
 	creds, err := flux.LoadCredentials(ctx, s.APIReader, src)
 	if err != nil {
-		return gitops.PushCheck{Message: err.Error()}, creds
+		// Nothing was asked of the Git host: the secret itself is out of reach.
+		return gitops.PushCheck{Message: err.Error()}, creds, err
 	}
 	ref := src.RepoRef()
 	s.mu.Lock()
@@ -137,7 +140,7 @@ func (s *Server) pushCheck(ctx context.Context, src flux.Source) (gitops.PushChe
 			ttl = pushOKTTL
 		}
 		if s.clock().Sub(c.at) < ttl {
-			return c.check, creds
+			return c.check, creds, nil
 		}
 	}
 	probe := s.CanPush
@@ -153,7 +156,7 @@ func (s *Server) pushCheck(ctx context.Context, src flux.Source) (gitops.PushChe
 	}
 	s.pushes[ref] = cachedPush{at: s.clock(), check: check}
 	s.mu.Unlock()
-	return check, creds
+	return check, creds, nil
 }
 
 // setup implements WEB-15.
@@ -456,7 +459,7 @@ func (s *Server) stepGit(ctx context.Context, apis APIs, list []Workload) SetupS
 
 	bad, turnedDown := 0, 0
 	for _, src := range sources {
-		check, creds := s.pushCheck(ctx, src)
+		check, creds, secretErr := s.pushCheck(ctx, src)
 		sc := SourceCheck{GitRepository: src.GitRepository.String(), URL: gitops.Redact(src.URL), Branch: src.Branch, State: "ok"}
 		if src.PushRepository.Name != "" {
 			sc.PushWith = src.PushRepository.String()
@@ -468,6 +471,10 @@ func (s *Server) stepGit(ctx context.Context, apis APIs, list []Workload) SetupS
 		refused, wasRefused := s.refused[src.RepoRef()]
 		s.mu.Unlock()
 		switch {
+		case secretErr != nil:
+			bad++
+			sc.State, sc.Message = "no-access", check.Message
+			sc.Fixes = secretFixes(src, secretErr)
 		case !check.OK:
 			bad++
 			sc.State, sc.Message = "error", check.Message
@@ -519,6 +526,31 @@ func pushURL(raw string) string {
 		u.User = url.User(u.User.Username()) // the user of an SSH address is no secret
 	}
 	return u.String()
+}
+
+// secretFixes say what to do about a secret flux-retro could not read
+// (WEB-23, DEP-3): the narrowest grant first.
+func secretFixes(src flux.Source, err error) []Fix {
+	ns := src.Pusher().Namespace
+	if !apierrors.IsForbidden(err) {
+		return []Fix{{
+			Label: "The secret",
+			Intro: fmt.Sprintf("GitRepository %s names secret %s/%s for its credentials, and it could not be read: %v. The Git host was not asked anything.", src.Pusher(), ns, src.SecretName, err),
+		}}
+	}
+	return []Fix{{
+		Label: "Let flux-retro read this secret",
+		Intro: fmt.Sprintf("GitRepository %s keeps its credentials in secret %s/%s, and flux-retro may not read it. It reads Git credentials with a Role in each namespace its install names, and nowhere else. Name the secret in the chart's values and upgrade:", src.Pusher(), ns, src.SecretName),
+		Kind:  "yaml",
+		Text:  "gitSecrets:\n  - " + ns + "/" + src.SecretName,
+		Outro: fmt.Sprintf("Keep the entries that are listed already. flux-retro can then read this secret and no other in %s.", ns),
+	}, {
+		Label: "Or every secret in the namespace",
+		Intro: fmt.Sprintf("Listing the namespace does for every GitRepository whose credentials are kept in %s:", ns),
+		Kind:  "yaml",
+		Text:  "gitSecretNamespaces:\n  - " + ns,
+		Outro: fmt.Sprintf("That Role lets flux-retro read any secret in %s whose name it knows, so list a namespace only if that is acceptable for everything kept there.", ns),
+	}}
 }
 
 // ruleFix says what to do about a branch that refuses commits (WEB-23).

@@ -12,7 +12,12 @@
   create, patch and list `events` (listing is for FLX-19).
 - **DEP-3** Secret access is not cluster-wide: `get` on `secrets` is granted
   by a `Role` in each namespace listed in `gitSecretNamespaces` (default
-  `flux-system`), which is where GitRepository credentials live.
+  `flux-system`), which is where GitRepository credentials live. A Secret
+  listed in `gitSecrets` as `<namespace>/<name>` (default none) is granted
+  by a `Role` in its namespace that names it in `resourceNames`, so that
+  nothing else in that namespace can be read; one `Role` carries every name
+  of a namespace, a namespace listed whole is not narrowed by a name in it,
+  and an entry of any other form fails the rendering.
 - **DEP-4** The OIDC client secret and session key are supplied through a
   Kubernetes Secret (created by the chart or referenced by name) and reach
   the process as environment variables, never as command-line arguments.

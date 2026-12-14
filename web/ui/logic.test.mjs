@@ -1305,6 +1305,7 @@ test("UI-25 Setup says whose credentials were checked, not which branch", () => 
   assert.deepEqual(SOURCE_STATES, {
     ok: "can push",
     "no-credentials": "no credentials",
+  "no-access": "secret not readable",
     denied: "read-only key",
     refused: "last commit refused",
     error: "check failed",
