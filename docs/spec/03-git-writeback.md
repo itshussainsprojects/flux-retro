@@ -231,6 +231,15 @@ Built from the three layers; each is one commit.
   straight to the branch Flux deploys from, so the rule is to be removed for
   that branch or the pushing key exempted from it. A push that failed
   because the branch moved is not such a refusal and is retried (GIT-3).
+  Control characters in what the host said are left out, here and in the
+  reason of the push check (GIT-17): GitHub puts a NUL in front of
+  "error:". A tab becomes a space. The words are otherwise the host's.
+- **GIT-21** *The last refusal is remembered.* The writer remembers, for
+  each repository and branch, the last push that was refused by a branch
+  rule (GIT-19): when, and what the host said. It forgets it when a push to
+  that repository and branch goes through. The controller and the web layer
+  commit with one writer, so the record is the same whoever asked for the
+  commit.
 - **GIT-20** *How long it took.* A change reports how long its three parts
   took: bringing the clone to the head of the branch, working out and
   writing the files, and committing and pushing. Every attempt is counted

@@ -94,25 +94,14 @@ type SourceCheck struct {
 	Fixes   []Fix  `json:"fixes,omitempty"`
 }
 
-// refusedPush is a push a branch rule turned down.
-type refusedPush struct {
-	at     time.Time
-	reason string
-}
-
-// rememberRefusal records that a branch rule refused a push, or with nil
-// that a push went through.
-func (s *Server) rememberRefusal(ref gitops.RepoRef, refused *gitops.RefusedError) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if refused == nil {
-		delete(s.refused, ref)
-		return
+// refusedPush returns the refusal remembered for a branch (GIT-21). The
+// record is the Git writer's, which the controller shares, so a commit the
+// controller made counts as one made here.
+func (s *Server) refusedPush(ref gitops.RepoRef) (gitops.Refusal, bool) {
+	if s.Writer == nil || s.Writer.Repos == nil {
+		return gitops.Refusal{}, false
 	}
-	if s.refused == nil {
-		s.refused = map[gitops.RepoRef]refusedPush{}
-	}
-	s.refused[ref] = refusedPush{at: s.clock(), reason: refused.Reason}
+	return s.Writer.Repos.Refused(ref)
 }
 
 type cachedPush struct {
@@ -580,9 +569,7 @@ func (s *Server) stepGit(ctx context.Context, apis APIs, list []Workload) SetupS
 		if src.SecretName != "" {
 			sc.Secret = src.Pusher().Namespace + "/" + src.SecretName
 		}
-		s.mu.Lock()
-		refused, wasRefused := s.refused[src.RepoRef()]
-		s.mu.Unlock()
+		refused, wasRefused := s.refusedPush(src.RepoRef())
 		switch {
 		case secretErr != nil:
 			bad++
@@ -598,7 +585,7 @@ func (s *Server) stepGit(ctx context.Context, apis APIs, list []Workload) SetupS
 			sc.State = "refused"
 			turnedDown++
 			sc.Message = fmt.Sprintf("The credentials are in order, but the last commit to branch %s, at %s, was refused by the Git host: %s",
-				src.Branch, refused.at.UTC().Format("15:04 UTC"), refused.reason)
+				src.Branch, refused.At.UTC().Format("15:04 UTC"), refused.Reason)
 			sc.Fixes = []Fix{ruleFix(src)}
 		}
 		st.Sources = append(st.Sources, sc)

@@ -67,10 +67,7 @@ type Server struct {
 	pushes  map[pushKey]cachedPush
 	// verdicts is what the last push check of each source found (WEB-26).
 	verdicts map[pushKey]PushVerdict
-	// refused remembers, per branch, the last push a branch rule turned
-	// down, until a push goes through (WEB-23).
-	refused map[gitops.RepoRef]refusedPush
-	now     func() time.Time
+	now      func() time.Time
 
 	// trails holds how each workload's last change went (WEB-24).
 	trailMu sync.Mutex
@@ -638,7 +635,6 @@ func (s *Server) run(r *http.Request, u auth.User, changes ...change) (int, any,
 		out, err := s.Writer.ApplyAll(ctx, ch.steps(), ch.commit(&author))
 		var refused *gitops.RefusedError
 		if errors.As(err, &refused) {
-			s.rememberRefusal(src.RepoRef(), refused)
 			msg := err.Error()
 			return 0, nil, fail(http.StatusConflict, "PushRefused", "%s%s.", strings.ToUpper(msg[:1]), msg[1:])
 		}
@@ -647,9 +643,6 @@ func (s *Server) run(r *http.Request, u auth.User, changes ...change) (int, any,
 		}
 		if len(out.Problems) > 0 {
 			return 0, nil, refusal(out.Problems)
-		}
-		if out.Changed {
-			s.rememberRefusal(src.RepoRef(), nil)
 		}
 		commits = append(commits, made{Commit: out.Head, Changed: out.Changed, Repository: gitops.Redact(src.URL), Branch: src.Branch})
 		if !out.Changed {

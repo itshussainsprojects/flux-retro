@@ -419,3 +419,43 @@ func TestImagesTheChartDoesNotTakeOver(t *testing.T) {
 		}
 	})
 }
+
+// Spec: WEB-27 — values that name an image in a shape flux-retro does not
+// read are not the chart's own image.
+func TestValuesInAShapeThatIsNotRead(t *testing.T) {
+	// Only `tag:`, with no `repository` beside it.
+	release := strings.Replace(ledRelease("6.5.0"), "      repository: ghcr.io/stefanprodan/podinfo\n", "", 1)
+	if strings.Contains(release, "repository:") {
+		t.Fatal("the release still names a repository")
+	}
+	e := newReleaseEnv(t, releaseChartManifest(`tag: "6.5.0"`), release)
+
+	ws := e.workloads("jane")
+	c := ws["default/chart"].Containers[0]
+	if c.ChartDefault || c.Pin != "" {
+		t.Errorf("named in the values, and it reads as the chart's own: %+v", c)
+	}
+	for _, want := range []string{"spec.values.image.tag", "in a shape flux-retro does not read", "`repository: ghcr.io/stefanprodan/podinfo`", "`tag: 6.5.0`"} {
+		if !strings.Contains(c.ValuesHint, want) {
+			t.Errorf("hint lacks %q: %s", want, c.ValuesHint)
+		}
+	}
+	// The other side: values that say nothing about an image.
+	if side := ws["default/sidecar"].Containers[0]; !side.ChartDefault || side.ValuesHint != "" {
+		t.Errorf("an image the values do not name: %+v", side)
+	}
+	// Nor for a Deployment no chart renders.
+	if plain := ws["default/behind"].Containers[0]; plain.ChartDefault || plain.ValuesHint != "" {
+		t.Errorf("a Deployment no chart renders: %+v", plain)
+	}
+
+	// A change is refused in the same words, not with "the chart's defaults".
+	n := e.remote.Commits()
+	r := e.do("PUT", auto("chart"), "jane", map[string]any{"automated": true})
+	if r.status != http.StatusUnprocessableEntity || r.errorCode(t) != "ValuesImageNotFound" || e.remote.Commits() != n {
+		t.Fatalf("status %d: %s", r.status, r.body)
+	}
+	if !strings.Contains(string(r.body), "in a shape flux-retro does not read") || strings.Contains(string(r.body), "defaults decide") {
+		t.Errorf("body = %s", r.body)
+	}
+}

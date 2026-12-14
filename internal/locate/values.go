@@ -61,7 +61,14 @@ func (w *walker) valuesSite(c candidate, container, running string) (Site, *Erro
 	search.walk(l.root, l.at, "spec.values", 0)
 	switch len(search.found) {
 	case 0:
-		hint := fmt.Sprintf("write `repository: %s` and `tag: %s` into the values to hand it over", live.Name, orLatest(live.Tag))
+		hint := valuesHint(live)
+		if where := unread(yamledit.MapGet(spec, "values"), live, "spec.values", 0); where != "" {
+			// Named, in a shape that is not read: the chart's defaults do
+			// not decide it, and saying so would be untrue (WEB-27).
+			return Site{}, errf(ReasonValuesImageNotFound,
+				"%s of HelmRelease %s names image %s in a shape flux-retro does not read; to change that, %s",
+				where, c.name, live.Name, hint)
+		}
 		if len(items(yamledit.MapGet(spec, "valuesFrom"))) > 0 {
 			return Site{}, errf(ReasonValuesImageNotFound,
 				"nothing in spec.values of HelmRelease %s names image %s; the chart's defaults or spec.valuesFrom decide it. Inline values win over both: %s",

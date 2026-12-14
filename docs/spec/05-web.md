@@ -179,6 +179,22 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   when it is part of one `image: name:tag` string (LOC-13). With neither,
   `chartDefault` is set: the values set no tag for the image, so the tag
   is the chart's own and moves with the chart.
+- **WEB-27** *Values in a shape that is not read.* `chartDefault` says
+  that the values say nothing about the image. It is not set where they
+  name the image in a shape flux-retro does not read. That is the case when
+  no site is found for the image (LOC-13) and yet the values hold a string
+  that is the image's name, with or without a tag, or a `tag` that is the
+  running tag in a mapping with no `repository`. A name of one word with
+  no tag or digest, such as `nginx`, is not evidence: it is also the class
+  of an ingress. The container then
+  carries `valuesHint`: where in the values that is, that flux-retro does
+  not read it and so cannot change the tag there, and the way out, which
+  is to write `repository` and `tag` for the image into the inline values.
+  A change that needs the site is refused as before with
+  `ValuesImageNotFound`, in the same words and not with the chart's
+  defaults as the cause. The running tag under any other key, the tag of
+  another image and a longer string that contains the reference are not
+  evidence: `chartDefault` stays.
 - **WEB-20** A HelmRelease is upgraded one way: through its chart, or
   through an image tag in its values, not both from here. Turning
   automation on for a Deployment a HelmRelease renders is refused with
@@ -259,7 +275,8 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   repository could not be reached. A workload's
   `source` carries `pushWith` too. A commit refused by a branch rule
   (GIT-19) is answered `409 PushRefused` with that message, and remembered
-  for its repository and branch until a commit to it goes through: its
+  for its repository and branch until a commit to it goes through (GIT-21),
+  as is a commit of the controller that was refused (CTL-19): its
   entry is then `refused`, says when and in the host's words why, and
   offers one way out, removing the rule, with where to find it on GitHub
   and GitLab. A `refused` entry does not keep the step from being `done`,
@@ -471,6 +488,14 @@ three views: Deploy, History and Setup.
   that it will come from the chart, and that the version is the chart's to
   decide and is not known here. A tag written as part of one `image:`
   string is not offered: the way says it has to be taken out by hand.
+- **UI-30** An image that the values of its HelmRelease name in a shape
+  flux-retro does not read (WEB-27) is not said to come with the chart.
+  Its row says "Values not read" where it would say "With the chart", with
+  `valuesHint` as the reason. The same sentence is the reason that
+  "Automate" by image tag and "Update" are not offered, in the row's
+  choice and in the detail, and such an image is not counted as an update.
+  Where the release's chart is automated or follows a range, that is said
+  instead, as for any other image of the release (UI-23).
 - **UI-25** Setup shows each entry of the push step (WEB-23) with its
   state in words ("can push", "no credentials", "secret not readable",
   "read-only key", "last commit refused", "check failed") and one sentence saying whose

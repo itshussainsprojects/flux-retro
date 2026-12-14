@@ -206,7 +206,7 @@ type PushCheck struct {
 // deploy key or token is turned away.
 func CanPush(ctx context.Context, rawURL string, creds Credentials) PushCheck {
 	fail := func(err error) PushCheck {
-		msg := strings.ReplaceAll(err.Error(), rawURL, Redact(rawURL))
+		msg := printable(strings.ReplaceAll(err.Error(), rawURL, Redact(rawURL)))
 		return PushCheck{Denied: pushDenied(err), Message: msg}
 	}
 	auth, err := authFor(rawURL, creds)

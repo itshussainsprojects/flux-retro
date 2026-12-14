@@ -841,6 +841,32 @@ func TestPushWithAnotherGitRepository(t *testing.T) {
 		}
 	})
 
+	t.Run("GIT-21 WEB-23 a commit refused for the controller is Setup's verdict too", func(t *testing.T) {
+		// The controller commits with the same writer; no request was made here.
+		ref := gitops.RepoRef{URL: e.remote.URL(), Branch: "main"}
+		write := func() error {
+			_, err := e.s.Writer.Repos.Change(ctx, ref, gitops.Credentials{}, gitops.Commit{Subject: "automate default/behind"}, func(tree *gitops.Tree) error {
+				return tree.WriteFile("apps/system.yaml", []byte(manifest("coredns", "kube-system", "coredns:1")+"# marker\n"))
+			})
+			return err
+		}
+		e.remote.Protect("GH013: Repository rule violations found for refs/heads/main.", "- Changes must be made through a pull request.")
+		var refused *gitops.RefusedError
+		if err := write(); !errors.As(err, &refused) {
+			t.Fatalf("err = %v", err)
+		}
+		if st, src := source(); st.State != StepDone || src.State != "refused" || !strings.Contains(src.Message, "pull request") || len(src.Fixes) != 1 {
+			t.Fatalf("step %s, source %+v", st.State, src)
+		}
+		e.remote.Unprotect()
+		if err := write(); err != nil {
+			t.Fatal(err)
+		}
+		if _, src := source(); src.State != "ok" || src.Message != "" {
+			t.Fatalf("source = %+v", src)
+		}
+	})
+
 	t.Run("WEB-23 where the rule is, on the hosts that are known", func(t *testing.T) {
 		gh := ruleFix(flux.Source{URL: "ssh://git@github.com/acme/fleet.git", Branch: "main"})
 		if !strings.Contains(gh.Outro, "https://github.com/acme/fleet/settings/rules") || !strings.Contains(gh.Outro, "https://github.com/acme/fleet/settings/branches") {

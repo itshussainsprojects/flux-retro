@@ -80,7 +80,12 @@ with annotations.
 - **CTL-10** Per-workload results (state, reasons, last commit) are kept in an
   in-memory status store read by the web layer, and each change of reason is
   emitted as a Kubernetes Event on the Deployment (`Warning` for refusals,
-  `Normal` for commits).
+  `Normal` for commits). Each distinct message is an Event of its own,
+  also where the reason is the same as before, so that the newest message
+  is in `kubectl get events`. The same message again is not a new Event:
+  it is counted on the one that carries it. They are core `v1` Events: the
+  recorder for `events.k8s.io` folds a changed message into the first Event
+  of its reason, which keeps the old message.
 - **CTL-11** After pushing a commit the controller requests a reconcile of the
   GitRepository by setting `reconcile.fluxcd.io/requestedAt`, so the change is
   picked up without waiting for the source interval.
@@ -93,6 +98,19 @@ with annotations.
   are applied from: the automation's `P/applied-from` annotation where it
   has one (FLX-10), its `spec.sourceRef` otherwise. An
   `ImageUpdateAutomation` flux-retro does not manage is left alone.
+- **CTL-18** *The automation is woken.* When the controller records a
+  marker as present (CTL-6) for a workload whose `ImageUpdateAutomation`
+  existed before that reconcile, it asks image-automation-controller for a
+  run of that automation by setting `reconcile.fluxcd.io/requestedAt` on
+  it. The policy of a workload that was already tracked does not change
+  when it is automated, so nothing else runs the automation before its
+  interval. It asks once for each marker that becomes present, since the
+  record is written once, and once for the automation however many markers
+  are new in a reconcile. An automation that is created in the same
+  reconcile is not asked: it runs when it is created. The controller asks,
+  not the web layer, so that it happens with no page open and when the
+  annotation was pushed to Git by hand. Failing to ask costs only the wait
+  and does not fail the reconcile.
 
 ## Charts and FluxInstances
 
@@ -123,7 +141,20 @@ with annotations.
 - **CTL-14** When a Git operation fails (clone, fetch, push, credentials) the
   failure is reported on the workload as `GitError` and the namespace is
   reconciled again after 30 seconds. A failed Git operation changes nothing
-  in the cluster, so no watch event would otherwise retry it.
+  in the cluster, so no watch event would otherwise retry it. A push
+  refused by a branch rule is not such a failure (CTL-19).
+- **CTL-19** *Refused by a branch rule.* A commit of the controller that
+  the Git host refuses for the branch (GIT-19) is not a failed Git
+  operation: the host is there, and it would refuse again. It is reported
+  on the workload as `PushRefused`, with the host's words and what to do,
+  and is not retried after 30 seconds. The same commit is held back for ten
+  minutes, however often the namespace is reconciled in between, and then
+  tried once more: nothing in the cluster says that the rule was removed.
+  It is tried at once when Flux has applied another revision of the branch
+  or the markers wanted for the workload have changed. Setup's verdict for
+  the repository and branch is `refused`, as for a change made in the
+  dashboard (WEB-23), because the refusal is remembered by the writer both
+  share (GIT-21).
 
 ## Setup mode
 
