@@ -183,16 +183,22 @@ function toast(text, level) {
 function render(force) {
   state.route = L.parseRoute(location.hash, state.setup);
   const minute = wantsHistory() ? Math.floor(Date.now() / 60000) : 0;
-  const fingerprint = JSON.stringify([
-    state.route,
-    state.loaded,
-    state.workloads,
-    state.setup,
-    wantsHistory() && [state.historyLoaded, state.history, state.historyErrors, minute],
-    state.filter,
-    [...state.selected],
-    state.fixTab,
-  ]);
+  // When a push verdict was checked is shown nowhere, and moves with every
+  // check of a repository that cannot be pushed to (WEB-26): it is left out,
+  // or such a repository would redraw the page every twenty seconds.
+  const fingerprint = JSON.stringify(
+    [
+      state.route,
+      state.loaded,
+      state.workloads,
+      state.setup,
+      wantsHistory() && [state.historyLoaded, state.history, state.historyErrors, minute],
+      state.filter,
+      [...state.selected],
+      state.fixTab,
+    ],
+    (key, value) => (key === "checkedAt" ? undefined : value),
+  );
   if (!force && fingerprint === state.fingerprint) return;
   state.fingerprint = fingerprint;
 
