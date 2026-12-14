@@ -548,6 +548,11 @@ three views: Deploy, History and Setup.
   choice and in the detail, and such an image is not counted as an update.
   Where the release's chart is automated or follows a range, that is said
   instead, as for any other image of the release (UI-23).
+- **UI-32** A change the API refuses for its CSRF token (`403`, `CSRF`) is
+  sent once more, with the token `GET /api/v1/me` gives now. In LAN mode
+  the token lives in the process, so a restart of flux-retro (an upgrade, a
+  rollback, a pod moved) left every open page refusing each change until it
+  was loaded again. A second refusal is shown as the first was.
 - **UI-25** Setup shows each entry of the push step (WEB-23) with its
   state in words ("can push", "no credentials", "secret not readable",
   "read-only key", "last commit refused", "check failed") and one sentence saying whose

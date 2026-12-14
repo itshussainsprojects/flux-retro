@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  withFreshToken,
   ago,
   authBadge,
   automationRequest,
@@ -1892,4 +1893,31 @@ test("UI-29 the page says what flux-retro is, and links to doing it without", ()
   assert.equal(ABOUT.link, "https://github.com/kingdonb/flux-retro/blob/main/docs/without-flux-retro.md");
   // It is the same whoever is signed in, and before anyone is: it takes nothing.
   assert.ok(Object.isFrozen(ABOUT));
+});
+
+test("UI-32 a change refused for its CSRF token is sent again once, with the current token", async () => {
+  const refused = Object.assign(new Error("missing or wrong X-CSRF-Token"), { status: 403, code: "CSRF" });
+  let token = "old";
+  const calls = [];
+  const call = async () => {
+    calls.push(token);
+    if (token === "old") throw refused;
+    return { ok: true };
+  };
+  assert.deepEqual(await withFreshToken(call, async () => { token = "new"; }), { ok: true });
+  assert.deepEqual(calls, ["old", "new"]);
+
+  // Refused again: shown, not tried a third time.
+  let tries = 0;
+  await assert.rejects(withFreshToken(async () => { tries++; throw refused; }, async () => {}), /X-CSRF-Token/);
+  assert.equal(tries, 2);
+
+  // Any other refusal is not retried, and the token is not fetched.
+  let refreshed = false;
+  for (const err of [{ status: 403, code: "Forbidden" }, { status: 409, code: "CSRF" }, { status: 500, code: "Error" }]) {
+    tries = 0;
+    await assert.rejects(withFreshToken(async () => { tries++; throw Object.assign(new Error("no"), err); }, async () => { refreshed = true; }));
+    assert.equal(tries, 1);
+  }
+  assert.equal(refreshed, false);
 });

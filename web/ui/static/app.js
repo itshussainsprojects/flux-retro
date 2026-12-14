@@ -119,7 +119,19 @@ async function api(method, path, body) {
   return data;
 }
 
-const send = (req) => api(req.method, req.path, req.body);
+// A change is sent with the page's CSRF token. If flux-retro restarted since
+// the page loaded and refuses that token, the page takes the current one and
+// sends the change again, once (UI-32).
+async function change(method, path, body) {
+  return L.withFreshToken(
+    () => api(method, path, body),
+    async () => {
+      state.me = await api("GET", "/api/v1/me");
+    },
+  );
+}
+
+const send = (req) => (req.method === "GET" ? api : change)(req.method, req.path, req.body);
 
 // ---- loading ----
 
