@@ -1464,10 +1464,11 @@ document.addEventListener("visibilitychange", () => {
 });
 
 $("logout").addEventListener("click", async () => {
+  let next = "/";
   try {
-    await api("POST", "/auth/logout");
+    next = L.afterSignOut(await api("POST", "/auth/logout"));
   } finally {
-    location.assign("/");
+    location.assign(next);
   }
 });
 

@@ -1570,6 +1570,15 @@ export function authBadge(me) {
   return null;
 }
 
+// afterSignOut is where the page goes once it has signed out (AUTH-12): the
+// address the server names, which is the issuer's, so that the session ends
+// there too, and its own page otherwise. Only an http or https address is
+// followed.
+export function afterSignOut(answer) {
+  const next = answer && answer.redirect;
+  return typeof next === "string" && /^https?:\/\//i.test(next) ? next : "/";
+}
+
 // ---- routing ----
 
 // parseRoute reads the location hash. An empty hash is the landing view,
