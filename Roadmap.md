@@ -865,11 +865,24 @@ the change was dropped, the chart automated while the release's image tag
 stayed automated, and the plan's note named the hidden StatefulSet. Any
 workload of the release the user may see and change now carries it, and
 the notes name no workload of a kind the user may not see (WEB-21,
-AUTHZ-7). `make check` cites all 230 requirements, and the end-to-end
-run passes after that mend: the StatefulSet's change was live in 6.3 s,
-the DaemonSet's in 5.9 s and the CronJob's in 1.5 s, its part ending on
-its next run without waiting for one. The check on the cluster below is
-what is left.
+AUTHZ-7). The end-to-end run passes after that mend: the StatefulSet's
+change was live in 6.3 s, the DaemonSet's in 5.9 s and the CronJob's in
+1.5 s, its part ending on its next run without waiting for one.
+
+**The check on the cluster**, with the second candidate, which the cluster
+installed by itself from its own automation of the chart. The test
+cluster's fixture gained a StatefulSet, a DaemonSet and a CronJob kept as
+manifests. Track all tracked the three in one commit, and automating each
+was live in 17.6 s (the CronJob) to 22.3 s (the DaemonSet), the CronJob's
+part ending without a run. The StatefulSets an operator makes there, the
+monitoring stack's among them, were rows that say what made them and are
+not declared in Git. Track all left them out with a reason that said they
+were not applied by a Flux Kustomization, which is true and not the
+reason; it now says they are made by an operator, once for all of them.
+Locking had been tested for Deployments only, and now is for each kind:
+the lock is asked for on the kind's own resource and written into the
+object's own document, beside a Deployment of the same name. `make check`
+cites all 233 requirements, with 0.2.0's last candidate merged in.
 
 **Before it is released:** the end-to-end run tracks and automates one of
 each kind and sees each updated; on the cluster, the kinds that are there
