@@ -76,6 +76,9 @@ var registry = map[string][]string{
 	"ghcr.io/acme/checkout":        {"1.9.1", "1.9.0", "1.8.2"},
 	"ghcr.io/acme/api":             {"main-20261210", "main-20261202", "main-20261118", "pr-812"},
 	"redis":                        {"7.4.2", "7.4.1", "7.2.7"},
+	"ghcr.io/acme/catalog":         {"3.2.0", "3.1.1", "3.1.0"},
+	"ghcr.io/acme/mailer":          {"0.10.0", "0.9.5", "0.9.4"},
+	"ghcr.io/acme/alerts":          {"0.5.0", "0.4.2", "0.4.1"},
 	// Charts, and Flux itself, are versions in a registry like any other.
 	"ghcr.io/acme/reviews":                               {"1.6.0", "1.5.2", "1.4.0"},
 	"ghcr.io/acme/charts/reviews":                        {"1.6.0", "1.5.2", "1.4.0"},
@@ -175,6 +178,56 @@ spec:
           image: ghcr.io/acme/api:main-20261118
         - name: cache
           image: redis:7.2.7
+`,
+	// Workloads nobody tracks yet, to try "Track all" on. The one in
+	// payments is read-only for the demo's user, and is left out.
+	"apps/shop/catalog.yaml": `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog
+  namespace: shop
+spec:
+  selector:
+    matchLabels: {app: catalog}
+  template:
+    metadata:
+      labels: {app: catalog}
+    spec:
+      containers:
+        - name: catalog
+          image: ghcr.io/acme/catalog:3.1.0
+`,
+	"apps/shop/mailer.yaml": `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mailer
+  namespace: shop
+spec:
+  selector:
+    matchLabels: {app: mailer}
+  template:
+    metadata:
+      labels: {app: mailer}
+    spec:
+      containers:
+        - name: mailer
+          image: ghcr.io/acme/mailer:0.9.4
+`,
+	"apps/payments/invoices.yaml": `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoices
+  namespace: payments
+spec:
+  selector:
+    matchLabels: {app: invoices}
+  template:
+    metadata:
+      labels: {app: invoices}
+    spec:
+      containers:
+        - name: invoices
+          image: ghcr.io/acme/invoices:4.0.2
 `,
 	"apps/payments/ledger.yaml": `apiVersion: apps/v1
 kind: Deployment
@@ -310,6 +363,49 @@ spec:
 `,
 }
 
+// platform is a second repository, applied by a Kustomization of its own.
+// The key of its GitRepository may read and may not push, so its rows show
+// what that looks like: nothing is offered that would fail at the commit,
+// and "Track all" and "Update all" leave them out. No commit ever lands in
+// it, so the pretend Flux has nothing to do for it.
+var platform = map[string]string{
+	"README.md": "# platform\n\nMonitoring for the flux-retro demo.\n",
+	"apps/monitoring/alerts.yaml": `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alerts
+  namespace: monitoring
+  annotations:
+    ` + prefix + `/automated: "false"
+spec:
+  selector:
+    matchLabels: {app: alerts}
+  template:
+    metadata:
+      labels: {app: alerts}
+    spec:
+      containers:
+        - name: alerts
+          image: ghcr.io/acme/alerts:0.4.1
+`,
+	"apps/monitoring/uptime.yaml": `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uptime
+  namespace: monitoring
+spec:
+  selector:
+    matchLabels: {app: uptime}
+  template:
+    metadata:
+      labels: {app: uptime}
+    spec:
+      containers:
+        - name: uptime
+          image: ghcr.io/acme/uptime:1.2.0
+`,
+}
+
 // Workloads that are in the cluster but not in the repository.
 const strays = `
 apiVersion: apps/v1
@@ -351,6 +447,7 @@ func main() {
 	advance := flag.Duration("setup-advance", 0, "move to the next setup stage this often, as if someone followed the guide (0: stay)")
 	branchRule := flag.Bool("branch-rule", false, "pretend the branch takes pull requests only: every commit is refused by the Git host")
 	lanHosts := flag.String("lan-hosts", "", "run in LAN mode (--lan-mode of the real binary), answering for these comma-separated host names")
+	readOnlyRepo := flag.Bool("read-only-repo", true, "add a second repository whose key may read and may not push, to show what that looks like; left out when --setup starts before ready, so that the guide can be finished")
 	flag.Parse()
 	var authn auth.Authenticator = auth.NewNoAuth(*user)
 	if *lanHosts != "" {
@@ -426,6 +523,26 @@ func main() {
 		d.UID = types.UID("uid-" + d.Name)
 		objs = append(objs, &d)
 	}
+	// A second repository, whose key cannot push. Setup says so, and how to
+	// put it right; nothing in the demo does, so that step stays open.
+	const deniedMessage = "ERROR: The key you are authenticating with has been marked as read only."
+	platformURL := ""
+	if *readOnlyRepo && stage.Load() == ready {
+		second := gittest.New(t, platform)
+		platformURL = second.URL()
+		gr := fluxtest.GitRepository(platformURL, second.SHA())
+		gr.Name = "platform"
+		gr.Spec.SecretRef = &meta.LocalObjectReference{Name: "platform-deploy-key"}
+		ks := fluxtest.Kustomization("./apps", second.SHA())
+		ks.Name = "platform"
+		ks.Spec.SourceRef.Name = gr.Name
+		objs = append(objs, gr, ks, fluxtest.Secret(gr.Spec.SecretRef.Name, nil))
+		for _, m := range manifests(platform) {
+			d := fluxtest.Deployment(t, m)
+			d.Labels[flux.KustomizeNameLabel] = ks.Name
+			objs = append(objs, d)
+		}
+	}
 	c := fake.NewClientBuilder().WithScheme(fluxtest.Scheme()).WithObjects(objs...).Build()
 
 	ann := annotations.Config{Prefix: prefix}
@@ -464,8 +581,8 @@ func main() {
 			}}
 		},
 		CanPush: func(ctx context.Context, url string, creds gitops.Credentials) gitops.PushCheck {
-			if stage.Load() <= readOnly {
-				return gitops.PushCheck{Denied: true, Message: "ERROR: The key you are authenticating with has been marked as read only."}
+			if stage.Load() <= readOnly || (platformURL != "" && url == platformURL) {
+				return gitops.PushCheck{Denied: true, Message: deniedMessage}
 			}
 			return gitops.CanPush(ctx, url, creds)
 		},
@@ -520,7 +637,11 @@ func main() {
 		}()
 	}
 
-	fmt.Printf("\n  flux-retro demo: http://%s\n  the pretend fleet repository: %s\n  (payments is read-only for %s, to show what that looks like)\n\n", *addr, remote.Dir, *user)
+	fmt.Printf("\n  flux-retro demo: http://%s\n  the pretend fleet repository: %s\n  (payments is read-only for %s, to show what that looks like)\n", *addr, remote.Dir, *user)
+	if platformURL != "" {
+		fmt.Println("  (alerts and uptime in monitoring come from a second repository whose key cannot push)")
+	}
+	fmt.Println()
 	if err := server.Serve(ctx, *addr); err != nil && err != web.ErrServerClosed {
 		log.Fatal(err)
 	}
