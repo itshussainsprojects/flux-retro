@@ -560,6 +560,51 @@ Private registries need nothing from flux-retro: Flux does the scanning, and
 the generated `ImageRepository` uses the workload's own image pull secret
 (the first one it lists).
 
+### How long a change takes
+
+"A few minutes" is the worst case. The detail of a workload shows how its
+last change went, under **Last change**: each step, how long it took, and
+the parts of a step where it has any. The row says which step is waited for
+while the change is on its way. These are the steps, and what decides how
+long each one is:
+
+| Step | Who does it | What it waits for |
+| --- | --- | --- |
+| Committed and pushed | flux-retro | The Git host, twice: once to bring its clone to the head of the branch, once to push. |
+| Flux fetched the commit | source-controller | flux-retro asks for the fetch as soon as it has pushed, so this does not wait for the `GitRepository`'s `interval`. A commit made any other way does, unless a webhook tells Flux. |
+| Flux applied it | kustomize-controller | The Kustomizations that apply from that `GitRepository` react to its new revision. One that has `dependsOn` is not started until what it depends on is Ready at that revision, and it tries again only after a pause (kustomize-controller's `--requeue-dependency`; 5 s on the cluster measured below), so a chain of layers costs a pause for each layer. The parts of the step are those Kustomizations. |
+| Flux scanned for versions | image-reflector-controller | A new `ImageRepository` is scanned at once. One that was there already was scanned before, and the step says so. |
+| The policy selected a version | image-reflector-controller | Nothing: it follows the scan. |
+| Flux's automation committed the version | image-automation-controller | A new `ImageUpdateAutomation` runs at once, and one that was there already ran within seconds of its policy selecting a new version when this was measured. If Git already has the version the policy selects, there is nothing to commit and the change ends here. |
+| Flux fetched that commit, and applied it | as above | flux-retro asks for this fetch too. The apply waits for the same chain. |
+| The version is running | helm-controller, Kubernetes | Pulling the chart, upgrading each release that installs it, pulling images and starting pods. |
+
+Measured on a single-node cluster whose workloads sit behind a chain of
+four Kustomizations, for a chart that was automated with one click:
+
+| Step | Took |
+| --- | --- |
+| Committed and pushed | 2 s |
+| Flux fetched the commit | 1 s |
+| Flux applied it | 15 s, 5 s for each layer after the first |
+| Flux scanned, and the policy selected | 2 s |
+| Flux's automation committed the version | 3 s |
+| Flux fetched that commit | 1 s |
+| Flux applied it | 16 s, the same chain |
+| The chart was pulled and the release upgraded | 2 s |
+| **In all** | **41 s** |
+
+Three quarters of that is the chain, twice. On the same cluster a change
+applied by a Kustomization that depends on nothing took 25 seconds from the
+click to an upgraded release, 15 of them the new pod pulling its image and
+taking over.
+
+A trail follows one commit of Flux's automation. When that commit makes
+another possible, as a new Flux Operator does for the Flux version it can
+install, the second is in History. flux-retro keeps a trail for an hour
+and in memory only, and stops watching a change that has not finished after
+ten minutes; the trail then says which step it was waiting for.
+
 ### What flux-retro can manage
 
 A row can be changed when all of this is true:

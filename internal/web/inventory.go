@@ -63,7 +63,9 @@ type Workload struct {
 	Reasons    []status.Reason `json:"reasons,omitempty"`
 	LastCommit string          `json:"lastCommit,omitempty"`
 	Pending    *Pending        `json:"pending,omitempty"`
-	Containers []Container     `json:"containers"`
+	// Trail is how the workload's last change went (WEB-24).
+	Trail      *Trail      `json:"trail,omitempty"`
+	Containers []Container `json:"containers"`
 }
 
 // Source is where a workload is declared.

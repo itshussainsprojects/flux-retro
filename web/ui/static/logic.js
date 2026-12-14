@@ -698,11 +698,106 @@ export function pendingLabel(p) {
   return `${verbs[p.action] || "Changing"} · ${shortSHA(p.commit)} · waiting for Flux`;
 }
 
+// ---- how a change went (UI-26) ----
+
+// STEPS says each step of a change twice: done, and what is waited for.
+const STEPS = {
+  commit: ["Committed and pushed", "flux-retro to push the commit"],
+  fetch: ["Flux fetched the commit", "Flux to fetch the commit"],
+  apply: ["Flux applied it", "Flux to apply it"],
+  scan: ["Flux scanned for versions", "Flux to scan for versions"],
+  select: ["The policy selected a version", "the policy to select a version"],
+  write: ["Flux's automation committed the version", "Flux's automation to commit the version"],
+  rollout: ["The version is running", "the version to run"],
+};
+const COMMIT_PARTS = { clone: "fetched the branch", edit: "wrote the change", push: "pushed" };
+const STEP_NOTES = {
+  before: "done before this change",
+  nothing: "nothing to commit: Git already has the version the policy selects",
+};
+
+// took writes a length of time: tenths under ten seconds, since a step
+// Flux reports to the second is often one or two, then whole seconds.
+export function took(ms) {
+  if (!(ms >= 0)) return "";
+  if (ms < 1000) return "under 1 s";
+  const s = ms / 1000;
+  if (s < 9.95) return `${s.toFixed(1).replace(/\.0$/, "")} s`;
+  if (s < 59.5) return `${Math.round(s)} s`;
+  const whole = Math.round(s);
+  return whole % 60 ? `${Math.floor(whole / 60)} min ${whole % 60} s` : `${whole / 60} min`;
+}
+
+const span = (step, now) => (step.end ? new Date(step.end) : now) - new Date(step.start);
+
+// trailOpen says a workload's last change is still on its way.
+export function trailOpen(w) {
+  return !!(w && w.trail && !w.trail.end);
+}
+
+// trailView prepares the trail of a workload's last change (WEB-24): every
+// step with how long it took, the one under way with how long it has been
+// waited for, and their parts. now is the server's time when it answered,
+// so that a clock that is off on this side does not show.
+export function trailView(trail, now = Date.now()) {
+  if (!trail || !(trail.steps || []).length) return null;
+  now = new Date(now);
+  const objectOf = (of) => (of || "").replace(/^(\S+) \S+\/(\S+)$/, "$1 $2");
+  const part = (p, step) => ({
+    label: COMMIT_PARTS[p.id] || objectOf(p.of) || p.id,
+    title: p.of || "",
+    open: !p.end,
+    took: p.end ? took(span(p, now)) : trail.end ? "" : `waiting ${took(span(p, now))}`,
+  });
+  const steps = trail.steps.map((st) => {
+    const open = !st.end;
+    const words = STEPS[st.id] || [st.id, st.id];
+    const second = st.commit && st.commit !== trail.commit;
+    let label = open ? `Waiting for ${words[1]}` : words[0];
+    if (st.id === "fetch" && second) label = open ? "Waiting for Flux to fetch that commit" : "Flux fetched that commit";
+    if (open && trail.end) label = `Not seen: ${words[1]}`;
+    return {
+      id: st.id,
+      label,
+      open,
+      of: st.of || "",
+      sha: st.id === "apply" || (st.id === "fetch" && !second) ? "" : shortSHA(st.commit || ""),
+      note: STEP_NOTES[st.note] || "",
+      took: st.note ? "" : open ? (trail.end ? "" : took(span(st, now))) : took(span(st, now)),
+      parts: (st.steps || []).map((p) => part(p, st)),
+    };
+  });
+  const verbs = { ...ACTION_LABELS, automation: "Change" };
+  const state = !trail.end ? "open" : trail.outcome === "live" ? "live" : "unseen";
+  const total = took(span({ start: trail.start, end: trail.end }, now));
+  return {
+    title: `${verbs[trail.action] || "Change"} · ${shortSHA(trail.commit)}`,
+    state,
+    total:
+      state === "open" ? `${total} so far` : state === "live" ? `${total} in all` : `not seen to finish: flux-retro watched for ${total}`,
+    steps,
+  };
+}
+
+// changeLabel is the one line a row shows while a change is on its way
+// (UI-5, UI-26): what was asked, the commit, and the step that is waited
+// for with how long. A change stays on its way after it stops being
+// pending, while Flux still has something to do for it.
+export function changeLabel(w, now = Date.now()) {
+  const p = w.pending;
+  const open = trailOpen(w) && (!p || p.commit === w.trail.commit);
+  if (!open) return p ? pendingLabel(p) : "";
+  const v = trailView(w.trail, now);
+  const step = v.steps[v.steps.length - 1];
+  const head = p ? pendingLabel(p).replace(/ · waiting for Flux$/, "") : v.title;
+  return `${head} · ${step.label.replace(/^W/, "w")} · ${step.took}`;
+}
+
 // refreshDelay is how long to wait before reloading (UI-5, UI-12): short
 // while a commit is on its way to the cluster or setup is being worked on, a
 // little longer while Flux is still scanning, relaxed otherwise.
 export function refreshDelay(workloads, setup) {
-  const waiting = (w) => w.pending || (w.reasons || []).some((r) => r.waiting);
+  const waiting = (w) => w.pending || trailOpen(w) || (w.reasons || []).some((r) => r.waiting);
   if (workloads.some(waiting)) return 3000;
   if (setup && !setup.ready) return 5000;
   if (workloads.some((w) => w.containers.some((c) => c.status === "scanning"))) return 5000;

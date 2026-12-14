@@ -127,6 +127,18 @@ func (r *Repos) Inspect(ctx context.Context, ref RepoRef, creds Credentials, wan
 type ChangeResult struct {
 	Head    string
 	Changed bool
+	Took    Took
+}
+
+// Took is how long the parts of a change took, every attempt counted
+// (GIT-20).
+type Took struct {
+	// Fetch is bringing the clone to the head of the branch.
+	Fetch time.Duration
+	// Edit is working out the change and writing its files.
+	Edit time.Duration
+	// Push is committing and pushing.
+	Push time.Duration
 }
 
 // Change applies fn to the branch head, then commits and pushes what it
@@ -144,13 +156,18 @@ func (r *Repos) Change(ctx context.Context, ref RepoRef, creds Credentials, comm
 	}
 
 	var lastErr error
+	var took Took
 	for attempt := 1; attempt <= pushAttempts; attempt++ {
-		if err := c.refresh(ctx, ref, creds); err != nil {
+		at := time.Now()
+		err := c.refresh(ctx, ref, creds)
+		took.Fetch += time.Since(at)
+		if err != nil {
 			return ChangeResult{}, err
 		}
 		if commit.Parent != "" && c.head != commit.Parent {
 			return ChangeResult{Head: c.head}, ErrBranchMoved
 		}
+		at = time.Now()
 		tree, err := openTree(c.dir)
 		if err != nil {
 			return ChangeResult{}, err
@@ -161,18 +178,21 @@ func (r *Repos) Change(ctx context.Context, ref RepoRef, creds Credentials, comm
 		}
 		written := tree.written()
 		tree.close()
+		took.Edit += time.Since(at)
 		if err != nil {
 			c.drop()
 			return ChangeResult{}, err
 		}
 		if len(written) == 0 {
-			return ChangeResult{Head: c.head}, nil
+			return ChangeResult{Head: c.head, Took: took}, nil
 		}
 
+		at = time.Now()
 		head, err := c.commitAndPush(ctx, ref, auth, creds, written, commit, r.Bot)
+		took.Push += time.Since(at)
 		if err == nil {
 			c.head = head
-			return ChangeResult{Head: head, Changed: true}, nil
+			return ChangeResult{Head: head, Changed: true, Took: took}, nil
 		}
 		// The clone now holds a commit the remote does not have; start over.
 		c.drop()

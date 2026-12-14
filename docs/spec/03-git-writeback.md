@@ -228,3 +228,7 @@ Built from the three layers; each is one commit.
   straight to the branch Flux deploys from, so the rule is to be removed for
   that branch or the pushing key exempted from it. A push that failed
   because the branch moved is not such a refusal and is retried (GIT-3).
+- **GIT-20** *How long it took.* A change reports how long its three parts
+  took: bringing the clone to the head of the branch, working out and
+  writing the files, and committing and pushing. Every attempt is counted
+  (GIT-3). A change that writes nothing reports no push.

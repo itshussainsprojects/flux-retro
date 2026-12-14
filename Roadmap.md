@@ -9,6 +9,7 @@ cluster; each section says what that check is.
 | [0.0.1](#001) | First release: Deployments from plain manifests | Released |
 | [0.0.2](#002) | Reachable on a home network: Gateway API, LAN mode | Released |
 | [0.1.0](#010) | Automate HelmReleases | In progress, design below |
+| [0.1.1](#011) | Track all: start tracking many workloads in one commit | Planned |
 | [0.2.0](#020) | Sign-in with Pocket ID | Planned |
 | [0.4.0](#040) | From `flux bootstrap` to the Flux Operator; push to a review branch | Planned |
 
@@ -453,6 +454,27 @@ Found on the cluster with rc.7 and fixed in the candidate `0.1.0-rc.8`:
   and nothing else there can be read. `gitSecretNamespaces` is unchanged
   and still defaults to `flux-system`.
 
+Checked on the cluster with rc.8, and what it led to:
+
+- *Writing to the deployed branch works.* Three charts were automated or
+  tracked from the dashboard, then Flux itself with its operator. One
+  click on the Flux row upgraded the Flux Operator's chart and, once the
+  new operator could install it, the Flux version, in 50 seconds and two
+  commits of Flux's automation. Nothing was merged by hand.
+- *How long each step takes was not shown anywhere.* A change said
+  "waiting for Flux" until it was live. Read back from the cluster's events
+  and the Git log, automating a chart took 41 seconds from the click to the
+  upgraded release, and 31 of them were two passes through a chain of four
+  Kustomizations that depend on one another, 5 seconds for each layer
+  after the first. A workload now keeps the trail of its last change:
+  every step with when it began and ended, and its parts, which are the
+  commit's own three, each Kustomization on the way, and the objects that
+  take the version up. The row says which step is waited for. The guide
+  says what decides each step's length. In the candidate `0.1.0-rc.9`,
+  and seen in the demo only when that was made.
+
+Asked for at this point and kept out of 0.1.0: [Track all](#011).
+
 ### Needed by both
 
 - **Write access to the branch Flux deploys.** flux-retro's own commits and
@@ -502,6 +524,28 @@ an old image tag:
    that key belongs to.
 5. One of the cluster's own HelmReleases is shown correctly and, where
    something else already follows it, left alone.
+
+## 0.1.1
+
+**Track all.** A cluster seen for the first time is a page of workloads
+nobody tracks, and tracking is one row, one dialog, one commit at a time.
+On the cluster 0.1.0 was checked on that was 22 rows. It was asked for while
+0.1.0 was being checked and kept out of it on purpose: 0.1.0 is done when
+its own list is.
+
+- A row that can be tracked gets a checkbox, as a row with an update has
+  today. The button in the toolbar follows what is selected: "Track
+  all…", "Track selected…", beside "Update all…".
+- A HelmRelease row is tracked by its chart, the way its Automate button
+  recommends, where the chart comes from an OCIRepository.
+- One commit for each repository and branch, shown in full before it is
+  made, as "Update all" does.
+- Tracking only scans: nothing is released by it. That is why it comes
+  before any "Automate all", which would let Flux change every workload on
+  the page with one click, and is not planned.
+
+Checked on the cluster by tracking what is left untracked there in one
+commit.
 
 ## 0.2.0
 

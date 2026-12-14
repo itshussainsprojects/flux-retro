@@ -712,7 +712,65 @@ func (p *pretend) sync(ctx context.Context) {
 		p.apply(ctx, doc)
 	}
 	fluxtest.Sync(&demoT{}, p.c, head, deployments(docs)...)
+	p.release(ctx)
+	p.rollOut(ctx)
 	p.log.Info("applied", "revision", head[:7])
+}
+
+// release is helm-controller's record of an upgrade: the chart version a
+// release was last deployed with, as <version>+<digest>, and when. A
+// change's trail waits for it.
+func (p *pretend) release(ctx context.Context) {
+	var list helmv2.HelmReleaseList
+	if err := p.c.List(ctx, &list); err != nil {
+		return
+	}
+	for i := range list.Items {
+		hr := &list.Items[i]
+		key, ok := flux.ChartOf(hr)
+		if !ok {
+			continue
+		}
+		var chart sourcev1.OCIRepository
+		if err := p.c.Get(ctx, key, &chart); err != nil || chart.Spec.Reference == nil || chart.Spec.Reference.Tag == "" {
+			continue
+		}
+		version := chart.Spec.Reference.Tag + "+demo"
+		if h := hr.Status.History; len(h) > 0 && h[0].ChartVersion == version {
+			continue
+		}
+		now := metav1.Now()
+		hr.Status.History = helmv2.Snapshots{{ChartVersion: version, Status: "deployed", FirstDeployed: now, LastDeployed: now}}
+		if err := p.c.Update(ctx, hr); err != nil {
+			p.log.Info("could not record the release", "release", hr.Name, "error", err.Error())
+		}
+	}
+}
+
+// rollOut is the kubelet, after each revision that is applied: every
+// Deployment runs its template at once, and says since when. A change's
+// trail waits for that.
+func (p *pretend) rollOut(ctx context.Context) {
+	var list appsv1.DeploymentList
+	if err := p.c.List(ctx, &list); err != nil {
+		return
+	}
+	for i := range list.Items {
+		d := &list.Items[i]
+		n := int32(1)
+		if d.Spec.Replicas != nil {
+			n = *d.Spec.Replicas
+		}
+		d.Status = appsv1.DeploymentStatus{
+			ObservedGeneration: d.Generation, Replicas: n, UpdatedReplicas: n, AvailableReplicas: n, ReadyReplicas: n,
+			Conditions: []appsv1.DeploymentCondition{{
+				Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "NewReplicaSetAvailable", LastUpdateTime: metav1.Now(),
+			}},
+		}
+		if err := p.c.Status().Update(ctx, d); err != nil {
+			p.log.Info("could not roll out", "deployment", d.Name, "error", err.Error())
+		}
+	}
 }
 
 // apply is kustomize-controller for the two kinds that are not Deployments,
@@ -924,14 +982,20 @@ func (p *pretend) automate(ctx context.Context) {
 	}
 	changed := map[string]string{}
 	var what []string
+	// An automation writes for the policies of its own namespace.
+	has, wrote := map[string]bool{}, map[string]bool{}
+	for _, auto := range autos.Items {
+		has[auto.Namespace] = true
+	}
 	for name, content := range p.files() {
 		next := marked.ReplaceAllStringFunc(content, func(line string) string {
 			m := marked.FindStringSubmatch(line)
 			var pol imagev1.ImagePolicy
-			if err := p.c.Get(ctx, types.NamespacedName{Namespace: m[5], Name: m[6]}, &pol); err != nil || pol.Status.LatestRef == nil {
+			if err := p.c.Get(ctx, types.NamespacedName{Namespace: m[5], Name: m[6]}, &pol); err != nil || pol.Status.LatestRef == nil || !has[m[5]] {
 				return line
 			}
 			if latest := pol.Status.LatestRef.Tag; latest != m[3] {
+				wrote[m[5]] = true
 				what = append(what, fmt.Sprintf("- %s:%s: %s:%s -> %s:%s", m[5], m[6], m[2], m[3], m[2], latest))
 				return m[1] + m[2] + ":" + latest + m[4]
 			}
@@ -940,10 +1004,11 @@ func (p *pretend) automate(ctx context.Context) {
 		next = markedTag.ReplaceAllStringFunc(next, func(line string) string {
 			m := markedTag.FindStringSubmatch(line)
 			var pol imagev1.ImagePolicy
-			if err := p.c.Get(ctx, types.NamespacedName{Namespace: m[4], Name: m[5]}, &pol); err != nil || pol.Status.LatestRef == nil {
+			if err := p.c.Get(ctx, types.NamespacedName{Namespace: m[4], Name: m[5]}, &pol); err != nil || pol.Status.LatestRef == nil || !has[m[4]] {
 				return line
 			}
 			if latest := pol.Status.LatestRef.Tag; latest != m[2] {
+				wrote[m[4]] = true
 				what = append(what, fmt.Sprintf("- %s:%s:tag: %s -> %s", m[4], m[5], m[2], latest))
 				return m[1] + latest + m[3]
 			}
@@ -959,5 +1024,17 @@ func (p *pretend) automate(ctx context.Context) {
 	sort.Strings(what)
 	// The message is what flux.Builder's commit template renders.
 	sha := p.remote.Push(flux.AutomationSubject+"\n\n"+strings.Join(what, "\n")+"\n", changed)
+	// The controller says what it pushed and when; a change's trail reads it.
+	now := metav1.Now()
+	for i := range autos.Items {
+		auto := &autos.Items[i]
+		if !wrote[auto.Namespace] {
+			continue
+		}
+		auto.Status.LastPushCommit, auto.Status.LastPushTime = sha, &now
+		if err := p.c.Update(ctx, auto); err != nil {
+			p.log.Info("could not record the push", "automation", auto.Name, "error", err.Error())
+		}
+	}
 	p.log.Info("automation pushed", "revision", sha[:7], "changes", what)
 }

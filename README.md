@@ -228,7 +228,12 @@ clicked.
 - Every change is shown before it is made. The dialog names the repository,
   branch and author, then shows the dry run: the exact lines the commit will
   add and remove. Nothing is pushed until you confirm that.
-- A change shows as pending, with its commit SHA, until Flux has applied it.
+- A change on its way says which step it is waiting for, and for how long:
+  Flux fetching the commit, applying it, scanning, its automation committing
+  the version, the version running. The workload's detail keeps the last
+  change with the time each step took, down to each Kustomization the
+  commit waited for. [How long a change takes](docs/install.md#how-long-a-change-takes)
+  says what decides each.
 - A control that cannot work is disabled and says why: the workload is not
   applied by a Flux Kustomization, its image is not named in the
   HelmRelease's values, it comes with a chart that is automated, it already
@@ -363,7 +368,7 @@ release: sign-in with Pocket ID in 0.2.0.
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 196 numbered requirements, each cited by at least one test.
+of truth: 199 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests

@@ -423,6 +423,15 @@ input[type="text"] {
   width: 100%;
 }
 
+.trail .steps { list-style: none; margin: 0; padding: 0; font-size: 0.9rem; }
+.trail .steps > li { padding: 0.4rem 0; border-bottom: 1px solid var(--line); }
+.trail .steps > li:last-child { border-bottom: 0; }
+.trail .went, .trail .parts li { display: flex; justify-content: space-between; gap: 1rem; }
+.trail .took { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.trail .parts { list-style: none; margin: 0.25rem 0 0; padding-left: 1rem; font-size: 0.85rem; color: var(--ink-2); }
+.trail .why { font-size: 0.85rem; color: var(--muted); }
+.trail li.open > .went .what, .trail .parts li.open { color: var(--accent); }
+.trail.unseen li.open > .went .what { color: var(--warn-ink); }
 .timeline { list-style: none; margin: 0; padding: 0; }
 .timeline li { display: flex; gap: 0.7rem; padding: 0.5rem 0; border-bottom: 1px solid var(--line); font-size: 0.9rem; }
 .timeline li:last-child { border-bottom: 0; }

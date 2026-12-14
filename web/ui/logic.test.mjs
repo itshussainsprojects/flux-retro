@@ -20,6 +20,10 @@ import {
   notices,
   parseRoute,
   pendingLabel,
+  changeLabel,
+  trailView,
+  trailOpen,
+  took,
   planView,
   pushesWith,
   SOURCE_STATES,
@@ -380,6 +384,127 @@ test("UI-4 notices carry the controller's reasons and scan failures", () => {
     { level: "error", text: "app: 401 Unauthorized" },
   ]);
   assert.deepEqual(notices(workload()), []);
+});
+
+// ---- UI-26 ----
+
+// The trail of a change as the server gives it (WEB-24): automating a chart,
+// with times like those measured on a cluster.
+function trail(upTo, over = {}) {
+  const at = (s) => new Date(Date.UTC(2026, 11, 14, 0, 32, 57) + s * 1000).toISOString();
+  const first = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
+  const second = "89abcdef0123456789abcdef0123456789abcdef";
+  const ks = (name, from, to) => ({ id: "apply", of: `Kustomization flux-system/${name}`, start: at(from), ...(to === undefined ? {} : { end: at(to) }) });
+  const steps = [
+    { id: "commit", commit: first, start: at(0), end: at(2), steps: [
+      { id: "clone", start: at(0), end: at(1.1) }, { id: "edit", start: at(1.1), end: at(1.2) }, { id: "push", start: at(1.2), end: at(2) }] },
+    { id: "fetch", of: "GitRepository flux-system/flux-system", commit: first, start: at(2), end: at(3) },
+    { id: "apply", of: "Kustomization flux-system/apps", commit: first, start: at(3), end: at(18),
+      steps: [ks("crds", 3, 3), ks("infra-controllers", 3, 8), ks("infra-configs", 8, 13), ks("apps", 13, 18)] },
+    { id: "scan", start: at(18), end: at(19) },
+    { id: "select", start: at(19), end: at(20) },
+    { id: "write", of: "ImageUpdateAutomation flux-system/flux-retro-flux-system-flux-system", commit: second, start: at(20), end: at(23) },
+    { id: "fetch", of: "GitRepository flux-system/flux-system", commit: second, start: at(23), end: at(24) },
+    { id: "apply", of: "Kustomization flux-system/apps", commit: second, start: at(24), end: at(39),
+      steps: [ks("crds", 24, 24), ks("infra-controllers", 24, 29), ks("infra-configs", 29, 34), ks("apps", 34, 39)] },
+    { id: "rollout", start: at(39), end: at(41), steps: [
+      { id: "rollout", of: "OCIRepository flux-system/engine", start: at(39), end: at(41) },
+      { id: "rollout", of: "HelmRelease releases/engine", start: at(39), end: at(41) }] },
+  ];
+  const done = upTo === undefined || upTo >= steps.length;
+  const shown = done ? steps : steps.slice(0, upTo + 1).map((s, i) => (i === upTo ? { ...s, end: undefined } : s));
+  return { action: "automate", commit: first, start: at(0), steps: shown, ...(done ? { end: at(41), outcome: "live" } : {}), at, ...over };
+}
+
+test("UI-26 a length of time is written to the tenth while it is short", () => {
+  assert.deepEqual([0, 400, 999, 1000, 1100, 2000, 9940, 9950, 15400, 59400, 60000, 95000, 600000].map(took),
+    ["under 1 s", "under 1 s", "under 1 s", "1 s", "1.1 s", "2 s", "9.9 s", "10 s", "15 s", "59 s", "1 min", "1 min 35 s", "10 min"]);
+  assert.equal(took(-5), "");
+  assert.equal(took(NaN), "");
+});
+
+test("UI-26 the trail of a change lists each step with how long it took", () => {
+  const v = trailView(trail());
+  assert.equal(v.title, "Automated · 0a1b2c3");
+  assert.equal(v.state, "live");
+  assert.equal(v.total, "41 s in all");
+  assert.deepEqual(v.steps.map((s) => `${s.label}: ${s.took}`), [
+    "Committed and pushed: 2 s",
+    "Flux fetched the commit: 1 s",
+    "Flux applied it: 15 s",
+    "Flux scanned for versions: 1 s",
+    "The policy selected a version: 1 s",
+    "Flux's automation committed the version: 3 s",
+    "Flux fetched that commit: 1 s",
+    "Flux applied it: 15 s",
+    "The version is running: 2 s",
+  ]);
+  // The parts of a step: the commit's own, each Kustomization on the way
+  // with how long it had to itself, and what takes the version up.
+  assert.deepEqual(v.steps[0].parts.map((p) => `${p.label} ${p.took}`), ["fetched the branch 1.1 s", "wrote the change under 1 s", "pushed under 1 s"]);
+  assert.deepEqual(v.steps[2].parts.map((p) => `${p.label} ${p.took}`),
+    ["Kustomization crds under 1 s", "Kustomization infra-controllers 5 s", "Kustomization infra-configs 5 s", "Kustomization apps 5 s"]);
+  assert.equal(v.steps[2].parts[3].title, "Kustomization flux-system/apps");
+  assert.deepEqual(v.steps[8].parts.map((p) => p.label), ["OCIRepository engine", "HelmRelease engine"]);
+  // The commit Flux wrote is named; the one the change began with is in the title.
+  assert.deepEqual(v.steps.map((s) => s.sha), ["0a1b2c3", "", "", "", "", "89abcde", "89abcde", "", ""]);
+  assert.equal(v.steps[1].of, "GitRepository flux-system/flux-system");
+  assert.equal(trailView(null), null);
+  assert.equal(trailView({ steps: [] }), null);
+});
+
+test("UI-26 the step under way says what is waited for and for how long", () => {
+  const t = trail(2);
+  // A part under way begins where the last of what it waits for ended, as
+  // far as that is known: apps still waits for infra-configs.
+  t.steps[2].steps = t.steps[2].steps.map((p, i) => (i < 2 ? p : { ...p, end: undefined, start: i === 3 ? t.steps[2].start : p.start }));
+  const now = Date.parse(t.at(12));
+  const v = trailView(t, now);
+  assert.equal(v.state, "open");
+  assert.equal(v.total, "12 s so far");
+  const step = v.steps[2];
+  assert.deepEqual([step.label, step.open, step.took], ["Waiting for Flux to apply it", true, "9 s"]);
+  assert.deepEqual(step.parts.map((p) => `${p.label} ${p.took}`),
+    ["Kustomization crds under 1 s", "Kustomization infra-controllers 5 s", "Kustomization infra-configs waiting 4 s", "Kustomization apps waiting 9 s"]);
+  assert.equal(trailOpen({ trail: t }), true);
+  assert.equal(trailOpen({ trail: trail() }), false);
+  assert.equal(trailOpen({}), false);
+
+  // The row says it in one line, pending or not: automating stops being
+  // pending once the annotation is applied, and Flux still has work to do.
+  const w = workload({ pending: { action: "automate", commit: t.commit }, trail: t });
+  assert.equal(changeLabel(w, now), "Automating · 0a1b2c3 · waiting for Flux to apply it · 9 s");
+  const later = trail(5);
+  assert.equal(changeLabel(workload({ automated: true, trail: later }), Date.parse(later.at(21))),
+    "Automated · 0a1b2c3 · waiting for Flux's automation to commit the version · 1 s");
+  assert.equal(trailView(trail(6), Date.parse(t.at(23.5))).steps[6].label, "Waiting for Flux to fetch that commit");
+  // A pending change with no trail, or with the trail of an earlier one, is said as before.
+  assert.equal(changeLabel(workload({ pending: { action: "lock", commit: "0123456789abcdef" } })), "Locking · 0123456 · waiting for Flux");
+  assert.equal(changeLabel(workload({ pending: { action: "lock", commit: "0123456789abcdef" }, trail: t }), now), "Locking · 0123456 · waiting for Flux");
+  assert.equal(changeLabel(workload({ trail: trail() })), "");
+  // While a change is on its way the page reloads often.
+  assert.equal(refreshDelay([workload({ trail: t })]), 3000);
+  assert.equal(refreshDelay([workload({ trail: trail() })]), 15000);
+});
+
+test("UI-26 steps that took no time say why, and a change nobody saw finish says so", () => {
+  const t = trail();
+  t.steps[3] = { ...t.steps[3], note: "before", end: t.steps[3].start };
+  t.steps[4] = { ...t.steps[4], note: "before", end: t.steps[4].start };
+  t.steps[5] = { id: "write", of: t.steps[5].of, start: t.at(20), end: t.at(20), note: "nothing" };
+  t.steps = t.steps.slice(0, 6);
+  const v = trailView(t);
+  assert.deepEqual(v.steps.slice(3).map((s) => [s.took, s.note]), [
+    ["", "done before this change"],
+    ["", "done before this change"],
+    ["", "nothing to commit: Git already has the version the policy selects"],
+  ]);
+
+  const lost = trail(1, { end: trail().at(600), outcome: "unseen" });
+  const u = trailView(lost);
+  assert.equal(u.state, "unseen");
+  assert.equal(u.total, "not seen to finish: flux-retro watched for 10 min");
+  assert.deepEqual([u.steps[1].label, u.steps[1].took], ["Not seen: Flux to fetch the commit", ""]);
 });
 
 // ---- UI-5 ----

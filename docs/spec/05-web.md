@@ -264,6 +264,34 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   offers one way out, removing the rule, with where to find it on GitHub
   and GitLab. A `refused` entry does not keep the step from being `done`,
   since only another commit can tell whether the rule is still there.
+- **WEB-24** *How a change went.* A workload carries the `trail` of its
+  last change: the `action`, the `commit`, when it began (`start`), and its
+  `steps` in order, each with an `id`, `start`, `end` once it is done, the
+  object it is about (`of`, as "Kind namespace/name") and the commit it is
+  about. The last step is the one under way. The steps are: `commit`
+  (flux-retro pushed; its parts are `clone`, `edit` and `push`, GIT-20);
+  `fetch` (the GitRepository the workload is applied from holds the
+  commit, or a later one of the branch); `apply` (its Kustomization
+  applied it; where that Kustomization depends on others of the same
+  GitRepository, each is a part, and a part begins where the last of what
+  it waits for ended); then, for a change that puts a marker in Git,
+  `scan`, `select` and `write` (Flux's automation pushed a commit, which
+  the step names), followed by `fetch` and `apply` of that commit and
+  `rollout`; for a change that sets or removes a tag itself, `rollout`
+  alone; for tracking, `scan` and `select`. The parts of `rollout` are the
+  objects that take the version up: a chart's OCIRepository and each
+  HelmRelease that installs it, or a Deployment and the HelmRelease that
+  renders it. A step's end is the time the object itself reports where
+  that lies within the step, and the time flux-retro saw it otherwise. A
+  step that was done before the change was made has the note `before`,
+  and a `write` with nothing to write, because Git already has the version
+  the policy selects, has the note `nothing`; both take no time. The trail
+  ends with `outcome` `live`, or `unseen` when it has not finished ten
+  minutes after it began, and is then kept for an hour. It is followed
+  whether or not anyone has the page open, is visible to everyone who may
+  view the workload, and is held in memory only. It follows one commit of
+  Flux's automation: a later one that the first makes possible is in the
+  history (WEB-14).
 
 ## UI
 
@@ -402,6 +430,16 @@ three views: Deploy, History and Setup.
   commits are pushed with when that is another, and the secret or that
   there is none. The detail of a workload names the GitRepository it is
   pushed with where that is not the one it is applied from.
+- **UI-26** A change on its way is said on its row in one line: what was
+  asked, the short commit, the step that is waited for and for how long.
+  That line stays after the change stops being pending (UI-5), for as long
+  as its trail (WEB-24) is under way, and the list keeps refreshing. The
+  detail of a workload shows its last change: every step in words with how
+  long it took, the parts of a step under it, the commit Flux's automation
+  wrote, the total, and for a step that took no time, why. A change that
+  was not seen to finish says so, and which step it was waiting for. A
+  length of time is written to the tenth of a second below ten seconds
+  and in whole seconds above, and is measured against the server's clock.
 - **UI-13** When there is no sign-in the page says so next to the user's name
   on every view, `LAN mode` (AUTH-10) or `auth disabled` (AUTH-9), with what
   that means, and offers no sign-out.

@@ -69,6 +69,10 @@ type Server struct {
 	// down, until a push goes through (WEB-23).
 	refused map[gitops.RepoRef]refusedPush
 	now     func() time.Time
+
+	// trails holds how each workload's last change went (WEB-24).
+	trailMu sync.Mutex
+	trails  map[types.NamespacedName]*trail
 }
 
 // APIs is which of the kinds flux-retro needs the API server serves.
@@ -252,6 +256,11 @@ func (s *Server) visible(ctx context.Context, u auth.User) ([]Workload, error) {
 			}
 		}
 		w.Pending = s.pendingFor(*w)
+	}
+	s.follow(ctx, list)
+	for i := range list {
+		w := &list[i]
+		w.Trail = s.trailFor(types.NamespacedName{Namespace: w.Namespace, Name: flux.WorkloadID(w.Kind, w.Name)})
 	}
 	return list, nil
 }
@@ -561,6 +570,7 @@ func (s *Server) run(r *http.Request, u auth.User, changes ...change) (int, any,
 	changed := false
 	for _, ch := range changes {
 		src := ch.items[0].sub.src
+		started := s.clock()
 		out, err := s.Writer.ApplyAll(ctx, ch.steps(), ch.commit(&author))
 		var refused *gitops.RefusedError
 		if errors.As(err, &refused) {
@@ -585,6 +595,7 @@ func (s *Server) run(r *http.Request, u auth.User, changes ...change) (int, any,
 		for _, it := range ch.items {
 			key := it.sub.key()
 			s.setPending(key, ch.action, out.Head, it.done)
+			s.startTrail(ctx, it, ch.action, out.Head, started, out.Took)
 			s.Log.Info("committed", "workload", key.String(), "action", ch.action, "commit", out.Head, "user", u.Username)
 		}
 		s.forgetLog(src.RepoRef())
@@ -997,6 +1008,7 @@ func (s *Server) Serve(ctx context.Context, addr string) error {
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
+	go s.watchTrails(ctx)
 	select {
 	case err := <-errc:
 		return err

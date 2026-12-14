@@ -104,6 +104,8 @@ type Outcome struct {
 	Problems []Problem
 	// Files is what Check found would change (GIT-13). Apply leaves it empty.
 	Files []FileDiff
+	// Took is how long Apply's parts took (GIT-20). Check leaves it zero.
+	Took Took
 }
 
 // Step is one workload's part of a change that spans several workloads.
@@ -195,7 +197,7 @@ func (w *Writer) ApplyAll(ctx context.Context, steps []Step, commit Commit) (Out
 	if err != nil {
 		return Outcome{}, err
 	}
-	out.Head, out.Changed = res.Head, res.Changed
+	out.Head, out.Changed, out.Took = res.Head, res.Changed, res.Took
 	return out, nil
 }
 

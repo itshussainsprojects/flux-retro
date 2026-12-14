@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 	"golang.org/x/crypto/ssh"
@@ -301,6 +302,27 @@ func TestReposChange(t *testing.T) {
 		}
 		if r.Commits() != 3 {
 			t.Fatalf("commits = %d, want seed + concurrent + ours", r.Commits())
+		}
+	})
+
+	t.Run("GIT-20 a change says how long its parts took", func(t *testing.T) {
+		r := newRemote(t, map[string]string{"a.txt": "one\n"})
+		repos := &Repos{WorkDir: t.TempDir(), Bot: bot}
+		const thinking = 30 * time.Millisecond
+		res, err := repos.Change(ctx, ref(r), Credentials{}, Commit{Subject: "edit a"}, func(tree *Tree) error {
+			time.Sleep(thinking)
+			return tree.WriteFile("a.txt", []byte("two\n"))
+		})
+		if err != nil || !res.Changed {
+			t.Fatalf("res = %+v, err = %v", res, err)
+		}
+		if res.Took.Fetch <= 0 || res.Took.Push <= 0 || res.Took.Edit < thinking || res.Took.Edit > thinking+2*time.Second {
+			t.Fatalf("took = %+v", res.Took)
+		}
+		// A change that writes nothing pushes nothing, and says so.
+		res, err = repos.Change(ctx, ref(r), Credentials{}, Commit{Subject: "nothing"}, func(*Tree) error { return nil })
+		if err != nil || res.Changed || res.Took.Fetch <= 0 || res.Took.Push != 0 {
+			t.Fatalf("res = %+v, err = %v", res, err)
 		}
 	})
 

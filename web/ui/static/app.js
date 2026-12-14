@@ -135,6 +135,7 @@ async function refresh() {
     state.loaded = true;
     if (setup) state.setup = setup;
     state.workloads = L.withSetup(list.workloads || [], state.setup);
+    state.generatedAt = list.generatedAt || "";
     state.rows = L.rows(state.workloads);
     if (history) {
       state.historyLoaded = true;
@@ -331,7 +332,8 @@ function deployTable(shown) {
 // subLine is the one line of context under a workload's name: a change on
 // its way, a problem, or why it cannot be changed.
 function subLine(w) {
-  if (w.pending) return h("div", { class: "sub pending" }, L.pendingLabel(w.pending));
+  const change = L.changeLabel(w, serverNow());
+  if (change) return h("div", { class: "sub pending" }, change);
   const notes = L.notices(w);
   const worst = notes.find((n) => n.level === "error") || notes[0];
   if (worst) return h("div", { class: "sub" + (worst.level === "error" ? " problem" : ""), title: worst.text }, worst.text);
@@ -529,12 +531,13 @@ function renderDrawer() {
         )
       : h("p", { class: "source" }, d.block),
     h("div", { class: "actions" }, action(d.actions.automate, "auto"), action(d.actions.lock, "lock"), action(d.actions.policy), action(d.actions.track)),
-    w.pending && h("div", { class: "note-box pending" }, icon("clock"), L.pendingLabel(w.pending)),
+    changeBox(w),
     d.lock && h("div", { class: "note-box lock" }, icon("lock"), d.lock),
     src && d.block && !w.pending && h("div", { class: "note-box" }, d.block),
     d.usedBy.length > 0 && h("p", { class: "source" }, `Installed by HelmRelease ${d.usedBy.join(", ")}`),
     noticeList(w),
     fluxNoteList(w),
+    trailBox(w),
     h("h3", {}, d.lineHeading),
     ...d.containers.map((c) => containerCard(w, c)),
     h("h3", {}, "History"),
@@ -605,9 +608,10 @@ function releaseDrawer(drawer, r, close) {
           )
         : h("p", { class: "source" }, v.block),
       !quiet && src && h("div", { class: "actions" }, button(v.actions.lock, w, "lock"), button(v.actions.policy, w), button(v.actions.track, w)),
-      w.pending && h("div", { class: "note-box pending" }, icon("clock"), L.pendingLabel(w.pending)),
+      changeBox(w),
       v.lock && h("div", { class: "note-box lock" }, icon("lock"), v.lock),
       noticeList(w),
+      trailBox(w),
       ...v.containers.map((c) => containerCard(w, c)),
     ];
   };
@@ -622,6 +626,47 @@ function releaseDrawer(drawer, r, close) {
     drawerHistory(d.history),
   );
   drawer.scrollTop = scroll;
+}
+
+// serverNow is the server's time when it last answered: the times of a
+// change are its own, and are measured against its clock.
+function serverNow() {
+  return state.generatedAt ? Date.parse(state.generatedAt) : Date.now();
+}
+
+// changeBox says in one line that a change is on its way, and what it is
+// waiting for (UI-5, UI-26).
+function changeBox(w) {
+  const line = L.changeLabel(w, serverNow());
+  return line && h("div", { class: "note-box pending" }, icon("clock"), line);
+}
+
+// trailBox shows how the workload's last change went: each step and how
+// long it took, with its parts (UI-26).
+function trailBox(w) {
+  const v = L.trailView(w.trail, serverNow());
+  if (!v) return "";
+  const time = (x) => h("span", { class: "took" }, x.took);
+  return h(
+    "div",
+    { class: "trail " + v.state },
+    h("h3", {}, "Last change"),
+    h("p", { class: "source" }, v.title, " · ", v.total),
+    h(
+      "ol",
+      { class: "steps" },
+      ...v.steps.map((s) =>
+        h(
+          "li",
+          { class: s.open ? "open" : "" },
+          h("div", { class: "went" }, h("span", { class: "what", title: s.of }, s.label, s.sha && h("span", { class: "mono" }, " " + s.sha)), time(s)),
+          s.note && h("div", { class: "why" }, s.note),
+          s.parts.length > 0 &&
+            h("ul", { class: "parts" }, ...s.parts.map((p) => h("li", { class: p.open ? "open" : "", title: p.title }, h("span", {}, p.label), time(p)))),
+        ),
+      ),
+    ),
+  );
 }
 
 function noticeList(w) {
