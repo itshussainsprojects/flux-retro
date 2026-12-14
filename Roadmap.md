@@ -579,7 +579,7 @@ whose chart is an OCIRepository pinned to an old version and whose values
 pin an old image tag, applied from a branch of its own. Everything else
 there is the cluster's own and is applied from `main`.
 
-**Shown by the candidates so far**, up to `0.1.0-rc.9`:
+**Shown by the candidates so far**, up to `0.1.0-rc.10`:
 
 - The release is one row, with its chart and its image and the versions
   available for each.
