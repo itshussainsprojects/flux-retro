@@ -1441,3 +1441,46 @@ test("UI-25 Setup says whose credentials were checked, not which branch", () => 
   assert.equal(d.source.pushWith, "flux-system/fleet-push");
   assert.equal(detailView(workload()).source.pushWith, "");
 });
+
+test("UI-30 values in a shape that is not read are not said to come with the chart", () => {
+  const hint =
+    "The values of the HelmRelease name this image at spec.values.image.tag, in a shape flux-retro does not read, so it cannot change the tag there. " +
+    "To automate or update it here, write `repository: ghcr.io/stefanprodan/podinfo` and `tag: 6.5.0` into the values to hand it over.";
+  const unread = { name: "app", image: "ghcr.io/stefanprodan/podinfo", tag: "6.5.0", latest: "6.7.1", selected: false, status: "update-available", valuesHint: hint };
+  const w = rendered({ containers: [unread] });
+
+  // On the row: its own words, with the way out, and nothing to click.
+  const cell = updateCell(w, unread);
+  assert.deepEqual([cell.kind, cell.label, cell.title], ["text", "Values not read", hint]);
+  assert.ok(!workloadKinds(w).has("updates"), "an update that cannot be made here is not counted");
+  const ctl = controls(w);
+  assert.ok(!ctl.automate.enabled);
+  assert.equal(ctl.automate.reason, hint);
+  assert.equal(ctl.update.app.reason, hint);
+
+  // The image tag's way of the release says the same, and the chart's is chosen.
+  const rel = rows([relChart(), w])[0];
+  const [byChart, byImage] = releaseWays(rel);
+  assert.ok(byChart.enabled);
+  assert.ok(!byImage.enabled);
+  assert.equal(byImage.reason, hint);
+  assert.doesNotMatch(byImage.reason, /set no tag for this image/);
+
+  // In the detail.
+  const d = releaseDetail(rel, []);
+  const line = d.members.map((m) => m.view.containers[0]).find((c) => c.name === "app");
+  assert.equal(line.led, hint);
+
+  // The other side: values that say nothing about the image keep "With the chart".
+  const own = rendered({ containers: [{ ...unread, valuesHint: undefined, chartDefault: true }] });
+  assert.equal(updateCell(own, own.containers[0]).label, "With the chart");
+  assert.match(controls(own).automate.reason, /set no tag for this image/);
+
+  // A release whose chart already upgrades it says that first: it is why nothing is offered.
+  const led = rendered({ containers: [unread] }, { automated: true });
+  assert.equal(updateCell(led, unread).label, "With the chart");
+
+  // One image unread and one the chart's own: the one that can be mended is named.
+  const mixed = rendered({ containers: [{ ...unread, name: "side", valuesHint: undefined, chartDefault: true }, unread] });
+  assert.equal(controls(mixed).automate.reason, hint);
+});

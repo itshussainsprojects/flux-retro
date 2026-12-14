@@ -85,7 +85,8 @@ func (inv *Inventory) describeRelease(ctx context.Context, w *Workload, images m
 	for i := range w.Containers {
 		c := &w.Containers[i]
 		c.Pin = locate.ValuesPin(values, images[c.Name])
-		c.ChartDefault = c.Pin == ""
+		c.ValuesHint = valuesHint(values, images[c.Name])
+		c.ChartDefault = c.Pin == "" && c.ValuesHint == ""
 	}
 	return nil
 }
@@ -278,4 +279,15 @@ func (s *Server) leadReleases(ctx context.Context, u auth.User, sub *subject, ch
 	case len(stopped) > 0:
 		ch.subject += ", not " + of(stopped, "the image tag of", "the image tags of")
 	}
+}
+
+// valuesHint says, for an image that a HelmRelease's values name in a shape
+// flux-retro does not read, where that is and the way out (WEB-27). "" when
+// the values are read or say nothing about the image.
+func valuesHint(values []byte, running string) string {
+	where, hint := locate.ValuesUnread(values, running)
+	if where == "" {
+		return ""
+	}
+	return fmt.Sprintf("The values of the HelmRelease name this image at %s, in a shape flux-retro does not read, so it cannot change the tag there. To automate or update it here, %s.", where, hint)
 }

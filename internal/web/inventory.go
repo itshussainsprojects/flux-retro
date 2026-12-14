@@ -118,6 +118,9 @@ type Container struct {
 	Status       string     `json:"status"`
 	Message      string     `json:"message,omitempty"`
 	LastScan     *time.Time `json:"lastScan,omitempty"`
+	// ValuesHint says those values name the image in a shape flux-retro
+	// does not read, and the way out (WEB-27). ChartDefault is not set then.
+	ValuesHint string `json:"valuesHint,omitempty"`
 }
 
 // Pending is a change that was committed but is not live yet (WEB-9).

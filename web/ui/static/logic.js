@@ -197,7 +197,7 @@ export function workloadKinds(w) {
   if (w.locked) kinds.add("locked");
   // An update counts where it is offered: not for an image that comes with
   // its release's chart (UI-23).
-  if (!w.follows && !chartLed(w) && w.containers.some((c) => c.status === "update-available" && !c.chartDefault)) kinds.add("updates");
+  if (!w.follows && !chartLed(w) && w.containers.some((c) => c.status === "update-available" && !notByTag(c))) kinds.add("updates");
   if (!w.tracked && !w.invalid && !w.follows) kinds.add("untracked");
   return kinds;
 }
@@ -242,6 +242,24 @@ export function filterWorkloads(workloads, { text = "", kind = "all" } = {}) {
 
 const CHART_DEFAULT =
   "The values of the HelmRelease set no tag for this image: the chart decides it, and it comes with the chart's version.";
+
+// notByTag says why the tag of a container's image is not changed in the
+// values of its HelmRelease: they name the image in a shape flux-retro does
+// not read (UI-30), with the way out, or they set no tag for it and the
+// chart decides. "" when the values hold the tag, and for a container no
+// chart renders.
+export function notByTag(c) {
+  return c.valuesHint || (c.chartDefault ? CHART_DEFAULT : "");
+}
+
+// allNotByTag is that for a whole workload: why none of its images can be
+// automated by tag. A shape that is not read comes first, since it is the
+// one that can be mended in the values.
+function allNotByTag(containers) {
+  if (containers.length === 0 || !containers.every(notByTag)) return "";
+  const unread = containers.find((c) => c.valuesHint);
+  return unread ? unread.valuesHint : CHART_DEFAULT;
+}
 
 // chartLed says, for a Deployment a HelmRelease renders, that the release
 // is upgraded through its chart already, and how (WEB-19). "" when it is
@@ -340,7 +358,7 @@ function releaseKinds(r) {
 // whether it can be chosen and why not, and which workload carries it.
 export function releaseWays(r) {
   const chart = r.chart;
-  const pinned = r.images.flatMap((w) => w.containers.filter((c) => !c.chartDefault).map((c) => ({ w, c })));
+  const pinned = r.images.flatMap((w) => w.containers.filter((c) => !notByTag(c)).map((c) => ({ w, c })));
   const imageOn = r.images.some((w) => w.automated);
 
   const byChart = {
@@ -422,7 +440,7 @@ export function releaseWays(r) {
     caveats: [],
   };
   if (!target) byImage.reason = "flux-retro sees no Deployment that this release renders.";
-  else if (pinned.length === 0) byImage.reason = CHART_DEFAULT;
+  else if (pinned.length === 0) byImage.reason = allNotByTag(r.images.flatMap((w) => w.containers)) || CHART_DEFAULT;
   else if (!imageOn) {
     const ctl = controls(target).automate;
     byImage.enabled = ctl.enabled;
@@ -544,7 +562,7 @@ export function controls(w) {
   // A release is upgraded one way (UI-23): with its chart automated, an
   // image tag of it is not offered. What is already on can be taken away.
   const led = chartLed(w);
-  const own = w.containers.length > 0 && w.containers.every((c) => c.chartDefault) ? CHART_DEFAULT : "";
+  const own = allNotByTag(w.containers);
   const out = {
     automate: { ...usable(unscannable || (w.automated ? "" : led || own)), checked: !!w.automated || (w.pending && w.pending.action === "automate") },
     policy: usable(w.tracked ? "" : "Track the workload first"),
@@ -559,7 +577,7 @@ export function controls(w) {
     : w.automated
       ? "Automation keeps this tag current; turn it off to pick a tag by hand"
       : "";
-  for (const c of w.containers) out.update[c.name] = usable(manual || led || (c.chartDefault ? CHART_DEFAULT : ""));
+  for (const c of w.containers) out.update[c.name] = usable(manual || led || notByTag(c));
   return out;
 }
 
@@ -573,8 +591,9 @@ export function updateCell(w, c) {
   }
   // The image of a release whose chart upgrades it, or one the chart alone
   // decides: nothing to release by hand here (UI-23).
-  const led = chartLed(w) || (c.chartDefault ? CHART_DEFAULT : "");
-  if (led) return { kind: "text", label: "With the chart", title: led };
+  const led = chartLed(w) || notByTag(c);
+  // Values in a shape that is not read are not the chart's doing (UI-30).
+  if (led) return { kind: "text", label: !chartLed(w) && c.valuesHint ? "Values not read" : "With the chart", title: led };
   if (c.status === "up-to-date") return { kind: "text", label: "Up to date" };
   // A workload with no writable source can never be changed from here. Its
   // row says why once, under its name; a control that could only ever be
@@ -673,7 +692,7 @@ export function detailView(w, history = []) {
       lastScan: c.lastScan || null,
       update: ctl.update[c.name],
       // Why nothing is offered for this line at all (UI-23).
-      led: (!w.automated && chartLed(w)) || (c.chartDefault ? CHART_DEFAULT : ""),
+      led: (!w.automated && chartLed(w)) || notByTag(c),
       releases: [
         ...(c.tag ? [{ tag: c.tag, running: true, latest: c.tag === c.latest }] : []),
         ...tagChoices(c).map((t) => ({ tag: t, running: false, latest: t === c.latest, ...(beyondCap(w, t) ? { beyond: true } : {}) })),
