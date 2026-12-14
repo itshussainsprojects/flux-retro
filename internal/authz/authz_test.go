@@ -106,6 +106,54 @@ func TestRBAC(t *testing.T) {
 			t.Fatal("AllowAll: a workload kind denied, or an unknown kind allowed")
 		}
 	})
+	t.Run("AUTHZ-7 a StatefulSet, DaemonSet or CronJob is seen and changed by its own resource", func(t *testing.T) {
+		for _, tc := range []struct{ kind, group, resource string }{
+			{"StatefulSet", "apps", "statefulsets"},
+			{"DaemonSet", "apps", "daemonsets"},
+			{"CronJob", "batch", "cronjobs"},
+		} {
+			rec := &recorder{allowed: true}
+			a := &RBAC{Review: rec.review}
+			if !a.CanViewKind(ctx, jane, tc.kind, "prod") || !a.CanWriteKind(ctx, jane, tc.kind, "prod", "web") {
+				t.Fatalf("%s: denied", tc.kind)
+			}
+			ra := rec.specs[0].ResourceAttributes
+			if ra.Verb != "list" || ra.Group != tc.group || ra.Version != "v1" || ra.Resource != tc.resource || ra.Namespace != "prod" || ra.Name != "" {
+				t.Errorf("%s view: attributes = %+v", tc.kind, ra)
+			}
+			ra = rec.specs[1].ResourceAttributes
+			if ra.Verb != "patch" || ra.Group != tc.group || ra.Resource != tc.resource || ra.Namespace != "prod" || ra.Name != "web" {
+				t.Errorf("%s change: attributes = %+v", tc.kind, ra)
+			}
+			// Not answered from what was decided for a Deployment of that name.
+			rec.allowed = false
+			if a.CanView(ctx, jane, "prod") || a.CanWrite(ctx, jane, "prod", "web") {
+				t.Fatalf("the Deployment was allowed from the %s's answer", tc.kind)
+			}
+			if len(rec.specs) != 4 {
+				t.Fatalf("%s: reviews = %d, want 4 distinct questions", tc.kind, len(rec.specs))
+			}
+		}
+		// A Deployment, a chart and a FluxInstance are seen by listing Deployments.
+		rec := &recorder{allowed: true}
+		a := &RBAC{Review: rec.review}
+		for _, kind := range []string{"Deployment", "OCIRepository", "FluxInstance"} {
+			if !a.CanViewKind(ctx, jane, kind, "prod") {
+				t.Fatalf("%s: denied", kind)
+			}
+		}
+		if ra := rec.specs[0].ResourceAttributes; len(rec.specs) != 1 || ra.Verb != "list" || ra.Resource != "deployments" {
+			t.Errorf("reviews = %d, first %+v; want one, to list deployments", len(rec.specs), ra)
+		}
+		// A kind flux-retro does not know is refused without asking.
+		if a.CanViewKind(ctx, jane, "Job", "prod") || a.CanWriteKind(ctx, jane, "Job", "prod", "web") || len(rec.specs) != 1 {
+			t.Fatal("an unknown kind was asked about or allowed")
+		}
+		if !(AllowAll{}).CanViewKind(ctx, jane, "CronJob", "x") || (AllowAll{}).CanViewKind(ctx, jane, "Job", "x") ||
+			!(AllowAll{}).CanWriteKind(ctx, jane, "DaemonSet", "x", "y") {
+			t.Fatal("AllowAll: a workload kind denied, or an unknown kind allowed")
+		}
+	})
 	t.Run("AUTHZ-3 decisions are cached for 30 seconds, per user and question", func(t *testing.T) {
 		now := time.Now()
 		rec := &recorder{allowed: true}

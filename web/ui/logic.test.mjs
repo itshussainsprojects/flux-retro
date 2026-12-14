@@ -78,6 +78,7 @@ import {
   syncWord,
   writeBlock,
   MAX_TRACK,
+  hasContainers,
   trackOffer,
   trackCandidates,
   trackLabel,
@@ -1892,4 +1893,117 @@ test("UI-29 the page says what flux-retro is, and links to doing it without", ()
   assert.equal(ABOUT.link, "https://github.com/kingdonb/flux-retro/blob/main/docs/without-flux-retro.md");
   // It is the same whoever is signed in, and before anyone is: it takes nothing.
   assert.ok(Object.isFrozen(ABOUT));
+});
+
+// ---- UI-31: StatefulSets, DaemonSets and CronJobs ----
+
+const ofKind = (kind, over = {}) => workload({ kind, tracked: false, containers: [{ ...workload().containers[0], selected: false, policy: "", latest: "", candidates: [], status: "untracked" }], ...over });
+
+test("UI-31 a StatefulSet, a DaemonSet and a CronJob have a name, a key and an address of their own", () => {
+  const words = { StatefulSet: "statefulset", DaemonSet: "daemonset", CronJob: "cronjob" };
+  const keys = new Set([workloadKey(workload())]);
+  for (const [kind, word] of Object.entries(words)) {
+    const w = ofKind(kind);
+    assert.equal(workloadId(w).text, `default:${word}/podinfo`);
+    assert.equal(workloadKey(w), `default/${word}:podinfo`);
+    assert.equal(workloadLabel(w), `${word} default/podinfo`);
+    assert.deepEqual(parseRoute(routeTo("deploy", workloadKey(w))), { view: "deploy", workload: `default/${word}:podinfo` });
+    assert.ok(hasContainers(w));
+    keys.add(workloadKey(w));
+  }
+  // A Deployment keeps the bare key, so addresses saved before still lead to it.
+  assert.equal(workloadKey(workload()), "default/podinfo");
+  assert.equal(workloadLabel(workload()), "default/podinfo");
+  assert.equal(keys.size, 4, "four kinds of one name are four rows");
+  assert.ok(hasContainers(workload()) && !hasContainers(chart()) && !hasContainers(fluxRow()));
+  // Each is a row of its own, found by its own address.
+  const list = rows([workload(), ofKind("StatefulSet"), ofKind("CronJob")]);
+  assert.deepEqual(list.map((r) => workloadId(r).text), ["default:cronjob/podinfo", "default:deployment/podinfo", "default:statefulset/podinfo"]);
+  assert.equal(kindOf(findRow(list, "default/statefulset:podinfo")), "StatefulSet");
+  assert.equal(kindOf(findRow(list, "default/podinfo")), "Deployment");
+  assert.ok(filterWorkloads(list, { text: "statefulset" }).length === 1);
+});
+
+test("UI-31 it reads as a Deployment does, and every request names its kind", () => {
+  const sts = ofKind("StatefulSet");
+  assert.equal(detailView(sts).lineHeading, "Container");
+  assert.equal(automateCell(sts).kind, automateCell(ofKind("Deployment")).kind);
+  assert.equal(controls(sts).automate.enabled, true);
+  assert.equal(automationRequest(sts, true, "").path, "/api/v1/workloads/default/podinfo/automation?kind=StatefulSet");
+  assert.equal(untrackRequest(ofKind("DaemonSet")).path, "/api/v1/workloads/default/podinfo/automation?kind=DaemonSet");
+  assert.equal(updateRequest(ofKind("CronJob"), "app", "6.7.1").path, "/api/v1/workloads/default/podinfo/image?kind=CronJob");
+  assert.equal(automationRequest(workload(), true, "").path, "/api/v1/workloads/default/podinfo/automation");
+  const c = confirmation("update", ofKind("CronJob"), me, { container: "app", tag: "6.7.1" });
+  assert.equal(c.title, "Release cronjob default/podinfo");
+  assert.match(c.lines[1], /sets the tag of container app/);
+  // "Update all" and "Track all" take them, and say the kind (UI-10, UI-27).
+  const behind = workload({ kind: "DaemonSet" });
+  assert.deepEqual(releaseRequest(releaseCandidates([behind])).body.updates, [
+    { kind: "DaemonSet", namespace: "default", name: "podinfo", container: "app", tag: "6.7.1" },
+  ]);
+  const got = trackCandidates(rows([ofKind("StatefulSet"), ofKind("CronJob"), ofKind("Deployment")]));
+  assert.deepEqual(trackRequest(got.items).body.workloads, [
+    { kind: "CronJob", namespace: "default", name: "podinfo" },
+    { namespace: "default", name: "podinfo" },
+    { kind: "StatefulSet", namespace: "default", name: "podinfo" },
+  ]);
+});
+
+test("UI-21 UI-31 a HelmRelease's rendered workloads of any kind are lines of its one row", () => {
+  const db = rendered({ kind: "StatefulSet", name: "podinfo-db" });
+  const list = rows([relChart(), rendered(), db]);
+  assert.deepEqual(list.map((r) => workloadId(r).text), ["default:helmrelease/podinfo-release"]);
+  const [rel] = list;
+  assert.deepEqual(members(rel).map(workloadKey), ["default/chart:podinfo-chart", "default/podinfo-app", "default/statefulset:podinfo-db"]);
+  assert.deepEqual(rowLines(rel).map((l) => l.label), ["chart", "image · podinfo-app/app", "image · podinfo-db/app"]);
+  assert.equal(workloadKey(findRow(list, "default/statefulset:podinfo-db")), "default/helmrelease:podinfo-release");
+  // Two of one name say which is which.
+  const [pair] = rows([relChart(), rendered(), rendered({ kind: "StatefulSet" })]);
+  assert.deepEqual(rowLines(pair).map((l) => l.label), ["chart", "image · deployment podinfo-app/app", "image · statefulset podinfo-app/app"]);
+  // A release that renders a StatefulSet alone is still one row with two ways (UI-22).
+  const [alone] = rows([relChart(), db]);
+  assert.ok(isRelease(alone));
+  const choice = releaseChoice(alone);
+  assert.equal(workloadKey(choice.ways[1].w), "default/statefulset:podinfo-db");
+  assert.equal(choice.ways[1].enabled, true);
+  // Once the chart leads, its image is not offered (UI-23), whatever renders it.
+  const led = rendered({ kind: "StatefulSet", name: "podinfo-db" }, { automated: true });
+  assert.match(chartLed(led), /^Comes with the chart: default\/podinfo-chart is automated/);
+  // Automating the chart says it ends the image tag automation of a StatefulSet's release too (WEB-21).
+  const automated = rendered({ kind: "StatefulSet", name: "podinfo-db", tracked: true, automated: true });
+  assert.match(oneWayNote(relChart(), [automated]), /default\/podinfo-release/);
+});
+
+test("UI-31 UI-26 a CronJob's rollout says the next run, and OnDelete says replaced: neither says running", () => {
+  const at = (s) => new Date(Date.parse("2026-01-01T00:00:00Z") + s * 1000).toISOString();
+  const withPart = (of, note) => ({
+    action: "update", commit: "0a1b2c3d4e5f", start: at(0), end: at(9), outcome: "live",
+    steps: [
+      { id: "commit", commit: "0a1b2c3d4e5f", start: at(0), end: at(2) },
+      { id: "rollout", start: at(2), end: at(9), steps: [{ id: "rollout", of, note, start: at(2), end: at(9) }] },
+    ],
+  });
+  const next = trailView(withPart("CronJob default/nightly", "next-run")).steps[1];
+  assert.equal(next.label, "The version is set for the next run");
+  assert.deepEqual(next.parts.map((p) => [p.label, p.note]), [["CronJob nightly", "the CronJob's next run uses the version; no run was waited for"]]);
+  const manual = trailView(withPart("StatefulSet default/store", "manual")).steps[1];
+  assert.equal(manual.label, "The version is set; pods take it when they are replaced");
+  assert.match(manual.parts[0].note, /takes? the version when they are replaced/);
+  for (const s of [next, manual]) assert.doesNotMatch(`${s.label} ${s.parts[0].note}`, /is running/);
+  // A StatefulSet that rolled out says so, as a Deployment does.
+  const plain = trailView(withPart("StatefulSet default/store")).steps[1];
+  assert.equal(plain.label, "The version is running");
+  assert.deepEqual(plain.parts.map((p) => [p.label, p.note]), [["StatefulSet store", ""]]);
+});
+
+test("UI-31 UI-17 the review says a CronJob's version runs from its next run", () => {
+  const base = { workload: "cronjob default/nightly", container: "app", image: "ghcr.io/acme/job", from: "1.0.0", nextRun: true };
+  const [byHand] = rolloutLines([{ ...base, to: "1.2.0", by: "commit" }]);
+  assert.equal(byHand.change, "1.0.0 → 1.2.0");
+  assert.equal(byHand.note, "This commit sets it. Nothing rolls out now: the CronJob's next run uses it.");
+  const [flux] = rolloutLines([{ ...base, to: "1.2.0", by: "automation", policy: "semver:^1.0.0" }]);
+  assert.match(flux.note, /^Flux's automation writes it right after this commit, under semver:\^1\.0\.0, without asking again\. Nothing rolls out now: the CronJob's next run uses it\.$/);
+  const [unknown] = rolloutLines([{ ...base, by: "automation", policy: "semver:^1.0.0" }]);
+  assert.match(unknown.note, /write the newest version .* not known yet\. Nothing rolls out now/);
+  assert.doesNotMatch(unknown.note, /roll out the newest/);
 });

@@ -532,14 +532,14 @@ func TestBuilders(t *testing.T) {
 		withSecret := d.DeepCopy()
 		withSecret.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "regcred"}, {Name: "other"}}
 		withSecret.Spec.Template.Spec.ServiceAccountName = "sa"
-		auth := flux.RegistryAuthFor(withSecret)
+		auth := flux.RegistryAuthFor(&withSecret.Spec.Template.Spec)
 		r := b.ImageRepository("default", "nginx", auth)
 		if r.Spec.SecretRef == nil || r.Spec.SecretRef.Name != "regcred" || r.Spec.ServiceAccountName != "" {
 			t.Fatalf("pull secret: %+v", r.Spec)
 		}
 		withSA := d.DeepCopy()
 		withSA.Spec.Template.Spec.ServiceAccountName = "sa"
-		r = b.ImageRepository("default", "nginx", flux.RegistryAuthFor(withSA))
+		r = b.ImageRepository("default", "nginx", flux.RegistryAuthFor(&withSA.Spec.Template.Spec))
 		if r.Spec.SecretRef != nil || r.Spec.ServiceAccountName != "sa" {
 			t.Fatalf("service account: %+v", r.Spec)
 		}

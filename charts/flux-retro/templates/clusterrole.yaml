@@ -6,8 +6,12 @@ metadata:
   labels:
     {{- include "flux-retro.labels" . | nindent 4 }}
 rules:
+  # The pod workloads (DSC-19), read and never written.
   - apiGroups: ["apps"]
-    resources: ["deployments"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["kustomize.toolkit.fluxcd.io"]
     resources: ["kustomizations"]

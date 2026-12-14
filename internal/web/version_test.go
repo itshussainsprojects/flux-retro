@@ -389,6 +389,19 @@ func TestFluxRow(t *testing.T) {
 		if r.status != http.StatusNotFound {
 			t.Fatalf("a controller can be changed: status = %d: %s", r.status, r.body)
 		}
+		// The same holds for a pod workload of another kind the operator installed.
+		helper := fluxtest.Object(t, strings.Replace(podManifest(flux.KindDaemonSet, "helper", "ghcr.io/fluxcd/helper:v1.0.0"), "namespace: default", "namespace: flux-system", 1))
+		helper.SetLabels(map[string]string{flux.InstanceNameLabel: "flux", flux.InstanceNamespaceLabel: "flux-system"})
+		if err := e.c.Create(t.Context(), helper); err != nil {
+			t.Fatal(err)
+		}
+		if _, listed := e.row("jane", flux.KindDaemonSet, "flux-system", "helper"); listed {
+			t.Error("a DaemonSet the operator installed is a row")
+		}
+		r = e.do("PUT", ofKind("/api/v1/workloads/flux-system/helper/automation", flux.KindDaemonSet), "jane", map[string]any{"automated": true})
+		if r.status != http.StatusNotFound {
+			t.Fatalf("it can be changed: status = %d: %s", r.status, r.body)
+		}
 	})
 
 	t.Run("WEB-18 a version is spelled the way Git spells it", func(t *testing.T) {

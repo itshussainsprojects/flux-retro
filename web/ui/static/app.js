@@ -283,7 +283,7 @@ function renderDeploy(sv) {
         { class: "empty" },
         sv.cta
           ? "Nothing to deploy yet. The setup guide says what is missing."
-          : "No Deployments to show. Either none exist in the watched namespaces, or you may not list Deployments in any of them.",
+          : "No workloads to show. Either none exist in the watched namespaces, or you may not list them in any.",
       ),
     );
     return;
@@ -700,7 +700,7 @@ function trailBox(w) {
           h("div", { class: "went" }, h("span", { class: "what", title: s.of }, s.label, s.sha && h("span", { class: "mono" }, " " + s.sha)), time(s)),
           s.note && h("div", { class: "why" }, s.note),
           s.parts.length > 0 &&
-            h("ul", { class: "parts" }, ...s.parts.map((p) => h("li", { class: p.open ? "open" : "", title: p.title }, h("span", {}, p.label), time(p)))),
+            h("ul", { class: "parts" }, ...s.parts.map((p) => h("li", { class: p.open ? "open" : "", title: p.title }, h("span", {}, p.label), time(p), p.note && h("div", { class: "why" }, p.note)))),
         ),
       ),
     ),

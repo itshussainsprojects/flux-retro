@@ -1,6 +1,6 @@
 // Package authz decides what a signed-in user may do by asking Kubernetes
 // (docs/spec/05-web.md, AUTHZ-*). flux-retro has no permission model of its
-// own: whoever may patch a Deployment may change its automation.
+// own: whoever may patch a workload's object may change its automation.
 package authz
 
 import (
@@ -17,16 +17,22 @@ import (
 
 // Authorizer answers the two questions the web layer asks.
 type Authorizer interface {
-	// CanView reports whether the user may see workloads in a namespace.
+	// CanView reports whether the user may see the Deployments of a
+	// namespace (AUTHZ-1).
 	CanView(ctx context.Context, u auth.User, namespace string) bool
+	// CanViewKind reports whether the user may see the workloads of a kind
+	// in a namespace: a StatefulSet, DaemonSet or CronJob by its own
+	// resource (AUTHZ-7), anything else as a Deployment is seen. A kind
+	// flux-retro does not know is refused.
+	CanViewKind(ctx context.Context, u auth.User, kind, namespace string) bool
 	// CanWrite reports whether the user may change a workload.
 	CanWrite(ctx context.Context, u auth.User, namespace, name string) bool
 	// CanWriteRelease reports whether the user may change a HelmRelease,
 	// which is what changes for a workload a chart renders (AUTHZ-5).
 	CanWriteRelease(ctx context.Context, u auth.User, namespace, name string) bool
-	// CanWriteKind reports whether the user may change a workload that is
-	// not a Deployment: an OCIRepository or a FluxInstance (AUTHZ-6). A kind
-	// flux-retro does not know is refused.
+	// CanWriteKind reports whether the user may change a workload of a kind:
+	// an OCIRepository or a FluxInstance (AUTHZ-6), a StatefulSet, DaemonSet
+	// or CronJob (AUTHZ-7). A kind flux-retro does not know is refused.
 	CanWriteKind(ctx context.Context, u auth.User, kind, namespace, name string) bool
 }
 
@@ -37,6 +43,10 @@ func (AllowAll) CanView(context.Context, auth.User, string) bool          { retu
 func (AllowAll) CanWrite(context.Context, auth.User, string, string) bool { return true }
 func (AllowAll) CanWriteRelease(context.Context, auth.User, string, string) bool {
 	return true
+}
+func (AllowAll) CanViewKind(_ context.Context, _ auth.User, kind, _ string) bool {
+	_, known := byKind[kind]
+	return known
 }
 func (AllowAll) CanWriteKind(_ context.Context, _ auth.User, kind, _, _ string) bool {
 	_, known := byKind[kind]
@@ -85,6 +95,9 @@ var (
 	// byKind is the resource to ask about for each kind of workload.
 	byKind = map[string]resource{
 		"Deployment":    deployments,
+		"StatefulSet":   {"apps", "v1", "statefulsets"},
+		"DaemonSet":     {"apps", "v1", "daemonsets"},
+		"CronJob":       {"batch", "v1", "cronjobs"},
 		"OCIRepository": {"source.toolkit.fluxcd.io", "v1", "ocirepositories"},
 		"FluxInstance":  {"fluxcd.controlplane.io", "v1", "fluxinstances"},
 	}
@@ -92,6 +105,18 @@ var (
 
 func (r *RBAC) CanView(ctx context.Context, u auth.User, namespace string) bool {
 	return r.can(ctx, u, deployments, "list", namespace, "")
+}
+
+func (r *RBAC) CanViewKind(ctx context.Context, u auth.User, kind, namespace string) bool {
+	res, known := byKind[kind]
+	if !known {
+		return false
+	}
+	// A chart and a FluxInstance are seen as Deployments are (AUTHZ-1).
+	if res.group != "apps" && res.group != "batch" {
+		res = deployments
+	}
+	return r.can(ctx, u, res, "list", namespace, "")
 }
 
 func (r *RBAC) CanWrite(ctx context.Context, u auth.User, namespace, name string) bool {

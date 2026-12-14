@@ -17,7 +17,6 @@ import (
 	"github.com/Masterminds/semver/v3"
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
 	"github.com/go-logr/logr"
-	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -241,19 +240,15 @@ func (s *Server) inventory(ctx context.Context) *Inventory {
 
 // visible lists the workloads a user may see, with what they may do.
 func (s *Server) visible(ctx context.Context, u auth.User) ([]Workload, error) {
-	list, err := s.inventory(ctx).List(ctx, func(ns string) bool { return s.Authz.CanView(ctx, u, ns) })
+	list, err := s.inventory(ctx).List(ctx, func(kind, ns string) bool { return s.Authz.CanViewKind(ctx, u, kind, ns) })
 	if err != nil {
 		return nil, err
 	}
 	for i := range list {
 		w := &list[i]
-		if w.Kind != flux.KindDeployment {
-			w.CanWrite = s.Authz.CanWriteKind(ctx, u, w.Kind, w.Namespace, w.Name) // AUTHZ-6
-		} else {
-			w.CanWrite = s.Authz.CanWrite(ctx, u, w.Namespace, w.Name)
-			if hr := w.Source.src.HelmRelease; w.CanWrite && hr.Name != "" {
-				w.CanWrite = s.Authz.CanWriteRelease(ctx, u, hr.Namespace, hr.Name) // AUTHZ-5
-			}
+		w.CanWrite = s.canWrite(ctx, u, w.Kind, types.NamespacedName{Namespace: w.Namespace, Name: w.Name})
+		if hr := w.Source.src.HelmRelease; w.CanWrite && hr.Name != "" && flux.IsPodKind(w.Kind) {
+			w.CanWrite = s.Authz.CanWriteRelease(ctx, u, hr.Namespace, hr.Name) // AUTHZ-5
 		}
 		w.Pending = s.pendingFor(*w)
 	}
@@ -263,6 +258,15 @@ func (s *Server) visible(ctx context.Context, u auth.User) ([]Workload, error) {
 		w.Trail = s.trailFor(types.NamespacedName{Namespace: w.Namespace, Name: flux.WorkloadID(w.Kind, w.Name)})
 	}
 	return list, nil
+}
+
+// canWrite reports whether the user may patch the workload's own object: a
+// Deployment (AUTHZ-2), or an object of any other kind (AUTHZ-6, AUTHZ-7).
+func (s *Server) canWrite(ctx context.Context, u auth.User, kind string, key types.NamespacedName) bool {
+	if kind == flux.KindDeployment {
+		return s.Authz.CanWrite(ctx, u, key.Namespace, key.Name)
+	}
+	return s.Authz.CanWriteKind(ctx, u, kind, key.Namespace, key.Name)
 }
 
 func (s *Server) clock() time.Time {
@@ -333,13 +337,13 @@ func (s *Server) setPending(key types.NamespacedName, action, commit string, don
 type subject struct {
 	w *flux.Workload
 	// wanted is the annotations that say what is wanted for the workload:
-	// its own, or for a Deployment a chart renders, those of its HelmRelease.
+	// its own, or for a pod workload a chart renders, those of its HelmRelease.
 	wanted map[string]string
 	src    flux.Source
 	target gitops.Target
 	images map[string]string
 	names  struct{ regular, init []string }
-	// rendered is every Deployment the subject's HelmRelease renders into
+	// rendered is every pod workload the subject's HelmRelease renders into
 	// its namespace, the subject among them; shares names, for each of the
 	// subject's lines that shares its place in the values, the line that
 	// holds it (DSC-17).
@@ -354,7 +358,7 @@ func (sub *subject) key() types.NamespacedName {
 
 // share works out which of the subject's lines share their place in the
 // values when the HelmRelease's annotations are wanted. They are the same
-// annotations for every Deployment the release renders (DSC-17).
+// annotations for every pod workload the release renders (DSC-17).
 func (sub *subject) share(cfg annotations.Config, wanted map[string]string) {
 	sub.shares = flux.SharedLines(sub.rendered, func(wl *flux.Workload) []string {
 		return policyLines(cfg, wanted, wl)
@@ -374,13 +378,14 @@ func (sub *subject) policyName(line string) string {
 // kindOf reads the kind a request names; a Deployment when it names none
 // (WEB-17).
 func kindOf(raw string) (string, *apiError) {
-	switch raw {
-	case "", flux.KindDeployment:
+	switch {
+	case raw == "":
 		return flux.KindDeployment, nil
-	case flux.KindChart, flux.KindInstance:
+	case flux.IsPodKind(raw), raw == flux.KindChart, raw == flux.KindInstance:
 		return raw, nil
 	}
-	return "", fail(http.StatusBadRequest, "BadRequest", "kind must be %s, %s or %s", flux.KindDeployment, flux.KindChart, flux.KindInstance)
+	return "", fail(http.StatusBadRequest, "BadRequest", "kind must be %s, %s or %s",
+		strings.Join(flux.PodKinds, ", "), flux.KindChart, flux.KindInstance)
 }
 
 // resolve finds the workload and checks the caller may change it (WEB-7,
@@ -397,15 +402,15 @@ func (s *Server) resolve(r *http.Request, u auth.User) (*subject, *apiError) {
 // find reads the workload of a kind. It is nil when there is none: no such
 // object, or an OCIRepository that holds no chart.
 func (s *Server) find(ctx context.Context, kind string, key types.NamespacedName) (*flux.Workload, error) {
-	if kind == flux.KindDeployment {
-		var d appsv1.Deployment
-		if err := s.Reader.Get(ctx, key, &d); err != nil {
+	if flux.IsPodKind(kind) {
+		wl, err := flux.GetPods(ctx, s.Reader, kind, key)
+		if err != nil {
 			return nil, client.IgnoreNotFound(err)
 		}
-		if s.apis(ctx).Instances && flux.PartOfInstance(d.Labels).Name != "" {
+		if s.apis(ctx).Instances && flux.PartOfInstance(wl.Object.GetLabels()).Name != "" {
 			return nil, nil // part of a FluxInstance, not a row (DSC-12)
 		}
-		return flux.ForDeployment(&d), nil
+		return wl, nil
 	}
 	others, _, err := flux.Others(ctx, s.Reader, s.apis(ctx), key.Namespace)
 	if err != nil {
@@ -422,7 +427,7 @@ func (s *Server) find(ctx context.Context, kind string, key types.NamespacedName
 func (s *Server) lookup(ctx context.Context, u auth.User, kind string, key types.NamespacedName) (*subject, *apiError) {
 	notFound := fail(http.StatusNotFound, "NotFound", "no %s %s", kind, key)
 
-	if (s.Watches != nil && !s.Watches(key.Namespace)) || !s.Authz.CanView(ctx, u, key.Namespace) {
+	if (s.Watches != nil && !s.Watches(key.Namespace)) || !s.Authz.CanViewKind(ctx, u, kind, key.Namespace) {
 		return nil, notFound
 	}
 	wl, err := s.find(ctx, kind, key)
@@ -432,11 +437,7 @@ func (s *Server) lookup(ctx context.Context, u auth.User, kind string, key types
 	if wl == nil {
 		return nil, notFound
 	}
-	allowed := s.Authz.CanWrite(ctx, u, key.Namespace, key.Name)
-	if kind != flux.KindDeployment {
-		allowed = s.Authz.CanWriteKind(ctx, u, kind, key.Namespace, key.Name) // AUTHZ-6
-	}
-	if !allowed {
+	if !s.canWrite(ctx, u, kind, key) {
 		return nil, fail(http.StatusForbidden, "Forbidden", "you may not change %s %s (needs permission to patch it)", kind, key)
 	}
 	if apis := s.apis(ctx); !apis.Flux || !apis.Images {
@@ -446,9 +447,10 @@ func (s *Server) lookup(ctx context.Context, u auth.User, kind string, key types
 	if err != nil {
 		return nil, fail(http.StatusInternalServerError, "Internal", "cannot trace the workload's source: %v", err)
 	}
+	// AUTHZ-5, for a pod workload of any kind.
 	if hr := src.HelmRelease; hr.Name != "" && !s.Authz.CanWriteRelease(ctx, u, hr.Namespace, hr.Name) {
 		return nil, fail(http.StatusForbidden, "Forbidden",
-			"you may not change HelmRelease %s, which renders Deployment %s (needs permission to patch it)", hr, key)
+			"you may not change HelmRelease %s, which renders %s %s (needs permission to patch it)", hr, kind, key)
 	}
 	if !src.Writable() {
 		return nil, fail(http.StatusConflict, src.Reason, "%s", src.Message)
@@ -473,15 +475,14 @@ func (s *Server) lookup(ctx context.Context, u auth.User, kind string, key types
 	sub := &subject{w: wl, wanted: wanted, src: src, images: wl.Images, target: src.TargetFor(creds, wl)}
 	sub.names.regular, sub.names.init = wl.Regular, wl.Init
 	if release := wl.Release(); release.Name != "" {
-		var deps appsv1.DeploymentList
-		if err := s.Reader.List(ctx, &deps, client.InNamespace(key.Namespace)); err != nil {
-			return nil, fail(http.StatusInternalServerError, "Internal", "cannot list the Deployments of HelmRelease %s: %v", release, err)
+		pods, err := flux.ListPods(ctx, s.Reader, key.Namespace, nil)
+		if err != nil {
+			return nil, fail(http.StatusInternalServerError, "Internal", "cannot list the workloads of HelmRelease %s: %v", release, err)
 		}
-		for i := range deps.Items {
-			d := &deps.Items[i]
-			if d.Name == key.Name {
+		for _, other := range pods {
+			if other.Kind == kind && other.Name() == key.Name {
 				sub.rendered = append(sub.rendered, wl)
-			} else if other := flux.ForDeployment(d); other.Release() == release {
+			} else if other.Release() == release {
 				sub.rendered = append(sub.rendered, other)
 			}
 		}

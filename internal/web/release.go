@@ -5,11 +5,9 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"sort"
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
-	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -25,7 +23,7 @@ import (
 // tag in its values. This file is what the API knows about that choice
 // (WEB-19 to WEB-21).
 
-// ChartLine is the chart of the HelmRelease that renders a Deployment, and
+// ChartLine is the chart of the HelmRelease that renders a pod workload, and
 // how that chart is upgraded (WEB-19).
 type ChartLine struct {
 	Namespace string `json:"namespace"`
@@ -69,7 +67,7 @@ func releaseChart(ctx context.Context, c client.Reader, cfg annotations.Config, 
 	return &hr, line, nil
 }
 
-// describeRelease fills in what a Deployment's HelmRelease says about it:
+// describeRelease fills in what a pod workload's HelmRelease says about it:
 // the chart that could upgrade it, and for each container whether the
 // values name its image at all (WEB-19).
 func (inv *Inventory) describeRelease(ctx context.Context, w *Workload, images map[string]string) error {
@@ -91,10 +89,10 @@ func (inv *Inventory) describeRelease(ctx context.Context, w *Workload, images m
 	return nil
 }
 
-// chartLed refuses to turn image tag automation on for a Deployment whose
+// chartLed refuses to turn image tag automation on for a pod workload whose
 // HelmRelease is already upgraded through its chart (WEB-20).
 func (s *Server) chartLed(ctx context.Context, sub *subject) *apiError {
-	if sub.w.Kind != flux.KindDeployment || sub.src.HelmRelease.Name == "" || wasAutomated(s.Annotations, sub.wanted) {
+	if !flux.IsPodKind(sub.w.Kind) || sub.src.HelmRelease.Name == "" || wasAutomated(s.Annotations, sub.wanted) {
 		return nil
 	}
 	_, chart, err := releaseChart(ctx, s.Reader, s.Annotations, s.apis(ctx), sub.src.HelmRelease)
@@ -153,28 +151,27 @@ func (s *Server) leadReleases(ctx context.Context, u auth.User, sub *subject, ch
 			ch.notes = append(ch.notes, fmt.Sprintf("The values of HelmRelease %s keep deciding the tag of %s: ", release, image)+
 				fmt.Sprintf(format, args...)+" New versions of the chart will not change this image until that tag is taken out.")
 		}
-		var rendered appsv1.DeploymentList
-		if err := s.Reader.List(ctx, &rendered, client.MatchingLabels{
+		// By name, and those of one name by kind (DSC-19).
+		rendered, err := flux.ListPods(ctx, s.Reader, "", client.MatchingLabels{
 			flux.HelmNameLabel: release.Name, flux.HelmNamespaceLabel: release.Namespace,
-		}); err != nil || len(rendered.Items) == 0 {
+		})
+		if err != nil || len(rendered) == 0 {
 			if automated {
-				still("flux-retro finds no Deployment that it renders.")
+				still("flux-retro finds no workload that it renders.")
 			}
 			continue
 		}
-		sort.Slice(rendered.Items, func(i, j int) bool { return rendered.Items[i].Name < rendered.Items[j].Name })
 		var values []byte
 		if hr.Spec.Values != nil {
 			values = hr.Spec.Values.Raw
 		}
-		// What each Deployment of the release has to hand over, and whether
+		// What each workload of the release has to hand over, and whether
 		// anything in the values keeps deciding a tag afterwards.
 		locked := isLocked(s.Annotations, hr.Annotations)
-		parts := make([]struct{ pins, pinned []string }, len(rendered.Items))
+		parts := make([]struct{ pins, pinned []string }, len(rendered))
 		anyPins, keptAny := false, false
 		if unpin {
-			for i := range rendered.Items {
-				d := flux.ForDeployment(&rendered.Items[i])
+			for i, d := range rendered {
 				for _, c := range append(append([]string{}, d.Regular...), d.Init...) {
 					image := imageref.Parse(d.Images[c]).Name
 					switch pin := locate.ValuesPin(values, d.Images[c]); {
@@ -198,9 +195,9 @@ func (s *Server) leadReleases(ctx context.Context, u auth.User, sub *subject, ch
 		// release to follow: it is untracked in the same commit (WEB-22).
 		letGo := anyPins && !keptAny && len(s.Annotations.RenderUntrack(hr.Annotations).Remove) > 0
 
-		for i := range rendered.Items {
+		for i := range rendered {
 			pins, pinned := parts[i].pins, parts[i].pinned
-			// The annotations are the HelmRelease's, so one Deployment it
+			// The annotations are the HelmRelease's, so one workload it
 			// renders is enough to carry their change; the controller takes
 			// any other marker of the release away once the annotation is off.
 			untrack := letGo && i == 0
@@ -216,7 +213,7 @@ func (s *Server) leadReleases(ctx context.Context, u auth.User, sub *subject, ch
 					kept(image, format, args...)
 				}
 			}
-			dep, e := s.lookup(ctx, u, flux.KindDeployment, client.ObjectKeyFromObject(&rendered.Items[i]))
+			dep, e := s.lookup(ctx, u, rendered[i].Kind, client.ObjectKeyFromObject(rendered[i].Object))
 			if e != nil {
 				refused("%s.", e.Message)
 				continue

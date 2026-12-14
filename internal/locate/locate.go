@@ -49,7 +49,12 @@ const (
 
 // Kinds of document a workload is declared by.
 const (
-	KindDeployment  = "Deployment"
+	KindDeployment = "Deployment"
+	// The other kinds with a pod template (DSC-19).
+	KindStatefulSet = "StatefulSet"
+	KindDaemonSet   = "DaemonSet"
+	KindCronJob     = "CronJob"
+
 	KindHelmRelease = "HelmRelease"
 	// KindOCIRepository is a chart: its version is the tag the OCIRepository
 	// pulls (LOC-17).
@@ -71,6 +76,24 @@ var apiGroups = map[string]string{
 	KindHelmRelease:   "helm.toolkit.fluxcd.io/",
 	KindOCIRepository: "source.toolkit.fluxcd.io/",
 	KindFluxInstance:  "fluxcd.controlplane.io/",
+}
+
+// podKind is where a kind with a pod template keeps it.
+type podKind struct {
+	// api is the one apiVersion a document of the kind must have (LOC-4).
+	api string
+	// spec is the path to the pod spec (LOC-19).
+	spec []string
+}
+
+var templateSpec = []string{"spec", "template", "spec"}
+
+// podKinds are the kinds whose containers are found by name (LOC-6).
+var podKinds = map[string]podKind{
+	KindDeployment:  {api: "apps/v1", spec: templateSpec},
+	KindStatefulSet: {api: "apps/v1", spec: templateSpec},
+	KindDaemonSet:   {api: "apps/v1", spec: templateSpec},
+	KindCronJob:     {api: "batch/v1", spec: []string{"spec", "jobTemplate", "spec", "template", "spec"}},
 }
 
 const maxDepth = 32
@@ -98,8 +121,9 @@ type Source struct {
 
 // Workload identifies the object to find in Git.
 type Workload struct {
-	// Kind is KindDeployment when empty. KindHelmRelease is for containers a
-	// chart renders: Namespace and Name are then the HelmRelease's (LOC-12).
+	// Kind is KindDeployment when empty, or another kind with a pod template
+	// (DSC-19). KindHelmRelease is for containers a chart renders: Namespace
+	// and Name are then the HelmRelease's (LOC-12).
 	Kind       string
 	Namespace  string
 	Name       string
@@ -442,13 +466,17 @@ func localPath(dir, entry string) (string, bool) {
 }
 
 // isKind reports whether a document declares the kind of workload looked for
-// (LOC-4, LOC-12, LOC-17, LOC-18).
+// (LOC-4, LOC-12, LOC-17, LOC-18). A kind that is not known matches nothing.
 func isKind(root *yaml.Node, kind string) bool {
+	if scalar(root, "kind") != kind {
+		return false
+	}
 	api := scalar(root, "apiVersion")
 	if group, ok := apiGroups[kind]; ok {
-		return scalar(root, "kind") == kind && strings.HasPrefix(api, group)
+		return strings.HasPrefix(api, group)
 	}
-	return scalar(root, "kind") == KindDeployment && api == "apps/v1"
+	pk, ok := podKinds[kind]
+	return ok && api == pk.api
 }
 
 func scalar(m *yaml.Node, key string) string {
@@ -460,11 +488,17 @@ func scalar(m *yaml.Node, key string) string {
 
 // --- per-container site ------------------------------------------------
 
-var podSpec = yamledit.Keys("spec", "template", "spec")
-
-// containerImage finds a container's image scalar in a Deployment-shaped doc.
-func containerImage(root *yaml.Node, container string) (yamledit.Path, string, bool) {
-	spec := yamledit.MapGet(yamledit.MapGet(yamledit.MapGet(root, "spec"), "template"), "spec")
+// containerImage finds a container's image scalar in a document or patch of
+// a kind with a pod template, under that kind's pod spec (LOC-6, LOC-19).
+func containerImage(root *yaml.Node, kind, container string) (yamledit.Path, string, bool) {
+	podSpec := podKinds[kind].spec
+	if podSpec == nil {
+		return nil, "", false
+	}
+	spec := root
+	for _, key := range podSpec {
+		spec = yamledit.MapGet(spec, key)
+	}
 	for _, list := range []string{"containers", "initContainers"} {
 		seq := yamledit.MapGet(spec, list)
 		if seq == nil || seq.Kind != yaml.SequenceNode {
@@ -478,7 +512,7 @@ func containerImage(root *yaml.Node, container string) (yamledit.Path, string, b
 			if img == nil || img.Kind != yaml.ScalarNode {
 				continue
 			}
-			p := append(append(yamledit.Path{}, podSpec...),
+			p := append(yamledit.Keys(podSpec...),
 				yamledit.Key(list), yamledit.Match("name", container), yamledit.Key("image"))
 			return p, img.Value, true
 		}
@@ -487,7 +521,7 @@ func containerImage(root *yaml.Node, container string) (yamledit.Path, string, b
 }
 
 func (w *walker) site(c candidate, container string, overridden map[string]bool) (Site, *Error) {
-	p, value, ok := containerImage(c.root, container)
+	p, value, ok := containerImage(c.root, w.kind, container)
 	if !ok {
 		return Site{}, errf(ReasonContainerNotFound, "container %q has no image in %s", container, c.file)
 	}
@@ -577,7 +611,15 @@ type moved struct {
 	value string
 }
 
-var jsonImagePath = regexp.MustCompile(`^/spec/template/spec/(containers|initContainers)(/[^/]+(/image)?)?$`)
+// jsonImagePaths are, by kind, the paths of a JSON6902 operation that can set
+// a container's image (LOC-9, LOC-19).
+var jsonImagePaths = func() map[string]*regexp.Regexp {
+	out := map[string]*regexp.Regexp{}
+	for kind, pk := range podKinds {
+		out[kind] = regexp.MustCompile(`^/` + strings.Join(pk.spec, "/") + `/(containers|initContainers)(/[^/]+(/image)?)?$`)
+	}
+	return out
+}()
 
 // patchDocs reads a patch: its documents, the file it is in ("" when inline)
 // and how to name it in a message.
@@ -609,7 +651,8 @@ func (w *walker) patchDocs(f *frame, pt patchSource) (docs []*yaml.Node, file, w
 
 // applyPatch reports whether a patch sets the container's image. A file-based
 // strategic-merge patch moves the site (LOC-7); anything else that touches
-// the image is refused (LOC-9).
+// the image is refused (LOC-9). A patch counts when it is for the workload's
+// kind: one for a Deployment says nothing about a StatefulSet of that name.
 func (w *walker) applyPatch(f *frame, pt patchSource, names map[string]bool, container string) (*moved, *Error) {
 	docs, file, where := w.patchDocs(f, pt)
 
@@ -620,11 +663,11 @@ func (w *walker) applyPatch(f *frame, pt patchSource, names map[string]bool, con
 			continue
 		}
 		if root.Kind == yaml.SequenceNode { // JSON6902 operations
-			if !targetMatches(pt.target, KindDeployment, names, false) {
+			if !targetMatches(pt.target, w.kind, names, false) {
 				continue
 			}
 			for _, op := range root.Content {
-				if jsonImagePath.MatchString(scalar(op, "path")) {
+				if re := jsonImagePaths[w.kind]; re != nil && re.MatchString(scalar(op, "path")) {
 					return nil, errf(ReasonUnsupportedPatch, "%s sets container images with a JSON patch", where)
 				}
 			}
@@ -635,13 +678,13 @@ func (w *walker) applyPatch(f *frame, pt patchSource, names map[string]bool, con
 		}
 		// Strategic-merge patch.
 		if pt.target != nil {
-			if !targetMatches(pt.target, KindDeployment, names, true) {
+			if !targetMatches(pt.target, w.kind, names, true) {
 				continue
 			}
-		} else if scalar(root, "kind") != KindDeployment || !names[scalar(yamledit.MapGet(root, "metadata"), "name")] {
+		} else if scalar(root, "kind") != w.kind || !names[scalar(yamledit.MapGet(root, "metadata"), "name")] {
 			continue
 		}
-		p, value, ok := containerImage(root, container)
+		p, value, ok := containerImage(root, w.kind, container)
 		if !ok {
 			continue
 		}

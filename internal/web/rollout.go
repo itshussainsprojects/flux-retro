@@ -43,6 +43,9 @@ type Rollout struct {
 	Policy string `json:"policy,omitempty"`
 	// Older says To is an earlier version than From.
 	Older bool `json:"older,omitempty"`
+	// NextRun says the workload is a CronJob: nothing of it runs now, and
+	// its next run is the first to use the version (WEB-28).
+	NextRun bool `json:"nextRun,omitempty"`
 }
 
 // rollout works out what a change will set running: the tags it writes, and
@@ -54,7 +57,8 @@ func (s *Server) rollout(ctx context.Context, ch change) []Rollout {
 		name := sub.w.Label()
 		entry := func(container, by string) Rollout {
 			ref := imageref.Parse(sub.images[container])
-			return Rollout{Workload: name, Container: container, Image: ref.Name, From: ref.Tag, By: by}
+			return Rollout{Workload: name, Container: container, Image: ref.Name, From: ref.Tag, By: by,
+				NextRun: sub.w.Kind == flux.KindCronJob}
 		}
 		if t := it.edit.Tag; t != nil {
 			r := entry(t.Container, ByCommit)

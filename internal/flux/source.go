@@ -1,4 +1,4 @@
-// Package flux connects workloads to Flux: tracing a Deployment back to its
+// Package flux connects workloads to Flux: tracing a workload back to its
 // Git source and building the image automation objects
 // (docs/spec/02-flux-objects.md).
 package flux
@@ -14,7 +14,6 @@ import (
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
 	"github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -94,33 +93,17 @@ func (s Source) Pusher() types.NamespacedName {
 // RepoRef is the branch flux-retro commits to.
 func (s Source) RepoRef() gitops.RepoRef { return gitops.RepoRef{URL: s.URL, Branch: s.Branch} }
 
-// Target is what the Git writer needs to find the Deployment's tags in this
-// source: the Deployment itself, or the HelmRelease that renders it together
-// with the images its containers run (LOC-12, LOC-13).
-func (s Source) Target(creds gitops.Credentials, d *appsv1.Deployment) gitops.Target {
-	t := gitops.Target{Repo: s.RepoRef(), Creds: creds, Source: s.Locate, Namespace: d.Namespace, Name: d.Name}
-	if s.HelmRelease.Name != "" {
-		rel := &gitops.Release{Namespace: s.HelmRelease.Namespace, Name: s.HelmRelease.Name, Images: map[string]string{}}
-		for _, list := range [][]corev1.Container{d.Spec.Template.Spec.Containers, d.Spec.Template.Spec.InitContainers} {
-			for _, c := range list {
-				rel.Images[c.Name] = c.Image
-			}
-		}
-		t.Release = rel
-	}
-	return t
-}
-
 func refuse(s Source, reason, format string, args ...any) Source {
 	s.Reason, s.Message = reason, fmt.Sprintf(format, args...)
 	return s
 }
 
-// Release returns the HelmRelease that renders a Deployment, or nil when the
-// Deployment is not rendered by one that can be read: no Helm labels, a
+// Release returns the HelmRelease that renders a pod workload, or nil when
+// the object is not rendered by one that can be read: no Helm labels, a
 // release Flux does not own, or a cluster without the HelmRelease API (DSC-2).
-func Release(ctx context.Context, c client.Reader, d *appsv1.Deployment) (*helmv2.HelmRelease, error) {
-	key := types.NamespacedName{Namespace: d.Labels[HelmNamespaceLabel], Name: d.Labels[HelmNameLabel]}
+func Release(ctx context.Context, c client.Reader, obj client.Object) (*helmv2.HelmRelease, error) {
+	labels := obj.GetLabels()
+	key := types.NamespacedName{Namespace: labels[HelmNamespaceLabel], Name: labels[HelmNameLabel]}
 	if key.Name == "" || key.Namespace == "" {
 		return nil, nil
 	}
@@ -134,15 +117,15 @@ func Release(ctx context.Context, c client.Reader, d *appsv1.Deployment) (*helmv
 	return &hr, nil
 }
 
-// Intent returns the annotations that say what is wanted for a Deployment:
+// Intent returns the annotations that say what is wanted for a pod workload:
 // its own, or those of the HelmRelease that renders it. Annotations on a
-// rendered Deployment are the chart's and are lost at the next upgrade, so
-// they are not read.
-func Intent(ctx context.Context, c client.Reader, d *appsv1.Deployment) (map[string]string, error) {
-	if d.Labels[HelmNameLabel] == "" {
-		return d.Annotations, nil
+// rendered object are the chart's and are lost at the next upgrade, so they
+// are not read (ANN-18).
+func Intent(ctx context.Context, c client.Reader, obj client.Object) (map[string]string, error) {
+	if obj.GetLabels()[HelmNameLabel] == "" {
+		return obj.GetAnnotations(), nil
 	}
-	hr, err := Release(ctx, c, d)
+	hr, err := Release(ctx, c, obj)
 	if err != nil || hr == nil {
 		return nil, err
 	}
@@ -190,16 +173,21 @@ func ReleaseFailure(hr *helmv2.HelmRelease) string {
 	return msg
 }
 
-// Discover traces a Deployment to its Kustomization and GitRepository, by way
-// of its HelmRelease when a chart renders it. The returned error is for API
-// failures only; "cannot be written back" is a Source with a Reason.
-func Discover(ctx context.Context, c client.Reader, d *appsv1.Deployment) (Source, error) {
+// Discover traces a pod workload to its Kustomization and GitRepository, by
+// way of its HelmRelease when a chart renders it. The returned error is for
+// API failures only; "cannot be written back" is a Source with a Reason.
+func Discover(ctx context.Context, c client.Reader, obj client.Object) (Source, error) {
 	var s Source
-	labels := d.Labels
+	// DSC-20: what a controller made is not declared in Git, whatever labels
+	// that controller copied onto it.
+	if owner := metav1.GetControllerOf(obj); owner != nil {
+		return refuse(s, ReasonUnmanaged, "made by %s %s, not declared in Git", owner.Kind, owner.Name), nil
+	}
+	labels := obj.GetLabels()
 	var hr *helmv2.HelmRelease
-	if name := d.Labels[HelmNameLabel]; name != "" {
+	if name := labels[HelmNameLabel]; name != "" {
 		var err error
-		if hr, err = Release(ctx, c, d); err != nil {
+		if hr, err = Release(ctx, c, obj); err != nil {
 			return s, err
 		}
 		if hr == nil {

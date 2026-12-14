@@ -19,6 +19,10 @@
 #      release; the image tag in its values is automated, then the release
 #      is moved to its chart in one commit, and each change says how long
 #      its steps took
+#  11. the other kinds: a StatefulSet, a DaemonSet and a CronJob from plain
+#      manifests are tracked together, automated, and each is updated; the
+#      CronJob's change is done once it holds the version, and no run is
+#      waited for
 #
 # Needs: docker, kind, kubectl, helm, flux, git, curl, jq, and network access
 # to ghcr.io and Docker Hub.
@@ -58,6 +62,7 @@ cleanup() {
     kubectl -n flux-system get gitrepository,kustomization 2>/dev/null || true
     kubectl get imagerepository,imagepolicy,imageupdateautomation -A 2>/dev/null || true
     kubectl get ocirepository,helmrelease -A 2>/dev/null || true
+    kubectl -n demo get statefulset,daemonset,cronjob -o wide 2>/dev/null || true
     echo "--- flux-retro logs ---"
     kubectl -n flux-retro logs deploy/flux-retro --tail=60 2>/dev/null || true
   fi
@@ -96,9 +101,15 @@ git_() { git -c credential.helper= -c user.name=dev -c user.email=dev@example.co
 remote_file() { git_ fetch -q origin main && git_ show "origin/main:$1"; }
 remote_has() { remote_file "$1" | grep -qF -- "$2"; }
 remote_lacks() { ! remote_has "$1" "$2"; }
-live_image() { kubectl -n demo get deploy "$1" -o jsonpath='{.spec.template.spec.containers[0].image}'; }
-live_image_is() { [ "$(live_image "$1")" = "$2" ]; }
-live_image_is_not() { [ "$(live_image "$1")" != "$2" ]; }
+live_image() { # live_image KIND NAME; a CronJob's pod template is that of its job template (DSC-19)
+  local path='{.spec.template.spec.containers[0].image}'
+  [ "$1" != cronjob ] || path='{.spec.jobTemplate.spec.template.spec.containers[0].image}'
+  kubectl -n demo get "$1" "$2" -o jsonpath="$path"
+}
+live_image_is() { [ "$(live_image "$1" "$2")" = "$3" ]; }
+live_image_is_not() { [ "$(live_image "$1" "$2")" != "$3" ]; }
+# moved KIND NAME: the object holds a podinfo 6.5.x that is not 6.5.0.
+moved() { case "$(live_image "$1" "$2")" in *:6.5.0) return 1 ;; *:6.5.*) return 0 ;; *) return 1 ;; esac; }
 api() { # api METHOD PATH [JSON]  -> prints "<status> <body>"
   local method=$1 path=$2 body=${3:-}
   curl -sS -o "$TMP/body" -w '%{http_code}' -X "$method" "http://127.0.0.1:$UI_PORT$path" \
@@ -115,7 +126,7 @@ workload() { curl -sS "http://127.0.0.1:$UI_PORT/api/v1/workloads" | jq -e --arg
 workload_is() { workload "$1" | jq -e "$2"; }
 # row KIND NAMESPACE NAME: a workload of any kind, in any namespace.
 row() { curl -sS "http://127.0.0.1:$UI_PORT/api/v1/workloads" | jq -e --arg k "$1" --arg ns "$2" --arg n "$3" '.workloads[] | select(.kind==$k and .namespace==$ns and .name==$n)'; }
-row_is() { row "$1" "$2" "$3" | jq -e "$4"; }
+row_is() { row "$1" "$2" "$3" | jq -e --arg k "$1" --arg n "$3" "$4"; }   # the filter may use $k and $n
 # trail KIND NAMESPACE NAME: how the row's last change went, a line a step (WEB-24).
 trail() {
   row "$1" "$2" "$3" | jq -r '
@@ -322,7 +333,7 @@ git_ log -1 --format='%an <%ae>%n%B' origin/main
 git_ log -1 --format='%B' origin/main | grep -q "$LATEST" || fail "the automation commit message does not name the new tag"
 git_ log -1 --format='%s' origin/main | grep -qx 'flux-retro: update images' || fail "the automation commit does not use flux-retro's subject (FLX-15)"
 git_ log -1 --format='%B' origin/main | grep -q "^- demo:podinfo-podinfod: .*6\.5\.0 -> .*$LATEST\$" || fail "the automation commit does not name its setter (FLX-15)"
-wait_for "cluster runs podinfo:$LATEST" 300 live_image_is podinfo "ghcr.io/stefanprodan/podinfo:$LATEST"
+wait_for "cluster runs podinfo:$LATEST" 300 live_image_is deploy podinfo "ghcr.io/stefanprodan/podinfo:$LATEST"
 wait_for "inventory says automated" 60 workload_is podinfo '.automated and .containers[0].status == "automated"'
 kubectl -n demo get imagerepository,imagepolicy,imageupdateautomation
 
@@ -345,7 +356,7 @@ wait_for "inventory says tracked, not automated" 240 workload_is podinfo '.track
 say "7. one-click update to a tag picked by hand (WEB-6)"
 expect 202 POST /api/v1/workloads/demo/podinfo/image '{"container":"podinfod","tag":"6.6.0"}'
 remote_has apps/podinfo.yaml 'image: ghcr.io/stefanprodan/podinfo:6.6.0' || fail "tag not committed"
-wait_for "cluster runs podinfo:6.6.0" 300 live_image_is podinfo ghcr.io/stefanprodan/podinfo:6.6.0
+wait_for "cluster runs podinfo:6.6.0" 300 live_image_is deploy podinfo ghcr.io/stefanprodan/podinfo:6.6.0
 wait_for "inventory offers the update again" 120 workload_is podinfo '.containers[0].status == "update-available"'
 
 say "7b. lock (WEB-11): a locked workload refuses tag changes"
@@ -362,7 +373,7 @@ wait_for "inventory says unlocked" 240 workload_is podinfo '(.locked | not) and 
 say "7c. release (WEB-13): the chosen updates in one commit"
 expect 202 POST /api/v1/releases "{\"updates\":[{\"namespace\":\"demo\",\"name\":\"podinfo\",\"container\":\"podinfod\",\"tag\":\"$LATEST\"}]}"
 remote_has apps/podinfo.yaml "image: ghcr.io/stefanprodan/podinfo:$LATEST" || fail "release not committed"
-wait_for "cluster runs podinfo:$LATEST" 300 live_image_is podinfo "ghcr.io/stefanprodan/podinfo:$LATEST"
+wait_for "cluster runs podinfo:$LATEST" 300 live_image_is deploy podinfo "ghcr.io/stefanprodan/podinfo:$LATEST"
 
 say "8. untrack (WEB-5): annotations go, the image objects are pruned"
 wait_for "no pending change" 180 workload_is podinfo '.pending == null and .inSync'
@@ -396,9 +407,9 @@ EOF
 git_ add -A && git_ commit -qm "add annotated workload" && git_ push -q origin main
 wait_for "controller commits the marker" 300 remote_has apps/annotated.yaml '# {"$imagepolicy": "demo:annotated-app"}'
 git_ log -1 --format='%an <%ae>%n%B' origin/main
-wait_for "cluster moves off 6.5.0 within ~6.5" 420 live_image_is_not annotated ghcr.io/stefanprodan/podinfo:6.5.0
-echo "annotated now runs $(live_image annotated)"
-live_image annotated | grep -q ':6\.5\.' || fail "policy semver:~6.5 was not respected"
+wait_for "cluster moves off 6.5.0 within ~6.5" 420 live_image_is_not deploy annotated ghcr.io/stefanprodan/podinfo:6.5.0
+echo "annotated now runs $(live_image deploy annotated)"
+live_image deploy annotated | grep -q ':6\.5\.' || fail "policy semver:~6.5 was not respected"
 
 say "10. a HelmRelease whose chart comes from an OCIRepository in another namespace"
 git_ pull -q --ff-only origin main
@@ -509,6 +520,140 @@ trail OCIRepository flux-system podinfo-chart
 wait_for "the release's row is led by its chart" 120 row_is Deployment shop podinfo '.chart.automated and (.automated | not)'
 wait_for "the image's own policy is pruned" 300 sh -c 'out=$(kubectl -n shop get imagepolicy -o name) && [ -z "$out" ]'
 kubectl get ocirepository,helmrelease -A
+
+say "11. a StatefulSet, a DaemonSet and a CronJob, from plain manifests (DSC-19, DEP-2)"
+git_ pull -q --ff-only origin main
+cat >"$TMP/fleet/apps/store.yaml" <<'EOF'
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: store
+  namespace: demo
+spec:
+  replicas: 1
+  serviceName: store
+  selector:
+    matchLabels: {app: store}
+  template:
+    metadata:
+      labels: {app: store}
+    spec:
+      containers:
+        - name: app
+          image: ghcr.io/stefanprodan/podinfo:6.5.0
+EOF
+cat >"$TMP/fleet/apps/agent.yaml" <<'EOF'
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: agent
+  namespace: demo
+spec:
+  selector:
+    matchLabels: {app: agent}
+  template:
+    metadata:
+      labels: {app: agent}
+    spec:
+      containers:
+        - name: app
+          image: ghcr.io/stefanprodan/podinfo:6.5.0
+EOF
+cat >"$TMP/fleet/apps/nightly.yaml" <<'EOF'
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightly
+  namespace: demo
+spec:
+  schedule: "0 3 * * *"
+  suspend: true   # the test waits for no run
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: app
+              image: ghcr.io/stefanprodan/podinfo:6.5.0
+EOF
+git_ add -A && git_ commit -qm "add a StatefulSet, a DaemonSet and a CronJob" && git_ push -q origin main
+# The three, a line each: kind, the name kubectl takes, the object's name,
+# and the word that ends its policy's name (FLX-22).
+OTHERS="StatefulSet statefulset store statefulset
+DaemonSet daemonset agent daemonset
+CronJob cronjob nightly cronjob"
+while read -r kind res name word <&3; do
+  wait_for "the $kind is a row: untracked and writable (the ClusterRole lets flux-retro read it)" 300 \
+    row_is "$kind" demo "$name" '.tracked == false and .source.writable and .canWrite and .containers[0].name == "app" and .containers[0].tag == "6.5.0"'
+done 3<<<"$OTHERS"
+expect 404 PUT '/api/v1/workloads/demo/store/automation?dryRun=true' '{"automated":false}'   # no Deployment demo/store (WEB-17)
+expect 400 PUT '/api/v1/workloads/demo/store/automation?kind=Job&dryRun=true' '{"automated":false}'
+
+say "11a. \"Track all\" takes the three in one commit (WEB-25)"
+expect 202 POST /api/v1/tracks '{"workloads":[{"kind":"StatefulSet","namespace":"demo","name":"store"},{"kind":"DaemonSet","namespace":"demo","name":"agent"},{"kind":"CronJob","namespace":"demo","name":"nightly"}]}'
+[ "$(jq '.commits | length' "$TMP/body")" = 1 ] || fail "tracking the three made more than one commit"
+TRACK=$(jq -r .commit "$TMP/body")
+git_ fetch -q origin main
+git_ log -1 --format='%an%n%B' "$TRACK"
+git_ log -1 --format='%s' "$TRACK" | grep -qx 'flux-retro: track 3 workloads' || fail "the commit's subject is not that of tracking three"
+while read -r kind res name word <&3; do
+  git_ show "$TRACK:apps/$name.yaml" | grep -qF 'image-automation.fluxcd.io/automated: "false"' || fail "the $kind is not annotated as tracked"
+  ! git_ show "$TRACK:apps/$name.yaml" | grep -qF '$imagepolicy' || fail "tracking the $kind set a marker"
+  git_ log -1 --format='%B' "$TRACK" | grep -qx "Workload: $kind demo/$name" || fail "the commit does not name the $kind"
+done 3<<<"$OTHERS"
+while read -r kind res name word <&3; do
+  wait_for "the $kind is tracked, and its policy has a version" 300 \
+    row_is "$kind" demo "$name" '.tracked and (.automated | not) and .pending == null and .inSync and (.containers[0].latest // "") != ""'
+  kubectl -n demo get imagepolicy "$name-app.$word" >/dev/null || fail "no ImagePolicy demo/$name-app.$word (FLX-22)"
+done 3<<<"$OTHERS"
+
+say "11b. automate each (WEB-17): the kind is named, and the marker is on its image line (FLX-22, LOC-19)"
+while read -r kind res name word <&3; do
+  expect 202 PUT "/api/v1/workloads/demo/$name/automation?kind=$kind" '{"automated":true,"policy":"semver:~6.5"}'
+  # Flux's automation rewrites the line within seconds: read the commit the API named.
+  SHA=$(jq -r .commit "$TMP/body")
+  git_ fetch -q origin main
+  git_ show "$SHA:apps/$name.yaml" >"$TMP/marked"
+  grep -qF 'image-automation.fluxcd.io/automated: "true"' "$TMP/marked" || fail "the $kind is not annotated as automated"
+  grep -qF "image: ghcr.io/stefanprodan/podinfo:6.5.0 # {\"\$imagepolicy\": \"demo:$name-app.$word\"}" "$TMP/marked" \
+    || { cat "$TMP/marked"; fail "no marker demo:$name-app.$word on the $kind's image line"; }
+  git_ log -1 --format='%s' "$SHA" | grep -qx "flux-retro: automate $word demo/$name" || fail "the commit's subject does not name the $word"
+done 3<<<"$OTHERS"
+grep -qF 'suspend: true   # the test waits for no run' "$TMP/marked" || fail "the CronJob's formatting was not preserved"
+
+say "11c. Flux writes the version for each, and each takes it"
+while read -r kind res name word <&3; do
+  wait_for "Git: the $kind's image line left 6.5.0" 420 remote_lacks "apps/$name.yaml" 'podinfo:6.5.0'
+done 3<<<"$OTHERS"
+while read -r kind res name word <&3; do
+  wait_for "cluster: the $kind holds a newer 6.5.x" 420 moved "$res" "$name"
+  echo "$kind demo/$name now has $(live_image "$res" "$name")"
+done 3<<<"$OTHERS"
+
+say "11d. how each change went (WEB-24, WEB-28): live, by the kind's own rule"
+while read -r kind res name word <&3; do
+  row_is "$kind" demo "$name" '.trail.outcome != "unseen"' >/dev/null \
+    || { trail "$kind" demo "$name"; fail "the $kind's change was not followed to the end within ten minutes"; }
+  wait_for "the $kind's change is live, with every step and part ended" 240 \
+    row_is "$kind" demo "$name" '.automated and .trail.action == "automate" and .trail.outcome == "live"
+      and .trail.steps[-1].id == "rollout"
+      and all(.trail.steps[] | ., (.steps[]?); .end != null)
+      and (.trail.steps[-1].steps | any(.of == $k + " demo/" + $n))'
+  trail "$kind" demo "$name"
+done 3<<<"$OTHERS"
+row_is CronJob demo nightly '.trail.steps[-1].steps | any((.of | startswith("CronJob")) and .note == "next-run")' >/dev/null \
+  || fail "the CronJob's part of the rollout does not say next-run"
+row_is StatefulSet demo store '.trail.steps[-1].steps | all(.note == null)' >/dev/null \
+  || fail "the StatefulSet's rollout has a note: it was not waited for"
+[ -z "$(kubectl -n demo get jobs -o name)" ] || fail "a Job exists: the CronJob's change must not wait for or start a run"
+kubectl -n demo rollout status statefulset/store --timeout=15s
+kubectl -n demo rollout status daemonset/agent --timeout=15s
+while read -r kind res name word <&3; do
+  wait_for "the history has an automated release that names the $kind (WEB-14)" 60 \
+    history_has "any(.entries[]; .action == \"automation\" and any(.workloads[]; .kind == \"$kind\" and .name == \"$name\") and any(.changes[]; .kind == \"$kind\" and .container == \"app\" and .old == \"6.5.0\"))"
+done 3<<<"$OTHERS"
+kubectl -n demo get statefulset,daemonset,cronjob -o wide
 
 say "history of the fleet repository"
 git_ fetch -q origin main && git_ log --format='%h %<(22,trunc)%an %s' origin/main

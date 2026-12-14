@@ -79,7 +79,7 @@ type tableAuthz struct{}
 
 func (tableAuthz) CanView(_ context.Context, u auth.User, ns string) bool {
 	switch u.Username {
-	case "jane@example.com", "dana@example.com", "cora@example.com":
+	case "jane@example.com", "dana@example.com", "cora@example.com", "pat@example.com":
 		return true
 	case "bob@example.com":
 		return ns == "default"
@@ -88,7 +88,21 @@ func (tableAuthz) CanView(_ context.Context, u auth.User, ns string) bool {
 	}
 	return false
 }
+
+// Nobody but jane and bob sees a kind other than a Deployment, a chart or a
+// FluxInstance; dana and cora see those as they see Deployments. Pat sees
+// and patches Deployments only (AUTHZ-7).
+func (a tableAuthz) CanViewKind(ctx context.Context, u auth.User, kind, ns string) bool {
+	switch kind {
+	case flux.KindStatefulSet, flux.KindDaemonSet, flux.KindCronJob:
+		return u.Username != "pat@example.com" && a.CanView(ctx, u, ns)
+	}
+	return a.CanView(ctx, u, ns)
+}
 func (tableAuthz) CanWrite(_ context.Context, u auth.User, ns, name string) bool {
+	if u.Username == "pat@example.com" {
+		return true
+	}
 	return u.Username == "jane@example.com" || u.Username == "dana@example.com" || u.Username == "cora@example.com"
 }
 

@@ -1,14 +1,25 @@
 # 02 — Source discovery and generated Flux objects
 
+## Workloads
+
+- **DSC-19** A workload is an `apps/v1` Deployment, StatefulSet or DaemonSet,
+  or a `batch/v1` CronJob (a *pod workload*), or one of the objects of DSC-10
+  and DSC-12. A pod workload's containers are those of its pod template:
+  `spec.template.spec`, and for a CronJob
+  `spec.jobTemplate.spec.template.spec`. Jobs, Pods and kinds of other API
+  groups are not workloads. Pod workloads are listed by namespace and by
+  name, and those of one name in the order Deployment, StatefulSet,
+  DaemonSet, CronJob.
+
 ## Source discovery
 
-How a Deployment is traced back to the Git repository that declares it.
+How a workload is traced back to the Git repository that declares it.
 
-- **DSC-1** A Deployment is *Flux-managed* when it carries both
+- **DSC-1** A workload is *Flux-managed* when it carries both
   `kustomize.toolkit.fluxcd.io/name` and `kustomize.toolkit.fluxcd.io/namespace`
   labels and the Kustomization they name exists. Otherwise it has no source:
   it can be tracked (scanned) but never written back, with reason `Unmanaged`.
-- **DSC-2** A Deployment carrying `helm.toolkit.fluxcd.io/name` and
+- **DSC-2** A pod workload carrying `helm.toolkit.fluxcd.io/name` and
   `helm.toolkit.fluxcd.io/namespace` is *rendered by* the HelmRelease they
   name. Its source is that HelmRelease's: the Kustomization named by the
   HelmRelease's own `kustomize.toolkit.fluxcd.io` labels, and from there
@@ -16,6 +27,13 @@ How a Deployment is traced back to the Git repository that declares it.
   HelmRelease. Where the labels name no HelmRelease that exists, or the
   cluster does not serve HelmReleases, the reason is `HelmManaged`; where the
   HelmRelease is not applied by a Kustomization that exists, `Unmanaged`.
+- **DSC-20** A pod workload with a controller owner reference is made by
+  that owner and is not declared in Git, whatever labels it carries: an
+  operator may copy the labels of DSC-1 or DSC-2 from its own resource onto
+  what it makes. Such a workload has no source, with reason `Unmanaged`, and
+  the message names the owner's kind and name. It can be tracked as DSC-1
+  says and is never written back. Flux and Helm set no owner reference on
+  what they apply.
 - **DSC-3** The Kustomization's `spec.sourceRef` must be a `GitRepository`
   (namespace defaulting to the Kustomization's). Anything else is reason
   `UnsupportedSource`.
@@ -72,12 +90,12 @@ How a Deployment is traced back to the Git repository that declares it.
 - **DSC-17** *Lines that share a place in the values.* A HelmRelease's
   values are searched by image (LOC-13), so containers that one HelmRelease
   renders into one namespace and that run the same image at the same tag
-  lead to the same place there, whichever Deployments they are in. One of
-  them *holds* the place: the first, taking Deployments by name and the
-  containers of one in the order its annotations select them. The others
-  *share* it. Only containers that get a policy count (ANN-4, ANN-5,
-  FLX-13); a Deployment the annotations are invalid for (ANN-6) holds and
-  shares nothing. A container that runs the same image at another tag does
+  lead to the same place there, whichever pod workloads they are in. One of
+  them *holds* the place: the first, taking pod workloads in the order of
+  DSC-19 and the containers of one in the order its annotations select
+  them. The others *share* it. Only containers that get a policy count
+  (ANN-4, ANN-5, FLX-13); a workload the annotations are invalid for
+  (ANN-6) holds and shares nothing. A container that runs the same image at another tag does
   not share: something else decides its tag, and CTL-4 says so.
 - **DSC-18** *Values that an overlay patches.* A repository may keep a
   HelmRelease in a base and set values for each cluster in a kustomize
@@ -93,7 +111,7 @@ How a Deployment is traced back to the Git repository that declares it.
   file, document and line it was written in,
   so the site is the line that decides: where a patch file sets the tag, the
   marker and a tag change go into the patch file, as LOC-7 has it for a
-  Deployment, and the base is not touched. A `repository` in the base and
+  manifest, and the base is not touched. A `repository` in the base and
   its `tag` in a patch are one place. Refused with `UnsupportedPatch`, each
   with what it is and why:
   - a JSON6902 patch addressed to the HelmRelease with an operation on
@@ -118,9 +136,9 @@ How a Deployment is traced back to the Git repository that declares it.
 
 ### Charts and FluxInstances
 
-A workload is usually a Deployment. Two other objects are workloads too:
-each has one version that Git pins, and that version is what flux-retro
-follows.
+A workload is usually a pod workload (DSC-19). Two other objects are
+workloads too: each has one version that Git pins, and that version is what
+flux-retro follows.
 
 - **DSC-10** An `OCIRepository` is a *chart* when a HelmRelease names it in
   `spec.chartRef` (from its own namespace or another), or when its
@@ -148,10 +166,11 @@ follows.
   version that is not one exact version (`2.x`, `2.6`) is a range as in
   DSC-11; no version is `VersionUnset`; a registry other than
   `ghcr.io/fluxcd` is `UnsupportedRegistry`, since flux-retro follows Flux's
-  public releases only. The Deployments its operator installed, which carry
-  `fluxcd.controlplane.io/name` and `fluxcd.controlplane.io/namespace`, are
+  public releases only. The pod workloads its operator installed, which
+  carry `fluxcd.controlplane.io/name` and `fluxcd.controlplane.io/namespace`
+  and are Deployments as Flux stands, are
   not workloads: their version is the FluxInstance's. Where the cluster does
-  not serve `FluxInstance`, there are none, and those Deployments are
+  not serve `FluxInstance`, there are none, and those objects are
   workloads like any other.
 - **DSC-13** For a chart, *in sync* (DSC-8) also requires that
   source-controller is done with the OCIRepository as it now stands:
@@ -199,10 +218,11 @@ All generated objects live in the workload's namespace, carry the label
 - **FLX-3** `spec.image` is the image name and `spec.interval` is
   `--scan-interval`.
 - **FLX-4** Registry credentials are inherited from the workload: the first
-  entry of `spec.template.spec.imagePullSecrets` becomes `spec.secretRef`;
-  otherwise an explicit `serviceAccountName` becomes `spec.serviceAccountName`.
-  When several workloads share the repository, the one whose name sorts first
-  decides.
+  entry of `imagePullSecrets` in its pod template (DSC-19) becomes
+  `spec.secretRef`; otherwise an explicit `serviceAccountName` becomes
+  `spec.serviceAccountName`. When several workloads share the repository,
+  the one whose name sorts first decides, and among those of one name the
+  first in the order of DSC-19.
 - **FLX-20** `spec.exclusionList` keeps Flux's default (`^.*\.sig$`) and
   adds the tags a registry uses for what is attached to an image or chart:
   `sha256-` and a full digest, with or without a suffix. They name
@@ -213,15 +233,27 @@ All generated objects live in the workload's namespace, carry the label
 ### ImagePolicy
 
 - **FLX-5** One `ImagePolicy` exists per selected container of a tracked
-  workload, named `<deployment>-<container>`, falling back to a truncated name
-  plus hash when that exceeds 253 characters.
+  workload, named `<deployment>-<container>` for a Deployment (other kinds:
+  FLX-22, FLX-18), falling back to a truncated name plus hash when that
+  exceeds 253 characters.
 - **FLX-6** It references the container's `ImageRepository` and carries the
   policy from the annotations: `semver.range`, `numerical.order`,
   `alphabetical.order`, and `filterTags` when a filter applies.
-- **FLX-7** It is owned by the Deployment (controller owner reference) so that
+- **FLX-7** It is owned by the workload (controller owner reference) so that
   it is garbage-collected with the workload even if flux-retro is gone.
+- **FLX-22** The policy of a StatefulSet's, DaemonSet's or CronJob's
+  container is named `<name>-<container>.statefulset`, `.daemonset` or
+  `.cronjob`, and its second policy (FLX-17) that name with `.newest`. A
+  container's name holds no dot, so no Deployment's policy and no policy of
+  FLX-18 has such a name. A name that exceeds 253 characters is truncated
+  with a hash as in FLX-5, before the suffix, which is kept. The policy's
+  workload annotation is `<Kind>/<name>`, and the policy is owned by the
+  object of its kind. In a sentence, such as a commit's subject, the
+  workload is `statefulset`, `daemonset` or `cronjob <namespace>/<name>`; a
+  Deployment stays `<namespace>/<name>`.
 - **FLX-17** A container whose policy is a semver range other than `*` gets
-  a second `ImagePolicy`, named `<deployment>-<container>.newest`: the same
+  a second `ImagePolicy`, named `<deployment>-<container>.newest` for a
+  Deployment (other kinds: FLX-22, FLX-18): the same
   repository, tag filter and owner, with the range `*`. It never gets a
   marker. It is there so that a version the range does not select can be
   shown (WEB-3): flux-retro asks no registry itself, Flux does, with whatever
@@ -259,28 +291,30 @@ All generated objects live in the workload's namespace, carry the label
 
 ### Workloads rendered by a HelmRelease
 
-- **FLX-16** What is generated for a Deployment that a HelmRelease renders is
-  the Deployment's, as for any other: it lives in the Deployment's namespace,
+- **FLX-16** What is generated for a pod workload that a HelmRelease renders
+  is the workload's, as for any other: it lives in the workload's namespace,
   is named after it, is owned by it (FLX-7) and takes registry credentials
   from its pod spec (FLX-4). The marker is written in the HelmRelease's
-  values (LOC-13) and names that policy, in the Deployment's namespace, in
+  values (LOC-13) and names that policy, in the workload's namespace, in
   the form the site calls for (FLX-12). A marker Flux has already acted on,
   so that Git is ahead of what the chart has rolled out, is left as it is.
 - **FLX-21** A container that shares its place in the values (DSC-17) gets
   no `ImagePolicy` of its own, neither that of FLX-5 nor that of FLX-17,
   and no marker. The marker on the line names the holder's policy, and the
-  one commit Flux's automation makes there upgrades every Deployment that
+  one commit Flux's automation makes there upgrades every pod workload that
   shares the line. Such a container is not reported as `ForeignMarker`: the
   controller reports `SharedLine` for it, which is not a refusal and is
   emitted as a `Normal` Event. The message names the holder, the image, the
   HelmRelease and the holder's policy with its expression. Among the
   workload's reasons in WEB-2 it carries `info`: the UI shows it in the
   detail and does not count it as a problem. In WEB-2 the container carries
-  `sharedWith`, the holder as `<deployment>/<container>`, and its policy,
+  `sharedWith`, the holder as `<deployment>/<container>` (for a holder of
+  another kind `statefulset`, `daemonset` or `cronjob <name>/<container>`),
+  and its policy,
   latest tag, candidates and status are the holder's; an untracked
   container carries it only where the holder has a policy (FLX-13). The row
   names the holder on the container's line. A change made through a
-  Deployment that shares (WEB-4, WEB-5, WEB-11) sets and removes the
+  workload that shares (WEB-4, WEB-5, WEB-11) sets and removes the
   holder's marker, never one of its own. An `ImagePolicy` made for such a
   container earlier is pruned (FLX-14).
 
@@ -291,8 +325,8 @@ All generated objects live in the workload's namespace, carry the label
   the name of DSC-10 or DSC-12; for a chart it takes the OCIRepository's
   `spec.secretRef`, or else its `spec.serviceAccountName`. The policies are
   named `<object name>.chart` and `<object name>.flux` (and `….newest`,
-  FLX-17), names no Deployment's policy can have since a container's name
-  holds no dot, and are owned by the OCIRepository or the FluxInstance. The
+  FLX-17), names no pod workload's policy can have (FLX-5, FLX-22) since a
+  container's name holds no dot, and are owned by the OCIRepository or the FluxInstance. The
   policy's workload annotation is `<Kind>/<name>`. The marker is the
   tag-only form of FLX-12. For what follows a range (DSC-11) the scanner
   and policy are still generated when the object is tracked or the scan
