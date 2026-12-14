@@ -132,8 +132,9 @@ work, nothing is managed, and it restarts by itself once they appear.
 ### Give Flux's Git credentials write access
 
 flux-retro has no Git credentials of its own. To commit, it uses the Secret
-that each `GitRepository` already names in `spec.secretRef`. Flux only reads,
-so that key or token is usually read-only, and it has to be allowed to push.
+that a `GitRepository` already names in `spec.secretRef`. Flux only reads,
+so the `GitRepository` it deploys from usually has a read-only key or token,
+or none at all, and something has to be allowed to push.
 
 - **A deploy key (SSH).** Give the existing key write access in your Git
   host's deploy key settings. On GitHub a key's access cannot be changed:
@@ -142,9 +143,61 @@ so that key or token is usually read-only, and it has to be allowed to push.
   Flux was bootstrapped from, `flux bootstrap … --read-write-key` does all of
   this.
 - **A token (HTTPS).** Replace it with one that may write to the repository.
-- **No `secretRef` at all** (a public repository read anonymously). Create a
-  Secret with a key or token that may write, and reference it from the
-  `GitRepository`.
+- **No `secretRef` at all** (a repository read anonymously, which is what
+  the Flux Operator's sync does for a public one). Either reference a Secret
+  with a key or token that may write from that `GitRepository`, or keep a
+  second `GitRepository` beside it for pushing, as below.
+
+#### A second GitRepository to push with
+
+A cluster often keeps the key that may write apart from the one Flux reads
+with: one `GitRepository` for the Kustomizations, without credentials, and
+another for image automation, with a deploy key. flux-retro follows that.
+When the `GitRepository` a workload is applied from has no `secretRef`, it
+looks in the same namespace for one that has, for the same repository and
+the same branch, and pushes with that one: its own commits, and the
+`ImageUpdateAutomation` it creates. The first by name is taken if there are
+several. Flux goes on reading as before, and nothing has to be annotated.
+
+```yaml
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: fleet-push
+  namespace: flux-system        # where the one Flux deploys from is
+spec:
+  interval: 1h
+  url: ssh://git@github.com/acme/fleet   # the same repository; the transport may differ
+  ref:
+    branch: main                # the same branch
+  secretRef:
+    name: fleet-push-auth       # a deploy key with write access
+```
+
+Setup names both: the `GitRepository` Flux deploys from, the one commits
+are pushed with, and its Secret. Nothing else is borrowed: not a
+`GitRepository` in another namespace, on another branch or for another
+repository, and none at all once the one Flux deploys from has a Secret of
+its own. A deploy key is good for the whole repository, so a key that
+pushes one branch could push another, but flux-retro only uses a key where
+a `GitRepository` says it is for that branch.
+
+#### A branch that refuses commits
+
+Write access is not the whole of it. A rule on the branch, such as a GitHub
+ruleset or branch protection that requires pull requests, turns a commit
+down after the key was accepted. The check on the Setup page cannot see
+such a rule, because it pushes nothing; the first commit finds it. That
+commit is refused with the Git host's own words, and Setup marks the entry
+"last commit refused" until one goes through.
+
+Image automation commits straight to the branch Flux deploys from: that is
+how an update goes out without anyone merging it. To automate workloads on
+a branch, remove the rule for that branch, or exempt the key that pushes
+from it (a GitHub ruleset can let deploy keys bypass it). Rules against
+deleting the branch and against force pushes can stay: flux-retro does
+neither. Pushing to a review branch in place of the deployed one is on the
+[roadmap](../Roadmap.md) and not in this release.
 
 The Secret is read in Flux's own format:
 
@@ -157,8 +210,52 @@ By default flux-retro may read Secrets only in `flux-system`. If a
 `GitRepository` and its Secret live in another namespace, list every such
 namespace in `gitSecretNamespaces`.
 
+Listing a namespace lets flux-retro read any Secret in it whose name it
+knows. Where other Secrets are kept beside the Git credentials, name the
+Secrets in `gitSecrets` and leave the namespace out of
+`gitSecretNamespaces`:
+
+```yaml
+gitSecretNamespaces: []
+gitSecrets:
+  - flux-system/fleet-push-auth
+```
+
+flux-retro can then read that Secret and nothing else in `flux-system`. The
+Secret to name is the one in `spec.secretRef` of the `GitRepository` that is
+pushed with; Setup shows it on each entry of its push step.
+
 The Setup page asks the Git server whether the credentials may push, without
-pushing anything.
+pushing anything. Its verdict is about a `GitRepository`'s credentials, not
+about a branch: two entries for one repository are two `GitRepository`
+objects with different Secrets.
+
+### What write access to that branch means
+
+A key that may push to a branch Flux deploys can do whatever Flux does with
+that branch. flux-retro writes annotations, markers and tags, but the key
+does not know that: whoever holds it, and anyone who may push to the branch,
+can commit any manifest there, and Flux applies it.
+
+A pull request would stand in between, and a branch that image automation
+commits to cannot require one. On such a branch the usual fence
+is `spec.serviceAccountName` on the Flux `Kustomization`: an account that may
+edit one namespace and nothing else. Know where that fence stops. Flux adds
+its own kinds to the `edit` role, so such an account may also create a
+`HelmRelease`, a Flux `Kustomization` or a Flux Operator `ResourceSet`, and
+one of those that names no service account is carried out by its controller
+with the controller's own account, which is normally cluster-admin. The fence
+holds plain manifests. It does not hold Flux objects.
+
+Flux's [multi-tenancy lockdown](https://fluxcd.io/flux/installation/configuration/multitenancy/)
+closes this: the controllers get a default service account
+(`cluster.multitenant` in a `FluxInstance`) and no longer act as themselves
+for an object that names none. It changes how every release on the cluster is
+applied, so it is a decision about the cluster, not about flux-retro. Without
+it, treat write access to such a branch as access to the cluster, and give it
+only to people who have that anyway. Setting `serviceAccountName` on each
+`HelmRelease` in the branch is worth doing, but nothing keeps a later commit
+from taking it out.
 
 ## A real installation
 
@@ -463,19 +560,109 @@ Private registries need nothing from flux-retro: Flux does the scanning, and
 the generated `ImageRepository` uses the workload's own image pull secret
 (the first one it lists).
 
+### How long a change takes
+
+"A few minutes" is the worst case. The detail of a workload shows how its
+last change went, under **Last change**: each step, how long it took, and
+the parts of a step where it has any. The row says which step is waited for
+while the change is on its way. These are the steps, and what decides how
+long each one is:
+
+| Step | Who does it | What it waits for |
+| --- | --- | --- |
+| Committed and pushed | flux-retro | The Git host, twice: once to bring its clone to the head of the branch, once to push. |
+| Flux fetched the commit | source-controller | flux-retro asks for the fetch as soon as it has pushed, so this does not wait for the `GitRepository`'s `interval`. A commit made any other way does, unless a webhook tells Flux. |
+| Flux applied it | kustomize-controller | The Kustomizations that apply from that `GitRepository` react to its new revision. One that has `dependsOn` is not started until what it depends on is Ready at that revision, and it tries again only after a pause (kustomize-controller's `--requeue-dependency`; 5 s on the cluster measured below), so a chain of layers costs a pause for each layer. The parts of the step are those Kustomizations. |
+| Flux scanned for versions | image-reflector-controller | A new `ImageRepository` is scanned at once. One that was there already was scanned before, and the step says so. |
+| The policy selected a version | image-reflector-controller | Nothing: it follows the scan. |
+| Flux's automation committed the version | image-automation-controller | A new `ImageUpdateAutomation` runs at once, and one that was there already ran within seconds of its policy selecting a new version when this was measured. If Git already has the version the policy selects, there is nothing to commit and the change ends here. |
+| Flux fetched that commit, and applied it | as above | flux-retro asks for this fetch too. The apply waits for the same chain. |
+| The version is running | helm-controller, Kubernetes | Pulling the chart, upgrading each release that installs it, pulling images and starting pods. |
+
+Measured on a single-node cluster whose workloads sit behind a chain of
+four Kustomizations, for a chart that was automated with one click:
+
+| Step | Took |
+| --- | --- |
+| Committed and pushed | 2 s |
+| Flux fetched the commit | 1 s |
+| Flux applied it | 15 s, 5 s for each layer after the first |
+| Flux scanned, and the policy selected | 2 s |
+| Flux's automation committed the version | 3 s |
+| Flux fetched that commit | 1 s |
+| Flux applied it | 16 s, the same chain |
+| The chart was pulled and the release upgraded | 2 s |
+| **In all** | **41 s** |
+
+Three quarters of that is the chain, twice. On the same cluster a change
+applied by a Kustomization that depends on nothing took 25 seconds from the
+click to an upgraded release, 15 of them the new pod pulling its image and
+taking over.
+
+A trail follows one commit of Flux's automation. When that commit makes
+another possible, as a new Flux Operator does for the Flux version it can
+install, the second is in History. flux-retro keeps a trail for an hour
+and in memory only, and stops watching a change that has not finished after
+ten minutes; the trail then says which step it was waiting for.
+
 ### What flux-retro can manage
 
-A workload can be changed when all of this is true:
+A row can be changed when all of this is true:
 
-- it is an `apps/v1` Deployment;
-- a Flux `Kustomization` applies it (Flux labels it with
-  `kustomize.toolkit.fluxcd.io/name` and `/namespace`);
-- that Kustomization's source is a `GitRepository` tracking a branch;
-- its image tag is written in a manifest, a kustomize overlay, a
-  strategic-merge patch file or an `images:` entry.
+- it is an `apps/v1` Deployment, an `OCIRepository` that holds a Helm chart,
+  or a Flux Operator `FluxInstance`;
+- a Flux `Kustomization` applies it, or the `HelmRelease` that renders it
+  (Flux labels what it applies with `kustomize.toolkit.fluxcd.io/name` and
+  `/namespace`);
+- that Kustomization's source is a `GitRepository` tracking a branch,
+  written as `ref.branch: main` or as `ref.name: refs/heads/main` (the form
+  the Flux Operator's sync writes);
+- its version is one line in Git: an image tag in a manifest, a kustomize
+  overlay, a strategic-merge patch file, an `images:` entry or the inline
+  values of a `HelmRelease`; `spec.ref.tag` of the `OCIRepository`; or
+  `spec.distribution.version` of the `FluxInstance`.
 
-Everything else is still listed, read-only, with the reason. Workloads that a
-`HelmRelease` renders are the common case: their tags live in chart values.
+Everything else is still listed, read-only, with the reason.
+
+A `HelmRelease` is one row, holding its chart and the images it renders, and
+it is upgraded one way. **Automate** on the row asks which:
+
+- **The chart version**, recommended. Flux follows new versions of the chart
+  and upgrades the release to each. A chart version brings the image it was
+  released with. If the values of the HelmRelease set an image's tag, that
+  tag outranks the chart's own for as long as it is there. Choosing the
+  chart therefore offers, ticked, to take it out in the same commit; the
+  image's own policy and scanning end with it. The review cannot say which
+  image version the chart brings, because flux-retro does not read charts.
+  A tag written as part of one `image: name:tag` string, or set by a digest
+  or a variable, has to be taken out by hand, and the choice says so.
+- **The image tag.** Flux follows new tags of the image and writes each into
+  the values of the HelmRelease, and the chart stays where Git pins it. This
+  fits a chart that cannot be followed (a `HelmRepository`, say), or an
+  image released more often than its chart.
+
+Once the chart is automated, or follows a range, the image tags of its
+releases come with the chart: flux-retro does not offer to automate them and
+refuses the request. Automating a chart ends the image tag automation of the
+releases that install it, in the same commit. Annotations you write in Git
+yourself are still carried out as they stand, so both ways can be on if you
+put them there; the row then shows both and offers to stop the image tag.
+A chart that is automated with a tag still in the values offers **Let the
+chart decide the image** in the detail, which removes it.
+
+A line that follows a range (`ref.semver`, or `version: "2.x"` in a
+`FluxInstance`) is listed as following it. Flux upgrades it without a commit,
+and flux-retro does not change it. Flux's
+[OCIRepository reference](https://fluxcd.io/flux/components/source/ocirepositories/)
+and the Flux Operator's
+[FluxInstance reference](https://fluxoperator.dev/docs/crd/fluxinstance/)
+describe the ranges.
+
+The Flux row never offers a Flux version that the running Flux Operator does
+not install. Upgrade the operator first, or automate the row, which sets up
+both. The operator's own
+[installation guide](https://fluxoperator.dev/docs/guides/install/) covers
+keeping the operator in Git.
 The README lists [when it will not write](../README.md#when-it-will-not-write)
 and the [limitations](../README.md#limitations).
 
@@ -498,7 +685,8 @@ Set these with `--set`, in a values file, or under `values:` in a HelmRelease.
 | `service.type`, `service.port` | `ClusterIP`, `80` | The Service in front of the web listener. |
 | `watchNamespaces` | all | Manage only these namespaces. |
 | `excludeNamespaces` | `kube-system`, `kube-public`, `kube-node-lease` | Never manage these. |
-| `gitSecretNamespaces` | `flux-system` | Where flux-retro may read Git credentials. |
+| `gitSecretNamespaces` | `flux-system` | Namespaces where flux-retro may read Git credentials: any Secret in them. |
+| `gitSecrets` | none | Single Secrets flux-retro may read, as `<namespace>/<name>`, in place of their whole namespace. |
 | `scanMode` | `annotated` | `all` also scans workloads nobody annotated, so the dashboard shows updates for everything. Mind registry rate limits. |
 | `scanInterval`, `automationInterval` | `5m`, `5m` | How often Flux scans registries and looks for tags to commit. |
 | `annotationPrefix` | `image-automation.fluxcd.io` | The prefix of the annotations. Use a domain you own if you prefer. |
@@ -585,13 +773,19 @@ Deployment (`kubectl describe deploy <name>`).
 | Signed in, but with no groups | The token has no `groups` claim. Ask for the scope your provider needs for it, set `oidc.groupsClaim`, or bind roles to users instead. |
 | Everyone is signed out when the pod restarts | There is no fixed session key. Set `session.key`, or add `session-key` to your Secret. |
 | The `HTTPRoute` exists but the name does not answer | The Gateway did not accept it. `kubectl describe httproute flux-retro` says why; most often the listener's `allowedRoutes` does not include flux-retro's namespace, or `sectionName` names a listener that does not exist. |
-| Setup stays on the Git step and says no Deployment can be changed | Every workload it sees comes from a HelmRelease, or is not applied by Flux. flux-retro manages Deployments kept as plain manifests that a Flux Kustomization applies. See [what it can manage](#what-flux-retro-can-manage). |
+| Setup stays on the Git step and says no Deployment can be changed | Nothing it sees is applied by Flux from a Git branch, directly or through a HelmRelease. See [what it can manage](#what-flux-retro-can-manage). |
 | Deploy only shows a banner about setup | The image controllers are missing, so nothing is managed yet. See [Add Flux's image controllers](#add-fluxs-image-controllers). |
 | A workload says it is not applied by a Flux Kustomization | It was created by hand or by another tool, so there is no Git file to edit. |
-| A workload says it comes from a HelmRelease | Its tag lives in chart values, which flux-retro does not edit. |
-| Setup says the repository cannot be pushed to | The key or token is read-only. See [Git write access](#give-fluxs-git-credentials-write-access). |
+| A workload shows `ValuesImageNotFound` | The tag comes from the chart's default or from `valuesFrom`. Write the image's `repository` and the running `tag` into `spec.values` of the HelmRelease. |
+| A workload says its GitRepository tracks something that is not a branch | Its `spec.ref` resolves to a tag, a semver range, a commit, or a name outside `refs/heads/`. There is no branch to commit to. |
+| Automating an image tag is refused with `ChartAutomated` | The HelmRelease's chart is automated or follows a range, and a release is upgraded one way. Stop automating the chart first if the image tag is the one you want. |
+| A workload says it is rendered by a Helm release that is not a HelmRelease | It was installed with `helm install`. There is no object in Git whose line could change. |
+| A Flux version is shown as needing a newer operator | The Flux Operator that runs does not install that version. Upgrade the operator's chart first. |
+| Setup says the repository cannot be pushed to | "Read-only key": the key or token may not write. "No credentials": the `GitRepository` Flux deploys from has no Secret, and none beside it has one for that repository and branch. See [Git write access](#give-fluxs-git-credentials-write-access). |
+| A change is refused with `PushRefused`, or Setup says "last commit refused" | The credentials are fine and a rule on the branch turned the commit down, usually one that requires pull requests. See [A branch that refuses commits](#a-branch-that-refuses-commits). |
+| Setup shows one repository twice, with different verdicts | Two `GitRepository` objects follow it with different Secrets. Each entry says which one, and which Secret. |
 | An SSH repository fails with a message about `known_hosts` | The Secret needs a `known_hosts` entry for the Git host. `flux create secret git` writes one. |
-| Git fails for a `GitRepository` outside `flux-system` | Its Secret is in a namespace that is not in `gitSecretNamespaces`, so flux-retro may not read it. |
+| Git fails for a `GitRepository` outside `flux-system`, or Setup says "secret not readable" | Its Secret is not in `gitSecrets`, and its namespace is not in `gitSecretNamespaces`, so flux-retro may not read it. Setup shows the value to add for either. Naming the Secret lets flux-retro read that one; listing the namespace lets it read any Secret there whose name it knows. |
 | A workload shows `ImageMismatch` | The image in the cluster is not the image in Git, so someone changed it by hand or Flux has not caught up. flux-retro waits rather than guess. |
 | An `ImageUpdateAutomation` is not ready, with a message about cross-namespace references | Flux runs with `--no-cross-namespace-refs`. flux-retro's automation refers to the `GitRepository` from the workload's namespace, which that setting forbids. |
-| A change stays pending | Flux has not applied the commit yet. It is applied at the Kustomization's next sync; `flux reconcile kustomization <name> --with-source` does it now. |
+| A change stays pending | Flux has not applied the commit yet. A Kustomization applies a commit as soon as its `GitRepository` has fetched it, and flux-retro asks for that fetch after each commit, so this is normally seconds. If it lasts, the source cannot fetch or the Kustomization cannot apply: `flux get sources git` and `flux get kustomizations` say which. |

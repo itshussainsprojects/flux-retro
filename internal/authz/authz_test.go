@@ -57,6 +57,55 @@ func TestRBAC(t *testing.T) {
 			t.Errorf("attributes = %+v", ra)
 		}
 	})
+	t.Run("AUTHZ-5 writing a chart's workload asks to patch its HelmRelease", func(t *testing.T) {
+		rec := &recorder{allowed: true}
+		a := &RBAC{Review: rec.review}
+		if !a.CanWriteRelease(ctx, jane, "releases", "podinfo") {
+			t.Fatal("denied")
+		}
+		ra := rec.specs[0].ResourceAttributes
+		if ra.Verb != "patch" || ra.Group != "helm.toolkit.fluxcd.io" || ra.Resource != "helmreleases" ||
+			ra.Namespace != "releases" || ra.Name != "podinfo" {
+			t.Errorf("attributes = %+v", ra)
+		}
+		// Not answered from what was decided for a Deployment of that name.
+		rec.allowed = false
+		if a.CanWrite(ctx, jane, "releases", "podinfo") {
+			t.Fatal("the Deployment was allowed from the HelmRelease's answer")
+		}
+		if !AllowAll.CanWriteRelease(AllowAll{}, ctx, jane, "x", "y") {
+			t.Fatal("AllowAll denied")
+		}
+	})
+	t.Run("AUTHZ-6 writing a chart or a FluxInstance asks to patch that object", func(t *testing.T) {
+		rec := &recorder{allowed: true}
+		a := &RBAC{Review: rec.review}
+		if !a.CanWriteKind(ctx, jane, "OCIRepository", "apps", "podinfo") || !a.CanWriteKind(ctx, jane, "FluxInstance", "flux-system", "flux") {
+			t.Fatal("denied")
+		}
+		ra := rec.specs[0].ResourceAttributes
+		if ra.Verb != "patch" || ra.Group != "source.toolkit.fluxcd.io" || ra.Resource != "ocirepositories" || ra.Namespace != "apps" || ra.Name != "podinfo" {
+			t.Errorf("attributes = %+v", ra)
+		}
+		ra = rec.specs[1].ResourceAttributes
+		if ra.Verb != "patch" || ra.Group != "fluxcd.controlplane.io" || ra.Resource != "fluxinstances" || ra.Namespace != "flux-system" || ra.Name != "flux" {
+			t.Errorf("attributes = %+v", ra)
+		}
+		// Not answered from what was decided for a Deployment of that name.
+		rec.allowed = false
+		if a.CanWrite(ctx, jane, "apps", "podinfo") {
+			t.Fatal("the Deployment was allowed from the OCIRepository's answer")
+		}
+		// A kind flux-retro does not know is refused without asking.
+		rec.allowed = true
+		asked := len(rec.specs)
+		if a.CanWriteKind(ctx, jane, "Secret", "apps", "podinfo") || len(rec.specs) != asked {
+			t.Fatal("an unknown kind was asked about or allowed")
+		}
+		if !(AllowAll{}).CanWriteKind(ctx, jane, "FluxInstance", "x", "y") || (AllowAll{}).CanWriteKind(ctx, jane, "Secret", "x", "y") {
+			t.Fatal("AllowAll: a workload kind denied, or an unknown kind allowed")
+		}
+	})
 	t.Run("AUTHZ-3 decisions are cached for 30 seconds, per user and question", func(t *testing.T) {
 		now := time.Now()
 		rec := &recorder{allowed: true}

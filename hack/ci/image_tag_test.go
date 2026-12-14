@@ -233,6 +233,7 @@ func uses(action string) func(step) bool {
 const (
 	workflowFile   = "../../.github/workflows/ci.yaml"
 	notPullRequest = "github.event_name != 'pull_request'"
+	notTag         = "github.ref_type != 'tag'"
 )
 
 func workflow(t *testing.T) (text string, jobs map[string]job) {
@@ -345,8 +346,12 @@ func TestWorkflowBuildsPullRequests(t *testing.T) {
 	}
 
 	// Layers.
-	if !strings.HasPrefix(build.With["cache-from"], "type=gha") || !strings.HasPrefix(build.With["cache-to"], "type=gha,mode=max") {
+	if !strings.HasPrefix(build.With["cache-from"], "type=gha") || !strings.Contains(build.With["cache-to"], "'type=gha,mode=max") {
 		t.Errorf("layer cache: from %q, to %q", build.With["cache-from"], build.With["cache-to"])
+	}
+	// No other run can read what a tag saves, so a tag saves nothing.
+	if !strings.HasPrefix(build.With["cache-to"], "${{ "+notTag+" && ") || !strings.HasSuffix(build.With["cache-to"], " || '' }}") {
+		t.Errorf("a tag would save layers: cache-to = %q", build.With["cache-to"])
 	}
 	// The Dockerfile's cache mounts: restored before they are put into the
 	// builder, and that before anything is built.
@@ -361,6 +366,22 @@ func TestWorkflowBuildsPullRequests(t *testing.T) {
 	if !strings.Contains(image.Steps[saved].With["key"], "hashFiles('go.sum'") {
 		t.Errorf("Go cache key %q does not follow go.sum", image.Steps[saved].With["key"])
 	}
+	// A new go.sum starts from the closest cache, and a tag reads the same
+	// caches through a step that does not save.
+	if image.Steps[saved].If != notTag || !strings.HasPrefix(image.Steps[saved].With["key"], strings.TrimSpace(image.Steps[saved].With["restore-keys"])) {
+		t.Errorf("image Go cache: if %q, key %q, restore-keys %q", image.Steps[saved].If, image.Steps[saved].With["key"], image.Steps[saved].With["restore-keys"])
+	}
+	read := image.Steps[image.find(t, "reads the Go caches for a tag", func(s step) bool {
+		return uses("actions/cache/restore")(s) && s.If == "github.ref_type == 'tag'"
+	})]
+	for _, k := range []string{"path", "key", "restore-keys"} {
+		if read.With[k] != image.Steps[saved].With[k] {
+			t.Errorf("a tag reads another cache: %s = %q, want %q", k, read.With[k], image.Steps[saved].With[k])
+		}
+	}
+	if skip := image.Steps[dance].With["skip-extraction"]; !strings.Contains(skip, "github.ref_type == 'tag' ||") {
+		t.Errorf("a tag takes the caches back out of the builder for nothing: skip-extraction = %q", skip)
+	}
 	dockerfile, err := os.ReadFile("../../Dockerfile")
 	if err != nil {
 		t.Fatal(err)
@@ -370,8 +391,34 @@ func TestWorkflowBuildsPullRequests(t *testing.T) {
 			t.Errorf("the Dockerfile has no cache mount at %s for CI to keep", mount)
 		}
 	}
-	// Go's caches for the checks.
-	jobs["check"].find(t, "sets up Go and its caches", uses("actions/setup-go"))
+	// Go's caches for the checks: read before them, with a fallback, and
+	// saved after them by every run but a tag's.
+	check := jobs["check"]
+	setup := check.Steps[check.find(t, "sets up Go", uses("actions/setup-go"))]
+	if setup.With["cache"] != "false" {
+		t.Errorf("setup-go keeps a cache of its own, which a tag would save: cache = %q", setup.With["cache"])
+	}
+	restored := check.find(t, "reads the Go caches", uses("actions/cache/restore"))
+	checked := check.find(t, "runs the checks", func(s step) bool { return s.Run == "make check" })
+	kept := check.find(t, "saves the Go caches", uses("actions/cache/save"))
+	if !(restored < checked && checked < kept) {
+		t.Errorf("steps out of order: read %d, check %d, save %d", restored, checked, kept)
+	}
+	r, k := check.Steps[restored], check.Steps[kept]
+	if !strings.Contains(r.With["key"], "hashFiles('go.sum')") || r.With["restore-keys"] == "" {
+		t.Errorf("check Go cache: key %q, restore-keys %q", r.With["key"], r.With["restore-keys"])
+	}
+	for _, prefix := range strings.Split(strings.TrimSpace(r.With["restore-keys"]), "\n") {
+		if !strings.HasPrefix(r.With["key"], prefix) {
+			t.Errorf("fallback %q is not the start of the key %q", prefix, r.With["key"])
+		}
+	}
+	if k.With["path"] != r.With["path"] || k.With["key"] != "${{ steps."+r.ID+".outputs.cache-primary-key }}" {
+		t.Errorf("what is saved is not what was read: path %q, key %q", k.With["path"], k.With["key"])
+	}
+	if !strings.Contains(k.If, notTag) || !strings.Contains(k.If, "steps."+r.ID+".outputs.cache-hit != 'true'") {
+		t.Errorf("the Go caches are saved if %q", k.If)
+	}
 }
 
 // Spec: DEP-8, DEP-11 — a script that refuses must stop the job. Inside

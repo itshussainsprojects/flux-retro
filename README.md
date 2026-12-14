@@ -55,6 +55,42 @@ over the cluster.
    line that decides the image tag, then creates an `ImageUpdateAutomation`.
 5. Removing the annotation removes all of it again, including the marker.
 
+The same steps work wherever one line in Git decides a version:
+
+| What | The line | Annotations go on |
+| --- | --- | --- |
+| A Deployment kept as a manifest | `image:` | the Deployment |
+| A Deployment that a `HelmRelease` renders | the image's `tag:` in `spec.values` | the HelmRelease |
+| A Helm chart from an `OCIRepository` | `spec.ref.tag` | the OCIRepository |
+| Flux itself, under the [Flux Operator](https://fluxoperator.dev) | `spec.distribution.version` of the `FluxInstance` | the FluxInstance |
+
+A line that already follows a range (`ref.semver: "2.x"` on an
+`OCIRepository`, `version: "2.x"` in a `FluxInstance`) is automated too, by
+Flux alone, with no commit and none of the objects above. It is one line to
+write and the easy way in. flux-retro shows such a line as following its
+range and leaves it be. The commits are for when Git should say what ran
+when.
+
+Flux is upgraded in two places: the Flux Operator's chart, and the Flux
+version in the `FluxInstance`, which can go no further than the operator
+that runs installs. Automating the Flux row sets up both in one commit and
+holds the Flux version to what the operator has. Where one of the two is
+not in Git, the row says so and shows what to add.
+
+A `HelmRelease` has two of these lines, its chart's version and an image tag
+in its values, and is upgraded by one of them. The chart is the one to
+choose: a chart version brings the image it was released with, so one line
+moves the whole release. The image tag is for a chart that cannot be
+followed, or an image released more often than its chart. Once the chart is
+automated or follows a range, flux-retro does not turn image tag automation
+on for that release, and automating the chart ends it in the same commit.
+
+A tag in the release's values outranks the chart's own image, so choosing
+the chart also offers, ticked, to take that tag out of the values in the
+same commit. The image then comes with the chart, and its own policy and
+scanning end with the tag. flux-retro does not read charts, so the review
+says the image will come from the chart and cannot say which version.
+
 Every change a person asks for in the UI is a Git commit, authored by that
 person, never a patch to the cluster. That is the difference between this and a
 dashboard that edits live objects, which Flux would revert on its next sync.
@@ -171,9 +207,10 @@ down.
 Three views: **Deploy**, **History** and **Setup**.
 
 **Deploy** is one table of every Deployment you may see, one row per
-container: image, current tag, the latest tag its policy selects, the policy,
-whether it is locked, whether it is automated, and an **Update** button when
-there is something newer. The tiles above it count workloads, automated,
+container, with a row for each HelmRelease and one for Flux: image, current
+tag, the latest tag its policy selects, the policy, whether it is locked,
+whether it is automated, and an **Update** button when there is something
+newer. A HelmRelease's row holds its chart and the images it renders. The tiles above it count workloads, automated,
 locked, updates available, problems and untracked, and filter the table when
 clicked.
 
@@ -184,13 +221,23 @@ clicked.
   **Lock** / **Unlock** (with a reason), **Policy…**, **Track only** /
   **Untrack**, the tags Flux knows about with a **Release** button each, a box
   for any other tag, and the workload's own history.
+- A HelmRelease has one **Automate**, which asks which way: its chart's
+  version, recommended and chosen already, or the image tag in its values.
+  The detail shows the way in use and offers the move to the chart. Either
+  place offers to take a tag that pins the image out of the values.
 - Every change is shown before it is made. The dialog names the repository,
   branch and author, then shows the dry run: the exact lines the commit will
   add and remove. Nothing is pushed until you confirm that.
-- A change shows as pending, with its commit SHA, until Flux has applied it.
+- A change on its way says which step it is waiting for, and for how long:
+  Flux fetching the commit, applying it, scanning, its automation committing
+  the version, the version running. The workload's detail keeps the last
+  change with the time each step took, down to each Kustomization the
+  commit waited for. [How long a change takes](docs/install.md#how-long-a-change-takes)
+  says what decides each.
 - A control that cannot work is disabled and says why: the workload is not
-  applied by a Flux Kustomization, it comes from a HelmRelease, it is locked,
-  or you may not patch it.
+  applied by a Flux Kustomization, its image is not named in the
+  HelmRelease's values, it comes with a chart that is automated, it already
+  follows a range, it is locked, or you may not patch it.
 
 **History** is the Git log, read back: who released, automated, locked or
 untracked what, which tags changed, and whether Flux has applied the commit
@@ -210,10 +257,15 @@ that is not true, refreshing by itself:
    `kubectl patch` of the `FluxInstance` for the Flux Operator, the
    `flux bootstrap` command with `--components-extra` for a bootstrapped
    cluster, or `flux install`.
-3. **Flux's Git credentials can push.** Flux only needs to read, so a
-   read-only deploy key is the usual state. The check asks the Git server
-   without pushing anything; when the key is read-only, the page shows the
-   public key and where to register it with write access.
+3. **Flux's Git credentials can push.** Flux only needs to read, so the
+   `GitRepository` it deploys from often has a read-only deploy key, or no
+   credentials at all. The check asks the Git server without pushing
+   anything, and says whose credentials it tried. When the key is
+   read-only, the page shows the public key and where to register it with
+   write access. When there are no credentials, flux-retro pushes with a
+   `GitRepository` beside it that has some for the same repository and
+   branch, the way image automation is usually set up, or shows the one to
+   add.
 4. **A workload is tracked.**
 
 Until step 2 is done flux-retro runs in setup mode: the page and the API work,
@@ -243,15 +295,16 @@ HTTPS.
 
 ## What flux-retro may do
 
-- Read Deployments, Kustomizations and GitRepositories cluster-wide, and
-  `FluxInstance` objects, to tailor the setup guide.
+- Read Deployments, Kustomizations, GitRepositories, HelmReleases,
+  OCIRepositories and `FluxInstance` objects cluster-wide, and list Events,
+  where the Flux Operator says which Flux versions it installs.
 - Manage `ImageRepository`, `ImagePolicy` and `ImageUpdateAutomation` objects.
 - Read Secrets (`get` only) in the namespaces listed in `gitSecretNamespaces`
-  (default `flux-system`): the Git credentials the `GitRepository` already
-  uses. It has no cluster-wide Secret access and no Git credentials of its own.
+  (default `flux-system`), or only the Secrets named in `gitSecrets`: the
+  Git credentials the `GitRepository` already uses. It has no cluster-wide Secret access and no Git credentials of its own.
 - Create SubjectAccessReviews, to ask Kubernetes about the signed-in user.
 
-It does not write Deployments. The pod runs as non-root with a read-only root
+It does not write Deployments, HelmReleases or any other workload. The pod runs as non-root with a read-only root
 filesystem; clones live in an `emptyDir`.
 
 ## When it will not write
@@ -275,14 +328,48 @@ that would alter anything but the intended scalar is abandoned.
 ## Limitations
 
 The [roadmap](Roadmap.md) says which of these are planned, and for which
-release: HelmReleases in 0.1.0, sign-in with Pocket ID in 0.2.0.
+release: tracking many workloads at once, and the limits marked so below,
+in 0.1.1; sign-in with Pocket ID in 0.2.0; the other kinds of workload in
+0.3.0.
 
 - `apps/v1` Deployments only. StatefulSets, DaemonSets and CronJobs are not
   handled yet.
-- Workloads rendered by a `HelmRelease` are shown but cannot be changed: their
-  tags live in chart values.
-- `GitRepository` sources tracking a branch only. No OCI sources, no pull
-  requests: commits go straight to the tracked branch.
+- For a `HelmRelease`, the image must be named in its inline `spec.values`,
+  with a repository and a tag. A tag from `valuesFrom` or from the chart's
+  default is shown and not changed.
+- Chart versions from an `OCIRepository` only. A `HelmRepository` or
+  `HelmChart` version is not followed.
+- A HelmRelease whose values are set by an overlay patch is refused. While
+  a release's upgrade has failed, its marker is neither added nor removed,
+  so automating it waits until it is fixed; a tag set by hand is still
+  committed. Two Deployments of one release that run the same image share
+  one line of values: both are updated, and the second reads as if another
+  policy had it. An image the values name in a shape flux-retro does not
+  read shows as decided by the chart. (0.1.1)
+- A row applied from a GitRepository whose key cannot push still offers its
+  buttons, and fails at the commit. Setup says which GitRepositories those
+  are. (0.1.1)
+- Flagger: a change reads as live when the HelmRelease has upgraded, which
+  is before Flagger has promoted it. The `-primary` Deployment is a row of
+  its own that cannot be changed.
+- Renovate is not seen. Where a Renovate rule and Flux's automation follow
+  the same line, Flux commits first and Renovate's pull request goes stale.
+  Choose one for each line.
+- The steps of a change follow one commit of Flux's automation. An update
+  of another workload that lands in the same minute can be counted to the
+  wrong row.
+- Flux itself only under the Flux Operator, and only the distribution from
+  `ghcr.io/fluxcd`. A bootstrapped Flux is not upgraded.
+- Public images and charts, or ones the workload's own pull secret opens.
+  No workload identity.
+- `GitRepository` sources tracking a branch only, written as `ref.branch`
+  or as `ref.name: refs/heads/…`. No pull requests: commits
+  go straight to the tracked branch, which is how image automation gets an
+  update out. A branch whose rules require pull requests refuses them, and
+  flux-retro says so with the Git host's words and asks for the rule to be
+  removed. Pushing to a review branch is on the [roadmap](Roadmap.md).
+- It edits lines that exist. Where the Flux row suggests manifests to add,
+  it shows them and does not commit them.
 - Git over HTTPS (basic or bearer) and SSH. No commit signing, no GitHub App or
   cloud-provider authentication.
 - Generated `ImageUpdateAutomation` objects reference the `GitRepository`
@@ -302,7 +389,7 @@ release: HelmReleases in 0.1.0, sign-in with Pocket ID in 0.2.0.
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 150 numbered requirements, each cited by at least one test.
+of truth: 199 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests

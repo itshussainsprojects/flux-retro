@@ -53,6 +53,15 @@ model of its own.
   in its namespace.
 - **AUTHZ-2** A user may change a workload (automation, tracking, tag) when
   they may `patch` that `deployments.apps` object. Otherwise `403`.
+- **AUTHZ-5** A workload rendered by a HelmRelease (DSC-2) is changed by
+  changing the HelmRelease, so the user must also be allowed to `patch` that
+  `helmreleases.helm.toolkit.fluxcd.io` object. Otherwise `403`, and the
+  workload is listed as one they cannot write.
+- **AUTHZ-6** A chart is changed by whoever may `patch` its
+  `ocirepositories.source.toolkit.fluxcd.io` object, a FluxInstance by
+  whoever may `patch` its `fluxinstances.fluxcd.controlplane.io` object.
+  Permission on a Deployment of the same name counts for nothing, and a
+  kind that is not a workload's is refused without asking.
 - **AUTHZ-3** Decisions are cached per user for at most 30 seconds.
 - **AUTHZ-4** A failed review (API error) denies.
 
@@ -63,9 +72,10 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
 - **WEB-1** `GET /api/v1/me` returns the user's name, email, groups, CSRF
   token, whether auth is disabled, and the mode: `oidc`, `lan` (AUTH-10) or
   `none` (AUTH-9).
-- **WEB-2** `GET /api/v1/workloads` returns every visible Deployment in the
+- **WEB-2** `GET /api/v1/workloads` returns every visible workload (WEB-17) in the
   watched namespaces with: namespace, name, source (managed, Kustomization,
-  GitRepository, URL, branch, path, writable, reason), tracked, automated,
+  GitRepository, the HelmRelease when a chart renders it, URL, branch, path,
+  writable, reason), tracked, automated,
   locked (with who and why), in-sync, whether the user can write, the
   controller's reasons, a pending change if any, and per container: name,
   image, tag, digest, selected, policy, latest tag, candidate tags, status
@@ -75,7 +85,14 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   message), `up-to-date`, `update-available`, or `automated` (automated and
   not locked). The latest tag
   is the policy's `status.latestRef.tag`; candidates are that tag plus the
-  repository's `status.lastScanResult.latestTags`, de-duplicated.
+  repository's `status.lastScanResult.latestTags`, de-duplicated and without
+  tags that are attached to an image and are not versions (FLX-20). `newest`
+  is the tag of the container's second policy (FLX-17) when that is a later
+  version than the latest tag, or when the policy selects nothing; it is
+  then the first candidate. `needsCredentials` is set on an `error` whose
+  cause is the registry refusing to list tags: the repository's reason is
+  `AuthenticationFailed`, or its message says unauthorized, denied or
+  forbidden.
 - **WEB-4** `PUT /api/v1/workloads/{namespace}/{name}/automation` with
   `{"automated": bool, "policy": string?}` performs *set automation* (GIT-10)
   authored by the user and answers `202` with the commit SHA.
@@ -110,6 +127,98 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   is validated as in WEB-6 and WEB-7 first; if any is refused the whole
   request is refused and nothing is committed. It answers `202` with the
   commits.
+- **WEB-16** The plan of WEB-12 also says what the change will set running,
+  as `rollout`: one entry for each container, with `workload`, `container`,
+  `image`, `from` (the tag running now), `to` (the tag that will run) and
+  `by`. A tag change gives `by: "commit"` and the tag asked for. A change
+  that leaves a container marked (automate, unlock an automated workload, a
+  new policy for an automated one) gives `by: "automation"`, `policy` (the
+  expression Flux will select with) and as `to` the version Flux will write
+  without asking again: the latest of an `ImagePolicy` the container already
+  has that selects with that same policy, its own or the one of FLX-17.
+  Where no such policy has reported a version since it last changed, `to` is
+  absent; flux-retro asks no registry. `older: true` marks a `to` that is an
+  earlier version than `from`. A change that sets nothing running (track
+  only, stop automating, lock, untrack) has an empty `rollout`.
+- **WEB-17** A workload in WEB-2 has a `kind`: `Deployment`,
+  `OCIRepository` (a chart) or `FluxInstance`. A chart or FluxInstance has
+  one entry in `containers`, its version line (ANN-19), with the name being
+  scanned as `image` and the version as `tag`; `follows` is the range it
+  follows by itself (DSC-11), in which case `tag` is the version in use; a
+  chart lists the HelmReleases that install it in `usedBy`; and one with no
+  version to change (DSC-11) is reported as not writable, with the reason.
+  Every write endpoint takes `?kind=` to name a workload that is not a
+  Deployment, and an update in WEB-13 takes `kind`; anything else there is
+  `400`. A workload that follows a range is refused with `409` and
+  `FollowsRange`. A change that is waiting (WEB-9), the history (WEB-14,
+  whose entries name the kind) and the commit lines tell a chart from a
+  Deployment of the same name. Versions of a FluxInstance are spelled as
+  Git spells its version: with a leading `v` or without.
+- **WEB-18** A FluxInstance carries `flux`: the version `running`; the `cap`
+  of FLX-19; the `components` that are not rows (DSC-12); whether it is
+  `inGit`; the `operator` (DSC-14) with its version, its HelmRelease,
+  whether that is in Git, and its chart's row; and `install`, which is
+  - `paired` when the FluxInstance and the OCIRepository of the operator's
+    chart are both in Git;
+  - `chart-not-followed` when both are in Git and the HelmRelease does not
+    take its chart from an OCIRepository;
+  - `operator-not-in-git`, `instance-not-in-git` or `neither-in-git` when
+    one or both were set up by hand, with `suggest`: the manifests that
+    would bring into Git what is missing (an OCIRepository pinned at the
+    operator's running version and a HelmRelease for it; the FluxInstance
+    as asked for, without what the cluster added) and `path`, the directory
+    of the Kustomization that applies the FluxInstance. flux-retro shows
+    them and adds no file to a repository;
+  - `operator-not-found` when no operator Deployment is found.
+- **WEB-19** A Deployment that a HelmRelease renders names that release's
+  chart in `chart`, where the chart is an OCIRepository (DSC-10): its
+  namespace and name, whether it is `automated`, and the range it
+  `follows`, if any. Each of its containers says how the HelmRelease's
+  values, as the cluster holds them, decide its tag: `pin` is `"tag"` when
+  they hold it in a `tag` of its own beside the `repository`, and `"image"`
+  when it is part of one `image: name:tag` string (LOC-13). With neither,
+  `chartDefault` is set: the values set no tag for the image, so the tag
+  is the chart's own and moves with the chart.
+- **WEB-20** A HelmRelease is upgraded one way: through its chart, or
+  through an image tag in its values, not both from here. Turning
+  automation on for a Deployment a HelmRelease renders is refused with
+  `409` and `ChartAutomated` when the release's chart is automated or
+  follows a range. Stopping automation, tracking, locking and setting a
+  tag are not refused: what is already there can be changed and taken
+  away. Annotations written in Git by hand are still carried out as they
+  stand (ANN-18, ANN-19).
+- **WEB-21** Automating a chart ends the image tag automation of the
+  HelmReleases that install it, in the same commit: for each such release
+  whose image tags are automated, the commit turns its automation
+  annotation to `"false"` and removes its markers, and the subject says
+  so. A release declared in another repository or branch, or one the user
+  may not change, is left as it is, and the plan's `notes` say that its
+  image tag is still automated and where to stop it.
+- **WEB-22** `PUT …/automation?kind=OCIRepository` with
+  `{"automated": true, "unpin": true}` also hands the images of the
+  HelmReleases that install the chart over to it: for every container of a
+  Deployment such a release renders whose `pin` is `"tag"` (WEB-19), the
+  same commit removes that tag from the values (GIT-18), and the subject
+  says that the chart now decides the image. It does so whether or not the
+  chart was automated before, so a pin left behind can be removed later.
+  Where that leaves the values of a release setting no tag at all, the
+  commit also removes flux-retro's annotations from that HelmRelease, as
+  untracking does: its policy had those tags to follow and nothing else,
+  so the scanning for it ends too.
+  `unpin` with anything but automating a chart is `400`. A release that is
+  locked, declared in another repository or branch, or not the user's to
+  change, and an image whose `pin` is `"image"`, keep their tag, and the
+  plan's `notes` say which and why. In the plan's `rollout` (WEB-16) each
+  container handed over is an entry with `by: "chart"`, the tag running
+  now as `from`, and no `to`: the chart decides it, and flux-retro does
+  not read charts.
+
+  Automating a FluxInstance also automates the operator's chart, as a
+  second workload of the same commit, when that chart can be changed by the
+  user, is not automated already and is declared in the same repository and
+  branch. Otherwise the FluxInstance is automated alone and the plan's
+  `notes` say what was left out and why. Setting a FluxInstance's version
+  beyond the cap of FLX-19 is refused with `409` and `OperatorTooOld`.
 - **WEB-14** `GET /api/v1/history` returns flux-retro's commits — those whose
   subject starts with `flux-retro: ` — from the branches of the visible
   workloads' sources, newest first: SHA, time, author, action, the workloads
@@ -132,6 +241,61 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   cannot be pushed to) and what kind of workload can be. A blocked step says
   what it is for; it never reports progress, since the step before it is not
   done.
+- **WEB-23** The push step judges credentials, not branches, and says
+  whose. Each entry of `sources` names the GitRepository workloads are
+  applied from (`gitRepository`), the GitRepository that is pushed with when
+  that is another one (`pushWith`, DSC-15), and the secret holding the
+  credentials (`secret`, as `<namespace>/<name>`, absent when there are
+  none). Its `state` is `ok`; `no-credentials` when the push was denied and
+  there is no secret, with two ways out: a GitRepository beside it to push
+  with, given as a manifest for the same repository and branch, or a secret
+  for the GitRepository itself; `denied` when a secret's credentials may
+  not push; `no-access` when the secret could not be read, in which case
+  the Git host is not asked, and where the cause is that flux-retro may not
+  read that secret (DEP-3) there are two ways out, the narrower first: the
+  secret's entry for `gitSecrets`, or its namespace for
+  `gitSecretNamespaces`, each with what it lets flux-retro read; `error`
+  when the
+  repository could not be reached. A workload's
+  `source` carries `pushWith` too. A commit refused by a branch rule
+  (GIT-19) is answered `409 PushRefused` with that message, and remembered
+  for its repository and branch until a commit to it goes through: its
+  entry is then `refused`, says when and in the host's words why, and
+  offers one way out, removing the rule, with where to find it on GitHub
+  and GitLab. A `refused` entry does not keep the step from being `done`,
+  since only another commit can tell whether the rule is still there.
+- **WEB-24** *How a change went.* A workload carries the `trail` of its
+  last change: the `action`, the `commit`, when it began (`start`), and its
+  `steps` in order, each with an `id`, `start`, `end` once it is done, the
+  object it is about (`of`, as "Kind namespace/name") and the commit it is
+  about. The last step is the one under way. The steps are: `commit`
+  (flux-retro pushed; its parts are `clone`, `edit` and `push`, GIT-20);
+  `fetch` (the GitRepository the workload is applied from holds the
+  commit, or a later one of the branch); `apply` (its Kustomization
+  applied it; where that Kustomization depends on others of the same
+  GitRepository, each is a part, and a part begins where the last of what
+  it waits for ended); then, for a change that puts a marker in Git,
+  `scan`, `select` and `write` (Flux's automation pushed a commit, which
+  the step names), followed by `fetch` and `apply` of that commit and
+  `rollout`; for a change that sets or removes a tag itself, `rollout`
+  alone; for tracking, `scan` and `select`. The parts of `rollout` are the
+  objects that take the version up: a chart's OCIRepository and each
+  HelmRelease that installs it, or a Deployment and the HelmRelease that
+  renders it. A HelmRelease's part ends when the release turns Ready
+  after the upgrade, not when Helm began it, and a Deployment's part is not
+  looked at before it runs what was asked for and the release that renders
+  it has upgraded: a Deployment that was rolled out before the change
+  still says so. A step's end is the time the object itself reports where
+  that lies within the step, and the time flux-retro saw it otherwise. A
+  step that was done before the change was made has the note `before`,
+  and a `write` with nothing to write, because Git already has the version
+  the policy selects, has the note `nothing`; both take no time. The trail
+  ends with `outcome` `live`, or `unseen` when it has not finished ten
+  minutes after it began, and is then kept for an hour. It is followed
+  whether or not anyone has the page open, is visible to everyone who may
+  view the workload, and is held in memory only. It follows one commit of
+  Flux's automation: a later one that the first makes possible is in the
+  history (WEB-14).
 
 ## UI
 
@@ -140,7 +304,7 @@ three views: Deploy, History and Setup.
 
 - **UI-1** Deploy lists workloads in one table, one row per container,
   identified as `namespace:deployment/name`, with image, current tag, latest
-  tag, policy, a lock indicator, an automation indicator and an update
+  tag, policy, a lock indicator, an Automate control (UI-14) and an update
   control. A tag is shown as *current* when it is the latest and *behind*
   otherwise. Summary counts (workloads, automated, locked, updates, problems)
   head the view; they and a text filter narrow the list.
@@ -178,6 +342,108 @@ three views: Deploy, History and Setup.
   on when a step completes. While setup is incomplete Deploy shows a call to
   action naming that step; when the image controllers are missing, Setup is
   the landing view.
+- **UI-14** "Automate" is on the workload's row, a button like "Update", for
+  every workload with a writable source that is not automated. It is
+  confirmed (UI-2), calls WEB-4 and is disabled with the reason where the
+  user may not use it (UI-4). Once a workload is automated the same place
+  shows the automation mark; stopping is in the detail (UI-7). A workload
+  that can never be changed from here has neither.
+- **UI-15** Where a later version exists than the policy selects (WEB-3
+  `newest`), the row says so beside the latest tag and names the policy that
+  holds the workload back.
+- **UI-16** An image Flux may not list the tags of is shown as "Needs
+  credentials", not as a failed scan. The workload's notices say that
+  flux-retro sets up scanning for public images only and what to do instead,
+  with a link to Flux's image update guide; "Automate" is disabled for it,
+  with that reason.
+- **UI-17** With the plan (UI-9) the dialog says, before the lines of the
+  commit, what will roll out (WEB-16): for each container the version running
+  now and the version that will run, and whether the commit brings it or
+  Flux's automation does right after, under which policy. It says so when
+  nothing will roll out because the policy already selects what runs, when
+  the version is not known yet and Flux will choose it without asking again,
+  and when the version that will run is older than the one running. A plan
+  that sets nothing running says that too.
+- **UI-18** A chart that no HelmRelease on view installs (UI-21) and a
+  FluxInstance are rows like any other, named
+  `<namespace>:chart/<name>` and `<namespace>:flux/<name>`, each with its
+  own place in the address, its own detail and its own history. They are
+  tracked, automated, locked and updated with the same controls, in words
+  that fit them: the confirmation names the chart version
+  (`spec.ref.tag`) or the Flux version (`spec.distribution.version`). A
+  chart's detail names the HelmReleases that install it.
+- **UI-19** A row that follows a range (WEB-17) shows "Flux follows
+  <range>" where "Automate" would be, counts as automated in the summary
+  and never as untracked or as an update to release, and offers nothing to
+  change. The range is shown whole, whatever its length. Its note says that this is automation already, in its simplest
+  form, and that pinning a version and automating it here is the way to a
+  Git history of what ran when. No row suggests turning a pin into a range.
+- **UI-20** The Flux row's detail says how Flux is upgraded here (WEB-18):
+  that automating it automates its operator's chart too, which the
+  confirmation repeats; a warning when Flux is automated and its operator
+  is not; for each `install` in which something is not in Git, what is
+  missing, the manifests to add and where, as text to copy, with a link to
+  the Flux Operator's own install guide; and the components the one version
+  installs. When a newer Flux exists than the cap allows, the row and its
+  detail say that the operator must be upgraded first. Notes of a plan
+  (WEB-18) are shown with it.
+- **UI-21** A HelmRelease is one row, `<namespace>:helmrelease/<name>`. Its
+  chart, where that is a workload (WEB-17), and the Deployments it renders
+  (WEB-19) are lines of that row and not rows of their own: the chart
+  first, then each image. The row has one place in the address, which the
+  address of any of its lines leads to, one detail and one history, made
+  of its lines'. A chart that several releases install is a line of each.
+  The summary and the filter count a release once: as automated when its
+  chart or an image tag is, or its chart follows a range; as not tracked
+  only when nothing of it is tracked; with an update only where one is
+  offered (UI-23).
+- **UI-22** A HelmRelease's row has one "Automate", and it leads to one
+  choice with two ways, in this order: the chart version, marked as
+  recommended, and the image tag. Each says in a sentence what it does,
+  and when it cannot be chosen, why: the release has no chart that
+  flux-retro follows, the chart cannot be changed, or the values do not
+  name the image (WEB-19), which then comes with the chart. The chart is
+  chosen to begin with whenever it can be. Where the values set an image's
+  tag, the chart's way says that those values keep deciding that tag for
+  as long as the line is in them (UI-24). Choosing leads to the review of
+  that one change (UI-9). The row is automated when either way is, and
+  says which.
+- **UI-23** Once a release's chart is automated or follows a range, its
+  image tags are not offered: no "Automate", "Update", "Set tag…" or
+  selection for them, in the row or the detail, and the line says that
+  the image comes with the chart. An image tag automation that is already
+  on stays visible and can be stopped. Where an image tag is automated
+  and the chart is not, the detail offers the move to the chart and says
+  that the commit ends the image tag automation (WEB-21).
+- **UI-24** Where the values of a HelmRelease set an image's tag in a line
+  of its own (WEB-19), choosing the chart's way offers to take that line
+  out of the values in the same commit (WEB-22), and the offer is taken to
+  begin with: left in, the line outranks the chart's own image, and the
+  chart's version would move without it. It names the image and the tag,
+  and says what leaving the line in means. The same is asked wherever the
+  chart's way is chosen: in the row's choice and in the detail. A chart
+  that is automated already, with such a line still in the values, offers
+  in the detail to remove it. The review says for each image handed over
+  that it will come from the chart, and that the version is the chart's to
+  decide and is not known here. A tag written as part of one `image:`
+  string is not offered: the way says it has to be taken out by hand.
+- **UI-25** Setup shows each entry of the push step (WEB-23) with its
+  state in words ("can push", "no credentials", "secret not readable",
+  "read-only key", "last commit refused", "check failed") and one sentence saying whose
+  credentials were checked: the GitRepository Flux deploys from, the one
+  commits are pushed with when that is another, and the secret or that
+  there is none. The detail of a workload names the GitRepository it is
+  pushed with where that is not the one it is applied from.
+- **UI-26** A change on its way is said on its row in one line: what was
+  asked, the short commit, the step that is waited for and for how long.
+  That line stays after the change stops being pending (UI-5), for as long
+  as its trail (WEB-24) is under way, and the list keeps refreshing. The
+  detail of a workload shows its last change: every step in words with how
+  long it took, the parts of a step under it, the commit Flux's automation
+  wrote, the total, and for a step that took no time, why. A change that
+  was not seen to finish says so, and which step it was waiting for. A
+  length of time is written to the tenth of a second below ten seconds
+  and in whole seconds above, and is measured against the server's clock.
 - **UI-13** When there is no sign-in the page says so next to the user's name
   on every view, `LAN mode` (AUTH-10) or `auth disabled` (AUTH-9), with what
   that means, and offers no sign-out.

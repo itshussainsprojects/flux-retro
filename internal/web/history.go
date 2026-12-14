@@ -38,14 +38,24 @@ type HistoryEntry struct {
 	Branch     string          `json:"branch"`
 }
 
-// WorkloadRef names a Deployment.
+// WorkloadRef names a workload. Kind is empty for a Deployment.
 type WorkloadRef struct {
+	Kind      string `json:"kind,omitempty"`
 	Namespace string `json:"namespace"`
 	Name      string `json:"name"`
 }
 
+// refTo names a workload of the given kind.
+func refTo(kind, namespace, name string) WorkloadRef {
+	if kind == flux.KindDeployment {
+		kind = ""
+	}
+	return WorkloadRef{Kind: kind, Namespace: namespace, Name: name}
+}
+
 // HistoryChange is one tag change in a commit.
 type HistoryChange struct {
+	Kind      string `json:"kind,omitempty"` // "" for a Deployment
 	Namespace string `json:"namespace"`
 	Name      string `json:"name,omitempty"` // "" when the workload is no longer known
 	Container string `json:"container,omitempty"`
@@ -91,8 +101,8 @@ func (s *Server) log(ctx context.Context, src flux.Source) ([]gitops.LogEntry, e
 }
 
 var (
-	workloadLine = regexp.MustCompile(`^Workload: Deployment ([^/\s]+)/(\S+)$`)
-	tagLine      = regexp.MustCompile(`^Tag: ([^/\s]+)/(\S+) (\S+) (\S+) -> (\S+)$`)
+	workloadLine = regexp.MustCompile(`^Workload: (Deployment|OCIRepository|FluxInstance) ([^/\s]+)/(\S+)$`)
+	tagLine      = regexp.MustCompile(`^Tag: (?:(OCIRepository|FluxInstance) )?([^/\s]+)/(\S+) (\S+) (\S+) -> (\S+)$`)
 	setterLine   = regexp.MustCompile(`^- ([^:\s]+):([^:\s]+)(?::tag)?: (\S+) -> (\S+)$`)
 	requestedBy  = regexp.MustCompile(`^Requested-by: (.*?)(?: <([^>]*)>)?$`)
 )
@@ -101,6 +111,7 @@ var subjectActions = []struct{ prefix, action string }{
 	{"update images", "automation"},
 	{"stop automating ", "deautomate"},
 	{"automate ", "automate"},
+	{"let ", "unpin"},
 	{"untrack ", "untrack"},
 	{"track ", "track"},
 	{"unlock ", "unlock"},
@@ -119,10 +130,13 @@ func tagOf(value string) string {
 	return value
 }
 
+// policyOwner is the workload and line an ImagePolicy belongs to.
+type policyOwner struct{ kind, name, line string }
+
 // parseCommit turns one of flux-retro's commits into a history entry. owner
 // maps "<namespace>:<policy>" to the workload and container the policy
 // belongs to. ok is false for commits that are not flux-retro's.
-func parseCommit(c gitops.LogEntry, owner map[string][2]string) (HistoryEntry, bool) {
+func parseCommit(c gitops.LogEntry, owner map[string]policyOwner) (HistoryEntry, bool) {
 	if !strings.HasPrefix(c.Subject, subjectPrefix) {
 		return HistoryEntry{}, false
 	}
@@ -137,8 +151,8 @@ func parseCommit(c gitops.LogEntry, owner map[string][2]string) (HistoryEntry, b
 		}
 	}
 	seen := map[WorkloadRef]bool{}
-	add := func(ns, name string) {
-		ref := WorkloadRef{Namespace: ns, Name: name}
+	add := func(kind, ns, name string) {
+		ref := refTo(kind, ns, name)
 		if !seen[ref] {
 			seen[ref] = true
 			e.Workloads = append(e.Workloads, ref)
@@ -147,16 +161,16 @@ func parseCommit(c gitops.LogEntry, owner map[string][2]string) (HistoryEntry, b
 	for _, line := range strings.Split(c.Body, "\n") {
 		line = strings.TrimRight(line, " \r")
 		if m := workloadLine.FindStringSubmatch(line); m != nil {
-			add(m[1], m[2])
+			add(m[1], m[2], m[3])
 		} else if m := tagLine.FindStringSubmatch(line); m != nil {
-			add(m[1], m[2])
-			e.Changes = append(e.Changes, HistoryChange{Namespace: m[1], Name: m[2], Container: m[3], Old: m[4], New: m[5]})
+			add(m[1], m[2], m[3])
+			e.Changes = append(e.Changes, HistoryChange{Kind: m[1], Namespace: m[2], Name: m[3], Container: m[4], Old: m[5], New: m[6]})
 		} else if m := setterLine.FindStringSubmatch(line); m != nil {
 			ch := HistoryChange{Namespace: m[1], Setter: m[1] + ":" + m[2], Old: tagOf(m[3]), New: tagOf(m[4])}
 			if o, ok := owner[ch.Setter]; ok {
-				ch.Name, ch.Container = o[0], o[1]
+				ch.Kind, ch.Name, ch.Container = refTo(o.kind, "", "").Kind, o.name, o.line
 			}
-			add(ch.Namespace, ch.Name)
+			add(ch.Kind, ch.Namespace, ch.Name)
 			e.Changes = append(e.Changes, ch)
 		} else if m := requestedBy.FindStringSubmatch(line); m != nil {
 			e.Author, e.Email = m[1], m[2]
@@ -189,10 +203,10 @@ func (s *Server) history(r *http.Request, u auth.User) (int, any, *apiError) {
 	}
 	var order []gitops.RepoRef
 	repos := map[gitops.RepoRef]*repoState{}
-	owner := map[string][2]string{}
+	owner := map[string]policyOwner{}
 	for _, w := range list {
 		for _, c := range w.Containers {
-			owner[w.Namespace+":"+flux.ImagePolicyName(w.Name, c.Name)] = [2]string{w.Name, c.Name}
+			owner[w.Namespace+":"+flux.PolicyNameFor(w.Kind, w.Name, c.Name)] = policyOwner{w.Kind, w.Name, c.Name}
 		}
 		if !w.Source.Writable {
 			continue
@@ -204,7 +218,7 @@ func (s *Server) history(r *http.Request, u auth.User) (int, any, *apiError) {
 			repos[ref] = st
 			order = append(order, ref)
 		}
-		st.applied[WorkloadRef{Namespace: w.Namespace, Name: w.Name}] = w.Source.Applied
+		st.applied[refTo(w.Kind, w.Namespace, w.Name)] = w.Source.Applied
 	}
 
 	type failure struct {

@@ -79,7 +79,7 @@ type tableAuthz struct{}
 
 func (tableAuthz) CanView(_ context.Context, u auth.User, ns string) bool {
 	switch u.Username {
-	case "jane@example.com":
+	case "jane@example.com", "dana@example.com", "cora@example.com":
 		return true
 	case "bob@example.com":
 		return ns == "default"
@@ -89,7 +89,18 @@ func (tableAuthz) CanView(_ context.Context, u auth.User, ns string) bool {
 	return false
 }
 func (tableAuthz) CanWrite(_ context.Context, u auth.User, ns, name string) bool {
+	return u.Username == "jane@example.com" || u.Username == "dana@example.com" || u.Username == "cora@example.com"
+}
+
+// Dana may patch Deployments but no HelmRelease.
+func (tableAuthz) CanWriteRelease(_ context.Context, u auth.User, ns, name string) bool {
 	return u.Username == "jane@example.com"
+}
+
+// Jane may patch every chart and FluxInstance; Dana none. Cora may patch
+// charts and Deployments, and no HelmRelease.
+func (tableAuthz) CanWriteKind(_ context.Context, u auth.User, kind, ns, name string) bool {
+	return u.Username == "jane@example.com" || u.Username == "cora@example.com"
 }
 
 type env struct {
@@ -151,7 +162,7 @@ func newEnv(t *testing.T) *env {
 		fluxtest.GitRepository(e.remote.URL(), sha),
 		fluxtest.Kustomization("./apps", sha),
 		policy("behind-app", "podinfo", "6.7.1", ready(metav1.ConditionTrue, "Succeeded", "")),
-		repository("podinfo", []string{"6.7.1", "6.7.0", "6.6.3"}, ready(metav1.ConditionTrue, "Succeeded", "")),
+		repository("podinfo", []string{"sha256-ff3d3e14728f75476ed4d43c14f80d52d81d36bc16906843463d464c6146f0d8", "6.7.1", "6.7.0", "6.6.3"}, ready(metav1.ConditionTrue, "Succeeded", "")),
 		policy("current-app", "redis", "7.2.4", ready(metav1.ConditionTrue, "Succeeded", "")),
 		repository("redis", []string{"7.2.4"}, nil),
 		policy("auto-app", "api", "1.2.0", nil),
@@ -339,7 +350,7 @@ func TestReadEndpoints(t *testing.T) {
 		}
 		b := ws["default/behind"].Containers[0]
 		if b.Latest != "6.7.1" || strings.Join(b.Candidates, ",") != "6.7.1,6.7.0,6.6.3" {
-			t.Errorf("latest = %q, candidates = %v (want latest first, no duplicates)", b.Latest, b.Candidates)
+			t.Errorf("latest = %q, candidates = %v (want latest first, no duplicates, no signature tag: FLX-20)", b.Latest, b.Candidates)
 		}
 		if msg := ws["default/broken"].Containers[0].Message; msg != "401 Unauthorized" {
 			t.Errorf("error message = %q, want the repository's", msg)

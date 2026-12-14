@@ -51,6 +51,9 @@ function icon(name, { label = "", cls = "" } = {}) {
 const state = {
   me: null,
   workloads: [],
+  // rows is what the table shows: workloads, with each HelmRelease's chart
+  // and images drawn together as one row (UI-21).
+  rows: [],
   setup: null,
   history: [],
   historyErrors: [],
@@ -132,6 +135,8 @@ async function refresh() {
     state.loaded = true;
     if (setup) state.setup = setup;
     state.workloads = L.withSetup(list.workloads || [], state.setup);
+    state.generatedAt = list.generatedAt || "";
+    state.rows = L.rows(state.workloads);
     if (history) {
       state.historyLoaded = true;
       if (history.failed) {
@@ -223,7 +228,7 @@ function renderDeploy(sv) {
       : "",
   );
 
-  const counts = L.summary(state.workloads);
+  const counts = L.summary(state.rows);
   fill($("tiles"),
     ...L.KINDS.map(([kind, label]) =>
       h(
@@ -242,10 +247,10 @@ function renderDeploy(sv) {
   );
   $("kind").value = state.filter.kind;
 
-  const shown = L.filterWorkloads(state.workloads, state.filter);
-  $("shown").textContent = state.workloads.length ? `${shown.length} of ${state.workloads.length}` : "";
+  const shown = L.filterWorkloads(state.rows, state.filter);
+  $("shown").textContent = state.rows.length ? `${shown.length} of ${state.rows.length}` : "";
 
-  const release = L.releaseLabel(shown, state.selected);
+  const release = L.releaseLabel(L.flatten(shown), state.selected);
   $("release-all").textContent = release.label;
   $("release-all").disabled = !release.enabled;
   $("release-all").title = release.enabled ? "" : "No updates can be released by hand right now";
@@ -276,7 +281,7 @@ function setKind(kind) {
 }
 
 function deployTable(shown) {
-  const pickable = shown.filter(L.canPick).map(L.workloadKey);
+  const pickable = L.flatten(shown).filter(L.canPick).map(L.workloadKey);
   // With nothing to select there is no column: a gutter of dead checkboxes
   // only raises the question of what they are for (UI-10).
   const picking = pickable.length > 0;
@@ -299,7 +304,7 @@ function deployTable(shown) {
     h(
       "colgroup",
       {},
-      ...[picking && "c-check", "c-workload", "c-image", "c-tag", "c-tag", "c-policy", "c-flag", "c-flag", "c-update"]
+      ...[picking && "c-check", "c-workload", "c-image", "c-tag", "c-tag", "c-policy", "c-flag", "c-auto", "c-update"]
         .filter(Boolean)
         .map((c) => h("col", { class: c })),
     ),
@@ -316,18 +321,19 @@ function deployTable(shown) {
         h("th", {}, "Latest tag"),
         h("th", {}, "Policy"),
         h("th", { class: "flag" }, icon("lock", { label: "Locked" })),
-        h("th", { class: "flag" }, icon("auto", { label: "Automated" })),
+        h("th", { class: "auto" }, "Automate"),
         h("th", { class: "update" }, "Update"),
       ),
     ),
-    ...shown.map((w) => workloadRows(w, picking)),
+    ...shown.map((r) => tableRows(r, picking)),
   );
 }
 
 // subLine is the one line of context under a workload's name: a change on
 // its way, a problem, or why it cannot be changed.
 function subLine(w) {
-  if (w.pending) return h("div", { class: "sub pending" }, L.pendingLabel(w.pending));
+  const change = L.changeLabel(w, serverNow());
+  if (change) return h("div", { class: "sub pending" }, change);
   const notes = L.notices(w);
   const worst = notes.find((n) => n.level === "error") || notes[0];
   if (worst) return h("div", { class: "sub" + (worst.level === "error" ? " problem" : ""), title: worst.text }, worst.text);
@@ -340,25 +346,36 @@ function tagChip(tag, cls, title) {
   return h("span", { class: "tag " + cls, title: title || tag }, tag);
 }
 
-function workloadRows(w, picking) {
-  const key = L.workloadKey(w);
-  const id = L.workloadId(w);
-  const span = w.containers.length || 1;
+// tableRows draws one row of the table: a workload, or a HelmRelease with
+// its chart and its images as lines (UI-21).
+function tableRows(r, picking) {
+  const key = L.workloadKey(r);
+  const id = L.workloadId(r);
+  const parts = L.members(r);
+  const lines = L.rowLines(r);
+  const span = lines.length || 1;
   // A checkbox only where it does something: a row with nothing to update
   // by hand has an empty cell.
+  const picks = parts.filter(L.canPick).map(L.workloadKey);
   let pick = "";
-  if (L.canPick(w)) {
+  if (picks.length > 0) {
     pick = h("input", {
       type: "checkbox",
       "aria-label": `Select ${id.text}`,
       title: "Include in “Update selected”",
       onchange: (e) => {
-        e.target.checked ? state.selected.add(key) : state.selected.delete(key);
+        for (const k of picks) e.target.checked ? state.selected.add(k) : state.selected.delete(k);
         render();
       },
     });
-    pick.checked = state.selected.has(key);
+    pick.checked = picks.every((k) => state.selected.has(k));
   }
+
+  // One line of context under the name: the first of its lines that has
+  // something to say.
+  let sub = "";
+  for (const m of parts) if (!sub) sub = subLine(m);
+  const locked = parts.find((m) => m.locked);
 
   const lead = [
     picking && h("td", { class: "check lead", rowspan: span }, pick),
@@ -366,27 +383,23 @@ function workloadRows(w, picking) {
       "td",
       { rowspan: span, class: picking ? "" : "first" },
       h("a", { class: "wid", href: L.routeTo("deploy", key), title: id.text }, id.prefix, h("strong", {}, id.name)),
-      subLine(w),
+      sub,
     ),
   ];
   const flags = [
-    h("td", { class: "flag", rowspan: span }, w.locked ? icon("lock", { label: L.lockNote(w) }) : ""),
-    h("td", { class: "flag", rowspan: span }, w.automated ? icon("auto", { label: "Automated: Flux releases new tags that match the policy" }) : ""),
+    h("td", { class: "flag", rowspan: span }, locked ? icon("lock", { label: L.lockNote(locked) }) : ""),
+    h("td", { class: "auto", rowspan: span }, L.isRelease(r) ? releaseAutomateControl(r) : automateControl(r)),
   ];
 
-  const rows = w.containers.map((c, i) => {
+  const trs = lines.map(({ w, c, label }, i) => {
     const latest = L.latestCell(w, c, state.setup);
+    const newer = L.newerNote(w, c);
     const fresh = L.tagState(c);
     return h(
       "tr",
       {},
       i === 0 && lead,
-      h(
-        "td",
-        {},
-        h("span", { class: "image", title: c.image }, L.imageShort(c.image)),
-        w.containers.length > 1 && h("div", { class: "cname" }, (c.init ? "init container " : "container ") + c.name),
-      ),
+      h("td", {}, h("span", { class: "image", title: c.image }, L.imageShort(c.image)), label && h("div", { class: "cname" }, label)),
       h("td", {}, tagChip(c.tag, fresh, fresh === "behind" ? `${c.tag} — the policy selects ${c.latest}` : c.tag)),
       h(
         "td",
@@ -394,6 +407,7 @@ function workloadRows(w, picking) {
         latest.kind === "tag" && tagChip(latest.text, "latest"),
         latest.kind === "note" && h("span", { class: "note", title: latest.title }, latest.text),
         latest.kind === "error" && h("span", { class: "scanfail", title: latest.title }, latest.text),
+        newer && h("div", { class: "newer", title: newer.title }, newer.text),
       ),
       h("td", {}, w.tracked && c.selected && c.policy ? h("span", { class: "policy", title: c.policy }, c.policy) : ""),
       i === 0 && flags,
@@ -404,13 +418,44 @@ function workloadRows(w, picking) {
   return h(
     "tbody",
     {
-      class: "workload" + (state.route.workload === key ? " open" : ""),
+      class: "workload" + (L.findRow(state.rows, state.route.workload) === r ? " open" : ""),
       onclick: (e) => {
         if (e.target.closest("button, input, a, label, select")) return;
         location.hash = L.routeTo("deploy", key);
       },
     },
-    rows,
+    trs,
+  );
+}
+
+// releaseAutomateControl is the one "Automate" of a HelmRelease (UI-22).
+function releaseAutomateControl(r) {
+  const cell = L.releaseAutomateCell(r);
+  if (cell.kind === "none") return "";
+  if (cell.kind === "follows") return automateControl(r.chart);
+  if (cell.kind === "on") {
+    return h("span", { class: "follows", title: cell.label, "aria-label": cell.label }, h("span", { class: "words" }, icon("auto")), h("span", { class: "range" }, cell.way));
+  }
+  return h("button", { type: "button", class: "btn", disabled: !cell.enabled, title: cell.title, onclick: () => askAutomateRelease(r) }, cell.label);
+}
+
+// automateControl is the row's way to turn automation on (UI-14).
+function automateControl(w) {
+  const cell = L.automateCell(w);
+  if (cell.kind === "none") return "";
+  if (cell.kind === "on") return icon("auto", { label: cell.label });
+  // A range in Git: automation that is already there (UI-19).
+  if (cell.kind === "follows")
+    return h(
+      "span",
+      { class: "follows", title: cell.title, "aria-label": cell.label },
+      h("span", { class: "words" }, icon("auto"), cell.words),
+      h("span", { class: "range mono" }, cell.range),
+    );
+  return h(
+    "button",
+    { type: "button", class: "btn", disabled: !cell.enabled, title: cell.title, onclick: () => askAction(cell.action, w) },
+    cell.label,
   );
 }
 
@@ -447,7 +492,7 @@ function renderDrawer() {
     return;
   }
   const close = h("button", { type: "button", class: "x", "aria-label": "Close", title: "Close (Esc)", onclick: closeDrawer }, icon("close"));
-  const w = state.workloads.find((x) => L.workloadKey(x) === key);
+  const w = L.findRow(state.rows, key);
   drawer.hidden = false;
   if (!w) {
     fill(drawer,
@@ -456,6 +501,8 @@ function renderDrawer() {
     );
     return;
   }
+
+  if (L.isRelease(w)) return releaseDrawer(drawer, w, close);
 
   const d = L.detailView(w, state.history);
   const scroll = drawer.scrollTop;
@@ -478,15 +525,20 @@ function renderDrawer() {
           ` · branch ${src.branch}`,
           src.path && ` · ${src.path}`,
           ` · Kustomization ${src.kustomization}`,
+          src.helmRelease && ` · values of HelmRelease ${src.helmRelease}`,
+          src.pushWith && ` · pushed with GitRepository ${src.pushWith}`,
           src.inSync ? " · in sync" : " · not in sync yet",
         )
       : h("p", { class: "source" }, d.block),
     h("div", { class: "actions" }, action(d.actions.automate, "auto"), action(d.actions.lock, "lock"), action(d.actions.policy), action(d.actions.track)),
-    w.pending && h("div", { class: "note-box pending" }, icon("clock"), L.pendingLabel(w.pending)),
+    changeBox(w),
     d.lock && h("div", { class: "note-box lock" }, icon("lock"), d.lock),
     src && d.block && !w.pending && h("div", { class: "note-box" }, d.block),
+    d.usedBy.length > 0 && h("p", { class: "source" }, `Installed by HelmRelease ${d.usedBy.join(", ")}`),
     noticeList(w),
-    h("h3", {}, w.containers.length === 1 ? "Container" : "Containers"),
+    fluxNoteList(w),
+    trailBox(w),
+    h("h3", {}, d.lineHeading),
     ...d.containers.map((c) => containerCard(w, c)),
     h("h3", {}, "History"),
     drawerHistory(d.history),
@@ -494,10 +546,158 @@ function renderDrawer() {
   drawer.scrollTop = scroll;
 }
 
+// releaseDrawer is the detail of a HelmRelease (UI-21 to UI-23): first how
+// it is upgraded, the chart's way before the image's, then each of its
+// lines with what can be done to that line, then one history.
+function releaseDrawer(drawer, r, close) {
+  const d = L.releaseDetail(r, state.history);
+  const scroll = drawer.scrollTop;
+  const button = (a, w, iconName) =>
+    h(
+      "button",
+      { type: "button", class: "btn", disabled: !a.enabled, title: a.enabled ? "" : a.reason, onclick: () => askAction(a.action, w) },
+      iconName && icon(iconName),
+      a.label,
+    );
+
+  const way = (x) =>
+    h(
+      "div",
+      { class: "way" + (x.on ? " on" : "") + (x.recommended ? " recommended" : "") },
+      h(
+        "div",
+        { class: "way-head" },
+        h("span", { class: "name" }, x.title),
+        x.recommended && h("span", { class: "badge" }, "Recommended"),
+        x.state && h("span", { class: "mark" }, x.state),
+      ),
+      h("p", {}, x.text),
+      ...x.caveats.map((c) => h("p", { class: "caveat" }, c)),
+      !x.on && !x.enabled && x.reason && h("p", { class: "why" }, x.reason),
+      x.unpin && !x.on && x.enabled && h("p", { class: "hint" }, x.unpin.offer),
+      x.unpin && x.on && h("p", { class: "caveat" }, x.unpin.still),
+      (x.action || x.more) &&
+        h(
+          "div",
+          { class: "actions" },
+          x.action && x.action.action === "automate" && x.unpin
+            ? h("button", { type: "button", class: "btn", onclick: () => askChartWay(x) }, icon("auto"), x.action.label)
+            : x.action && button(x.action, x.w, x.action.action === "automate" && "auto"),
+          x.more &&
+            h("button", { type: "button", class: "btn", disabled: !x.more.enabled, title: x.more.enabled ? "" : x.more.reason, onclick: () => askUnpin(x) }, x.more.label),
+        ),
+    );
+
+  const member = (m) => {
+    const v = m.view;
+    const w = m.w;
+    // A line that comes with the chart and was never tracked has nothing
+    // to offer of its own (UI-23).
+    const quiet = v.containers.every((c) => c.led) && !w.tracked;
+    const src = v.source;
+    return [
+      h("h3", {}, `${m.what} ${m.name}`),
+      src
+        ? h(
+            "p",
+            { class: "source" },
+            h("span", { class: "mono" }, src.repository),
+            ` · branch ${src.branch}`,
+            src.helmRelease ? " · in the values of the HelmRelease" : ` · Kustomization ${src.kustomization}`,
+            src.inSync ? " · in sync" : " · not in sync yet",
+          )
+        : h("p", { class: "source" }, v.block),
+      !quiet && src && h("div", { class: "actions" }, button(v.actions.lock, w, "lock"), button(v.actions.policy, w), button(v.actions.track, w)),
+      changeBox(w),
+      v.lock && h("div", { class: "note-box lock" }, icon("lock"), v.lock),
+      noticeList(w),
+      trailBox(w),
+      ...v.containers.map((c) => containerCard(w, c)),
+    ];
+  };
+
+  fill(drawer,
+    h("div", { class: "drawer-head" }, h("h2", {}, d.id.prefix, h("strong", {}, d.id.name)), close),
+    h("p", { class: "source" }, "A HelmRelease is upgraded one way: by its chart's version, or by an image tag in its values."),
+    h("h3", {}, "How it is upgraded"),
+    ...d.ways.map(way),
+    ...d.members.flatMap(member),
+    h("h3", {}, "History"),
+    drawerHistory(d.history),
+  );
+  drawer.scrollTop = scroll;
+}
+
+// serverNow is the server's time when it last answered: the times of a
+// change are its own, and are measured against its clock.
+function serverNow() {
+  return state.generatedAt ? Date.parse(state.generatedAt) : Date.now();
+}
+
+// changeBox says in one line that a change is on its way, and what it is
+// waiting for (UI-5, UI-26).
+function changeBox(w) {
+  const line = L.changeLabel(w, serverNow());
+  return line && h("div", { class: "note-box pending" }, icon("clock"), line);
+}
+
+// trailBox shows how the workload's last change went: each step and how
+// long it took, with its parts (UI-26).
+function trailBox(w) {
+  const v = L.trailView(w.trail, serverNow());
+  if (!v) return "";
+  const time = (x) => h("span", { class: "took" }, x.took);
+  return h(
+    "div",
+    { class: "trail " + v.state },
+    h("h3", {}, "Last change"),
+    h("p", { class: "source" }, v.title, " · ", v.total),
+    h(
+      "ol",
+      { class: "steps" },
+      ...v.steps.map((s) =>
+        h(
+          "li",
+          { class: s.open ? "open" : "" },
+          h("div", { class: "went" }, h("span", { class: "what", title: s.of }, s.label, s.sha && h("span", { class: "mono" }, " " + s.sha)), time(s)),
+          s.note && h("div", { class: "why" }, s.note),
+          s.parts.length > 0 &&
+            h("ul", { class: "parts" }, ...s.parts.map((p) => h("li", { class: p.open ? "open" : "", title: p.title }, h("span", {}, p.label), time(p)))),
+        ),
+      ),
+    ),
+  );
+}
+
 function noticeList(w) {
   const notes = L.notices(w);
   if (!notes.length) return "";
-  return h("ul", { class: "notices" }, ...notes.map((n) => h("li", { class: n.level }, n.text)));
+  return h(
+    "ul",
+    { class: "notices" },
+    ...notes.map((n) => h("li", { class: n.level }, n.text, n.link && " ", n.link && h("a", { href: n.link, target: "_blank", rel: "noopener" }, "Flux's guide"))),
+  );
+}
+
+// fluxNoteList is what the Flux row says about how Flux is upgraded here
+// (UI-20). Manifests it suggests are shown to copy; flux-retro adds no files.
+function fluxNoteList(w) {
+  const notes = L.fluxNotes(w, state.workloads);
+  if (!notes.length) return "";
+  return h(
+    "ul",
+    { class: "notices" },
+    ...notes.map((n) =>
+      h(
+        "li",
+        { class: n.level },
+        n.text,
+        n.link && " ",
+        n.link && h("a", { href: n.link, target: "_blank", rel: "noopener" }, "The Flux Operator's install guide"),
+        n.code && codeBlock(n.code, "yaml"),
+      ),
+    ),
+  );
 }
 
 function containerCard(w, c) {
@@ -529,9 +729,15 @@ function containerCard(w, c) {
   const releaseButton = (onclick, title) =>
     h("button", { type: "button", class: "btn", disabled: !c.update.enabled, title: c.update.enabled ? title : c.update.reason, onclick }, "Release");
 
-  const meta = [c.policy && `Policy ${c.policy}`, c.lastScan && `scanned ${L.ago(c.lastScan)}`, !c.policy && !w.tracked && "Not tracked: Flux is not scanning this image"]
-    .filter(Boolean)
-    .join(" · ");
+  // A row that follows a range says so once, above (UI-19): it is neither
+  // "not tracked" nor in need of the reason again here.
+  const meta = w.follows
+    ? `Flux follows ${w.follows}`
+    : c.led
+      ? [c.policy && `Policy ${c.policy}`, c.led].filter(Boolean).join(" · ")
+    : [c.policy && `Policy ${c.policy}`, c.lastScan && `scanned ${L.ago(c.lastScan)}`, !c.policy && !w.tracked && "Not tracked: Flux is not scanning this image"]
+        .filter(Boolean)
+        .join(" · ");
 
   return h(
     "div",
@@ -543,7 +749,7 @@ function containerCard(w, c) {
       c.init && h("span", { class: "init" }, "init"),
       h("div", { class: "img mono" }, c.image),
       meta && h("div", { class: "meta" }, meta),
-      !c.update.enabled && c.update.reason && h("div", { class: "meta" }, c.update.reason),
+      !w.follows && !c.led && !c.update.enabled && c.update.reason && h("div", { class: "meta" }, c.update.reason),
     ),
     h(
       "ul",
@@ -559,7 +765,8 @@ function containerCard(w, c) {
             r.running && h("span", { class: "mark" }, "running"),
             r.latest && h("span", { class: "mark" }, "latest"),
           ),
-          !r.running && releaseButton(() => askRelease(w, raw, r.tag), `Release ${r.tag}`),
+          r.beyond && h("span", { class: "mark", title: "The Flux Operator that runs would refuse this version. Upgrade the operator first." }, "needs a newer operator"),
+          !r.running && !r.beyond && !c.led && releaseButton(() => askRelease(w, raw, r.tag), `Release ${r.tag}`),
         ),
       ),
       !c.tag && !c.releases.length && h("li", {}, h("span", { class: "notag" }, "No tag specified")),
@@ -709,7 +916,6 @@ function stepCard(s) {
   );
 }
 
-const SOURCE_STATES = { ok: "can push", denied: "read-only", error: "check failed" };
 
 function sourceCheck(step, src) {
   return h(
@@ -718,10 +924,11 @@ function sourceCheck(step, src) {
     h(
       "div",
       { class: "row" },
-      h("span", { class: "pill " + src.state }, SOURCE_STATES[src.state] || src.state),
+      h("span", { class: "pill " + src.state }, L.SOURCE_STATES[src.state] || src.state),
       h("span", { class: "mono" }, L.repoLabel(src.url)),
-      h("span", { class: "muted" }, `branch ${src.branch} · GitRepository ${src.gitRepository}`),
+      h("span", { class: "muted" }, `branch ${src.branch}`),
     ),
+    h("div", { class: "how" }, L.pushesWith(src)),
     src.message && src.state !== "ok" && h("div", { class: "msg" }, src.message),
     fixes(`${step.id}:${src.gitRepository}`, src.fixes || []),
   );
@@ -898,6 +1105,21 @@ function planBlock(p) {
     "div",
     {},
     h("h3", {}, `Commit to ${p.where}`),
+    h(
+      "div",
+      { class: "rollout" },
+      h("div", { class: "rollout-title" }, "What will roll out"),
+      ...p.rollout.map((r) =>
+        h(
+          "div",
+          { class: "rollout-line" + (r.warn ? " warn" : "") },
+          r.who && h("span", { class: "who" }, r.who),
+          r.change && h("span", { class: "change" }, r.change),
+          h("span", { class: "note" }, r.note),
+        ),
+      ),
+    ),
+    ...p.notes.map((n) => h("div", { class: "plan-note" }, n)),
     h("div", { class: "subject" }, p.subject, p.author && h("span", { class: "muted" }, ` — ${p.author}`)),
     ...p.files.map((f) =>
       h(
@@ -950,8 +1172,92 @@ function field(label, input, hint) {
   return h("div", { class: "field" }, h("label", { for: input.id }, label), input, hint && h("div", { class: "hint" }, hint));
 }
 
+// askAutomateRelease is the one question "Automate" asks about a
+// HelmRelease (UI-22): by its chart, which is recommended, or by an image
+// tag. The answer leads to the review of that one change.
+function askAutomateRelease(r) {
+  const choice = L.releaseChoice(r, state.me);
+  ask({
+    title: choice.title,
+    lines: choice.lines,
+    confirm: choice.confirm,
+    form: (body) => {
+      const inputs = choice.ways.map((x) => {
+        const input = h("input", { type: "radio", name: "f-way", id: "f-way-" + x.way, value: x.way, disabled: !x.enabled });
+        input.checked = x.way === choice.chosen;
+        return input;
+      });
+      const boxes = choice.ways.map((x) => x.unpin && unpinBox(x.unpin, "f-unpin-" + x.way));
+      body.append(
+        h(
+          "div",
+          { class: "ways" },
+          ...choice.ways.map((x, i) =>
+            h(
+              "div",
+              { class: "way" + (x.enabled ? "" : " off") + (x.recommended ? " recommended" : "") },
+              inputs[i],
+              h(
+                "div",
+                {},
+                h(
+                  "label",
+                  { for: inputs[i].id },
+                  h("div", { class: "way-head" }, h("span", { class: "name" }, x.title), x.recommended && h("span", { class: "badge" }, "Recommended"), x.on && h("span", { class: "mark" }, "on")),
+                  h("p", {}, x.text),
+                ),
+                x.enabled && boxes[i] && boxes[i].el,
+                ...x.caveats.map((c) => h("p", { class: "caveat" }, c)),
+                !x.enabled && x.reason && h("p", { class: "why" }, x.reason),
+              ),
+            ),
+          ),
+        ),
+      );
+      return () => {
+        const at = choice.ways.findIndex((x, i) => inputs[i].checked && x.enabled);
+        if (at < 0) return { error: "Neither way can be chosen for this release." };
+        return { req: L.automationRequest(choice.ways[at].w, true, undefined, { unpin: !!boxes[at] && boxes[at].input.checked }) };
+      };
+    },
+  });
+}
+
+// unpinBox is the offer, taken to begin with, to take an image's tag out of
+// a release's values when its chart is chosen (UI-24).
+function unpinBox(unpin, id) {
+  const input = h("input", { type: "checkbox", id });
+  input.checked = true;
+  const kept = h("p", { class: "caveat" }, unpin.kept);
+  kept.hidden = true;
+  input.addEventListener("change", () => (kept.hidden = input.checked));
+  return {
+    input,
+    el: h("div", { class: "unpin" }, h("label", { for: id }, input, h("span", {}, unpin.label)), h("p", { class: "hint" }, [unpin.also, unpin.unknown].filter(Boolean).join(" ")), kept),
+  };
+}
+
+// askChartWay asks the same of a chart chosen in the detail (UI-24).
+function askChartWay(x) {
+  const text = L.confirmation("automate", x.w, state.me, { pair: L.oneWayNote(x.w, state.workloads) });
+  ask({
+    ...text,
+    form: (body) => {
+      const box = unpinBox(x.unpin, "f-unpin");
+      body.append(box.el);
+      return () => ({ req: L.automationRequest(x.w, true, undefined, { unpin: box.input.checked }) });
+    },
+  });
+}
+
+// askUnpin takes a tag left in the values out, under a chart that is
+// automated already (UI-24).
+function askUnpin(x) {
+  ask({ ...L.confirmation("unpin", x.w, state.me, { unpin: x.unpin }), request: () => L.automationRequest(x.w, true, undefined, { unpin: true }) });
+}
+
 function askAction(action, w) {
-  const text = L.confirmation(action, w, state.me);
+  const text = L.confirmation(action, w, state.me, { pair: L.pairNote(w, state.workloads) || L.oneWayNote(w, state.workloads) });
   switch (action) {
     case "automate":
       return ask({ ...text, request: () => L.automationRequest(w, true) });
@@ -1020,7 +1326,7 @@ function askTag(w, c) {
     ...L.confirmation("update", w, state.me, { container: c.name }),
     form: (body) => {
       const input = h("input", { id: "f-tag", type: "text", autocomplete: "off", spellcheck: "false", placeholder: c.tag || "tag" });
-      const choices = L.tagChoices(c);
+      const choices = L.tagChoices(c, w);
       body.append(field(`Tag for ${L.imageShort(c.image)}`, input, c.tag ? `Running now: ${c.tag}` : "No tag is set in Git yet."));
       // Element.append prints a bare `false`, unlike h() and fill().
       if (choices.length > 0) {

@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"strings"
@@ -10,10 +11,14 @@ import (
 	"time"
 
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	"github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -311,7 +316,7 @@ func TestHistory(t *testing.T) {
 			got.Subject != "update default/behind app to 6.7.1" || got.Repository != e.remote.URL() || got.Branch != "main" || got.Time.IsZero() {
 			t.Fatalf("entry = %+v", got)
 		}
-		if len(got.Workloads) != 1 || got.Workloads[0] != (WorkloadRef{"default", "behind"}) {
+		if len(got.Workloads) != 1 || got.Workloads[0] != (WorkloadRef{Namespace: "default", Name: "behind"}) {
 			t.Fatalf("workloads = %+v", got.Workloads)
 		}
 		if len(got.Changes) != 1 || got.Changes[0] != (HistoryChange{Namespace: "default", Name: "behind", Container: "app", Old: "6.5.0", New: "6.7.1"}) {
@@ -334,7 +339,7 @@ func TestHistory(t *testing.T) {
 			t.Fatalf("history = %+v", h)
 		}
 		got := h.Entries[0]
-		if got.Action != "automation" || got.Applied || len(got.Workloads) != 1 || got.Workloads[0] != (WorkloadRef{"default", "auto"}) {
+		if got.Action != "automation" || got.Applied || len(got.Workloads) != 1 || got.Workloads[0] != (WorkloadRef{Namespace: "default", Name: "auto"}) {
 			t.Fatalf("entry = %+v", got)
 		}
 		want := HistoryChange{Namespace: "default", Name: "auto", Container: "app", Setter: "default:auto-app", Old: "1.0.0", New: "1.2.0"}
@@ -557,8 +562,13 @@ func TestSetup(t *testing.T) {
 		if s.Ready || s.Next != "git-write" || st.State != StepTodo {
 			t.Fatalf("setup = %s", states(s))
 		}
-		if len(st.Sources) != 1 || st.Sources[0].State != "denied" || st.Sources[0].Message != "the key is read only" || len(st.Sources[0].Fixes) == 0 {
+		// The fixture's GitRepository has no secret: that is what is said,
+		// not that a key may only read.
+		if len(st.Sources) != 1 || st.Sources[0].State != "no-credentials" || st.Sources[0].Secret != "" || st.Sources[0].Message != "the key is read only" || len(st.Sources[0].Fixes) != 2 {
 			t.Fatalf("sources = %+v", st.Sources)
+		}
+		if !strings.Contains(st.Detail, "often has no credentials, or a key that may only read") {
+			t.Errorf("detail = %s", st.Detail)
 		}
 
 		// The refusal is re-checked soon, so a fix is noticed.
@@ -609,7 +619,7 @@ func TestSetup(t *testing.T) {
 		}
 		for _, want := range []string{
 			"sees 3 Deployments here and can change none of them",
-			"2 are rendered by a HelmRelease",
+			"2 are rendered by a Helm release that is not a HelmRelease on this cluster",
 			"1 is not applied by a Flux Kustomization",
 			"no repository to check",
 		} {
@@ -620,7 +630,7 @@ func TestSetup(t *testing.T) {
 		if strings.Contains(git.Detail, "nothing to check") {
 			t.Errorf("detail reads as if nothing were there: %s", git.Detail)
 		}
-		if len(git.Fixes) != 2 || !strings.Contains(git.Fixes[0].Intro, "plain manifests") || !strings.Contains(git.Fixes[1].Label, "HelmRelease") {
+		if len(git.Fixes) != 2 || !strings.Contains(git.Fixes[0].Intro, "plain manifests") || !strings.Contains(git.Fixes[1].Label, "Helm release") {
 			t.Errorf("fixes = %+v", git.Fixes)
 		}
 		// The step after it is not reached: it must not say that all is well.
@@ -656,16 +666,191 @@ func TestPushFixes(t *testing.T) {
 			t.Fatalf("fixes = %s", raw)
 		}
 	})
-	t.Run("no credentials at all", func(t *testing.T) {
+	t.Run("no credentials at all: a GitRepository to push with, or a secret for this one", func(t *testing.T) {
 		fixes := pushFixes(src("https://github.com/acme/fleet", ""), gitops.Credentials{}, denied)
-		if len(fixes) != 1 || !strings.Contains(fixes[0].Intro, "no spec.secretRef") {
+		if len(fixes) != 2 || fixes[0].Kind != "yaml" || !strings.Contains(fixes[1].Intro, "no spec.secretRef") {
 			t.Fatalf("fixes = %+v", fixes)
+		}
+		for _, want := range []string{"name: fleet-push\n", "namespace: flux-system\n", "url: ssh://git@github.com/acme/fleet\n", "branch: main\n", "secretRef:\n    name: fleet-push-auth"} {
+			if !strings.Contains(fixes[0].Text, want) {
+				t.Errorf("manifest lacks %q:\n%s", want, fixes[0].Text)
+			}
+		}
+		if !strings.Contains(fixes[0].Intro, "no other GitRepository in namespace flux-system follows branch main") {
+			t.Errorf("intro = %s", fixes[0].Intro)
+		}
+		// An address that is not a host's HTTPS one is given as it is, without what may be embedded in it.
+		if got := pushURL("ssh://git@git.example.com/team/fleet.git"); got != "ssh://git@git.example.com/team/fleet.git" {
+			t.Errorf("pushURL = %q", got)
+		}
+		if got := pushURL("https://user:t0ken@git.example.com/team/fleet.git"); got != "ssh://git@git.example.com/team/fleet.git" {
+			t.Errorf("pushURL = %q", got)
 		}
 	})
 	t.Run("unreachable is not a permissions problem", func(t *testing.T) {
 		fixes := pushFixes(src("https://github.com/acme/fleet", "token"), gitops.Credentials{}, gitops.PushCheck{Message: "no route to host"})
 		if len(fixes) != 1 || !strings.Contains(fixes[0].Intro, "no route to host") {
 			t.Fatalf("fixes = %+v", fixes)
+		}
+	})
+}
+
+// noSecrets is a reader that answers every read of a Secret with an error.
+type noSecrets struct {
+	client.Reader
+	err *error
+}
+
+func (r noSecrets) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Secret); ok {
+		return *r.err
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+// Spec: WEB-23 DSC-15 GIT-19.
+func TestPushWithAnotherGitRepository(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	type probe struct {
+		url   string
+		creds gitops.Credentials
+	}
+	var probes []probe
+	e.s.APIs = func(context.Context) APIs { return AllAPIs }
+	e.s.ControllerRunning = func() bool { return true }
+	e.s.CanPush = func(_ context.Context, url string, creds gitops.Credentials) gitops.PushCheck {
+		probes = append(probes, probe{url, creds})
+		if creds.Username == "" {
+			return gitops.PushCheck{Denied: true, Message: "authentication required: No anonymous write access."}
+		}
+		return gitops.PushCheck{OK: true}
+	}
+	source := func() (SetupStep, SourceCheck) {
+		t.Helper()
+		r := e.do("GET", "/api/v1/setup", "jane", nil)
+		var s Setup
+		decodeInto(t, r, &s)
+		for _, st := range s.Steps {
+			if st.ID == "git-write" {
+				if len(st.Sources) != 1 {
+					t.Fatalf("sources = %+v", st.Sources)
+				}
+				return st, st.Sources[0]
+			}
+		}
+		t.Fatal("no git-write step")
+		return SetupStep{}, SourceCheck{}
+	}
+	auto := "/api/v1/workloads/default/behind/automation"
+
+	t.Run("WEB-23 no credentials is what Setup says", func(t *testing.T) {
+		st, src := source()
+		if st.State == StepDone || src.State != "no-credentials" || src.PushWith != "" || src.Secret != "" || src.GitRepository != "flux-system/fleet" {
+			t.Fatalf("step %s, source %+v", st.State, src)
+		}
+	})
+
+	t.Run("DSC-15 WEB-23 a GitRepository beside it is pushed with", func(t *testing.T) {
+		push := fluxtest.GitRepository(e.remote.URL(), e.remote.SHA())
+		push.Name = "fleet-push"
+		push.Spec.SecretRef = &meta.LocalObjectReference{Name: "fleet-push-auth"}
+		if err := e.c.Create(ctx, push); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.c.Create(ctx, fluxtest.Secret("fleet-push-auth", map[string]string{"username": "deploy", "password": "s3cret"})); err != nil {
+			t.Fatal(err)
+		}
+		e.now = e.now.Add(pushFailTTL + time.Second)
+		st, src := source()
+		if st.State != StepDone || src.State != "ok" || src.GitRepository != "flux-system/fleet" || src.PushWith != "flux-system/fleet-push" || src.Secret != "flux-system/fleet-push-auth" {
+			t.Fatalf("step %s, source %+v", st.State, src)
+		}
+		if last := probes[len(probes)-1]; last.creds.Username != "deploy" {
+			t.Fatalf("checked with %+v", last.creds)
+		}
+		w := e.workloads("jane")["default/behind"]
+		if w.Source.GitRepository != "flux-system/fleet" || w.Source.PushWith != "flux-system/fleet-push" || !w.Source.Writable {
+			t.Fatalf("source = %+v", w.Source)
+		}
+		if r := e.do("GET", "/api/v1/workloads", "jane", nil); strings.Contains(string(r.body), "s3cret") {
+			t.Fatal("the response carries the secret")
+		}
+	})
+
+	t.Run("WEB-23 DEP-3 a secret flux-retro may not read is said, with the values that let it", func(t *testing.T) {
+		reader := e.s.APIReader
+		defer func() { e.s.APIReader = reader }()
+		forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "fleet-push-auth", errors.New("cannot get resource \"secrets\" in the namespace \"flux-system\""))
+		var failWith error = forbidden
+		e.s.APIReader = noSecrets{Reader: reader, err: &failWith}
+		before := len(probes)
+		// The Git host is not asked: there is nothing to ask it with.
+		st, src := source()
+		if st.State == StepDone || src.State != "no-access" || src.PushWith != "flux-system/fleet-push" || !strings.Contains(src.Message, "forbidden") || len(probes) != before {
+			t.Fatalf("step %s, source %+v, %d probes", st.State, src, len(probes)-before)
+		}
+		pushed := flux.Source{GitRepository: fluxtest.GitRepositoryKey, PushRepository: types.NamespacedName{Namespace: "flux-system", Name: "fleet-push"}, SecretName: "fleet-push-auth"}
+		fixes := secretFixes(pushed, forbidden)
+		if len(fixes) != 2 {
+			t.Fatalf("fixes = %+v", fixes)
+		}
+		// The narrowest grant comes first: the one secret, then its namespace.
+		if one := fixes[0]; one.Kind != "yaml" || one.Text != "gitSecrets:\n  - flux-system/fleet-push-auth" || !strings.Contains(one.Intro, "may not read it") ||
+			!strings.Contains(one.Intro, "GitRepository flux-system/fleet-push") || !strings.Contains(one.Outro, "no other in flux-system") {
+			t.Fatalf("fix = %+v", one)
+		}
+		if all := fixes[1]; all.Kind != "yaml" || all.Text != "gitSecretNamespaces:\n  - flux-system" || !strings.Contains(all.Outro, "any secret in flux-system") {
+			t.Fatalf("fix = %+v", all)
+		}
+		// A secret that is not there is not a matter of access.
+		failWith = apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, "fleet-push-auth")
+		if _, src := source(); src.State != "no-access" || !strings.Contains(src.Message, "not found") {
+			t.Fatalf("source %+v", src)
+		}
+		if fixes := secretFixes(pushed, failWith); len(fixes) != 1 || fixes[0].Kind != "" || !strings.Contains(fixes[0].Intro, "could not be read") {
+			t.Fatalf("fixes = %+v", fixes)
+		}
+	})
+
+	t.Run("GIT-19 WEB-23 a branch rule refuses the commit, and Setup remembers", func(t *testing.T) {
+		before := e.remote.SHA()
+		e.remote.Protect("GH013: Repository rule violations found for refs/heads/main.", "- Changes must be made through a pull request.")
+		r := e.do("PUT", auto, "jane", map[string]any{"automated": true})
+		if r.status != http.StatusConflict || r.errorCode(t) != "PushRefused" || e.remote.SHA() != before {
+			t.Fatalf("status %d: %s", r.status, r.body)
+		}
+		for _, want := range []string{"Changes must be made through a pull request", "remove that rule", "branch main"} {
+			if !strings.Contains(string(r.body), want) {
+				t.Errorf("message lacks %q: %s", want, r.body)
+			}
+		}
+		st, src := source()
+		// The step does not wait for a push that only the user can try.
+		if st.State != StepDone || !strings.Contains(st.Detail, "a rule on a branch turned the last commit down") || src.State != "refused" || !strings.Contains(src.Message, "pull request") ||
+			len(src.Fixes) != 1 || src.Fixes[0].Label != "Branch rule" || !strings.Contains(src.Fixes[0].Intro, "without anyone merging it") {
+			t.Fatalf("step %s, source %+v", st.State, src)
+		}
+
+		e.remote.Unprotect()
+		if r := e.do("PUT", auto, "jane", map[string]any{"automated": true}); r.status != http.StatusAccepted {
+			t.Fatalf("status %d: %s", r.status, r.body)
+		}
+		if st, src := source(); src.State != "ok" || src.Message != "" || len(src.Fixes) != 0 || st.Detail != "flux-retro can push to the repository Flux deploys from." {
+			t.Fatalf("step %q, source = %+v", st.Detail, src)
+		}
+	})
+
+	t.Run("WEB-23 where the rule is, on the hosts that are known", func(t *testing.T) {
+		gh := ruleFix(flux.Source{URL: "ssh://git@github.com/acme/fleet.git", Branch: "main"})
+		if !strings.Contains(gh.Outro, "https://github.com/acme/fleet/settings/rules") || !strings.Contains(gh.Outro, "https://github.com/acme/fleet/settings/branches") {
+			t.Errorf("outro = %s", gh.Outro)
+		}
+		if gl := ruleFix(flux.Source{URL: "https://gitlab.com/acme/fleet", Branch: "main"}); !strings.Contains(gl.Outro, "Protected branches") {
+			t.Errorf("outro = %s", gl.Outro)
+		}
+		if other := ruleFix(flux.Source{URL: "https://git.example.com/acme/fleet", Branch: "trunk"}); other.Outro != "" || !strings.Contains(other.Intro, "branch trunk") {
+			t.Errorf("fix = %+v", other)
 		}
 	})
 }

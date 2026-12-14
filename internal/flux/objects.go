@@ -14,7 +14,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 
 	"github.com/kingdonb/flux-retro/internal/annotations"
 	"github.com/kingdonb/flux-retro/internal/gitops"
@@ -45,6 +44,14 @@ func (b Builder) WorkloadKey() string  { return b.Annotations.Key("workload") }
 func (b Builder) ContainerKey() string { return b.Annotations.Key("container") }
 func (b Builder) MarkedKey() string    { return b.Annotations.Key("marked") }
 
+// AppliedFromKey is the annotation on an ImageUpdateAutomation that names
+// the GitRepository its workloads are applied from, when that is not the one
+// it pushes with (FLX-10).
+func (b Builder) AppliedFromKey() string { return b.Annotations.Key("applied-from") }
+
+// CapKey is the annotation that keeps the cap a policy was narrowed to.
+func (b Builder) CapKey() string { return b.Annotations.Key("cap") }
+
 var nonDNS = regexp.MustCompile(`[^a-z0-9]+`)
 
 func shortHash(s string) string {
@@ -73,6 +80,20 @@ func ImagePolicyName(deployment, container string) string {
 	return strings.TrimRight(name[:244], "-.") + "-" + shortHash(name)
 }
 
+// newestSuffix ends the name of a container's second policy. A container
+// name has no dot in it, so no container's own policy can have this name.
+const newestSuffix = ".newest"
+
+// NewestPolicyName is the policy that reports the newest version of a
+// container's image, whatever range the workload follows (FLX-17).
+func NewestPolicyName(deployment, container string) string {
+	name := deployment + "-" + container + newestSuffix
+	if len(name) <= 253 {
+		return name
+	}
+	return strings.TrimRight(name[:244-len(newestSuffix)], "-.") + "-" + shortHash(name) + newestSuffix
+}
+
 // AutomationName is the ImageUpdateAutomation for a GitRepository (FLX-9).
 func AutomationName(repo types.NamespacedName) string {
 	name := "flux-retro-" + repo.Namespace + "-" + repo.Name
@@ -97,7 +118,23 @@ func RegistryAuthFor(d *appsv1.Deployment) RegistryAuth {
 	return RegistryAuth{ServiceAccount: spec.ServiceAccountName}
 }
 
-// ImageRepository builds the scanner for an image name (FLX-1, FLX-3).
+// ScanExclusions are the tags a scan leaves out (FLX-20). The first is
+// Flux's own default, which a list of our own would otherwise replace. The
+// second is how a registry names what is attached to an image or a chart:
+// a signature, an attestation, an SBOM, each a tag made of the digest it
+// belongs to. None of them is a version anyone could run.
+var ScanExclusions = []string{`^.*\.sig$`, `^sha256-[a-f0-9]{64}(\..+)?$`}
+
+var attachment = regexp.MustCompile(ScanExclusions[1])
+
+// IsVersionTag reports whether a tag could be a version of the image, and
+// not something attached to one (FLX-20).
+func IsVersionTag(tag string) bool {
+	return !attachment.MatchString(tag) && !strings.HasSuffix(tag, ".sig")
+}
+
+// ImageRepository builds the scanner for an image name (FLX-1, FLX-3,
+// FLX-20).
 func (b Builder) ImageRepository(namespace, image string, auth RegistryAuth) *imagev1.ImageRepository {
 	r := &imagev1.ImageRepository{
 		ObjectMeta: metav1.ObjectMeta{
@@ -109,6 +146,7 @@ func (b Builder) ImageRepository(namespace, image string, auth RegistryAuth) *im
 			Image:              image,
 			Interval:           metav1.Duration{Duration: b.ScanInterval},
 			ServiceAccountName: auth.ServiceAccount,
+			ExclusionList:      append([]string(nil), ScanExclusions...),
 		},
 	}
 	if auth.SecretName != "" {
@@ -119,22 +157,23 @@ func (b Builder) ImageRepository(namespace, image string, auth RegistryAuth) *im
 
 // ImagePolicy builds the policy for one container (FLX-5, FLX-6, FLX-7).
 func (b Builder) ImagePolicy(d *appsv1.Deployment, container, repository string, p annotations.Policy) *imagev1.ImagePolicy {
+	return b.Policy(ForDeployment(d), container, repository, p)
+}
+
+// Policy builds the policy for one version line of a workload (FLX-5,
+// FLX-6, FLX-7, FLX-18).
+func (b Builder) Policy(w *Workload, line, repository string, p annotations.Policy) *imagev1.ImagePolicy {
+	p = Capped(p, w.Cap) // FLX-19
 	ip := &imagev1.ImagePolicy{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: d.Namespace,
-			Name:      ImagePolicyName(d.Name, container),
+			Namespace: w.Namespace(),
+			Name:      w.PolicyName(line),
 			Labels:    map[string]string{ManagedByLabel: ManagedByValue},
 			Annotations: map[string]string{
-				b.WorkloadKey():  d.Name,
-				b.ContainerKey(): container,
+				b.WorkloadKey():  w.ID(),
+				b.ContainerKey(): line,
 			},
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: appsv1.SchemeGroupVersion.String(),
-				Kind:       "Deployment",
-				Name:       d.Name,
-				UID:        d.UID,
-				Controller: ptr.To(true),
-			}},
+			OwnerReferences: []metav1.OwnerReference{w.owner()},
 		},
 		Spec: imagev1.ImagePolicySpec{
 			ImageRepositoryRef: meta.NamespacedObjectReference{Name: repository},
@@ -151,6 +190,30 @@ func (b Builder) ImagePolicy(d *appsv1.Deployment, container, repository string,
 	if p.Filter != "" {
 		ip.Spec.FilterTags = &imagev1.TagFilter{Pattern: p.Filter, Extract: p.Extract}
 	}
+	if w.Cap != "" {
+		ip.Annotations[b.CapKey()] = w.Cap
+	}
+	return ip
+}
+
+// NewestPolicy builds the policy that looks past a container's own: the same
+// repository and tag filter with the range opened to every version. It is
+// nil when the container's policy has no range to look past (FLX-17).
+func (b Builder) NewestPolicy(d *appsv1.Deployment, container, repository string, p annotations.Policy) *imagev1.ImagePolicy {
+	return b.Newest(ForDeployment(d), container, repository, p)
+}
+
+// Newest is NewestPolicy for one version line of any workload.
+func (b Builder) Newest(w *Workload, line, repository string, p annotations.Policy) *imagev1.ImagePolicy {
+	// A capped policy has something to look past whatever its range.
+	if p.SemVer == "" || (strings.TrimSpace(p.SemVer) == "*" && w.Cap == "") {
+		return nil
+	}
+	p.SemVer = "*"
+	open := *w
+	open.Cap = ""
+	ip := b.Policy(&open, line, repository, p)
+	ip.Name = w.NewestPolicyName(line)
 	return ip
 }
 
@@ -170,18 +233,24 @@ const commitTemplate = AutomationSubject + `
 // Automation builds the ImageUpdateAutomation that pushes tag bumps for a
 // source (FLX-9, FLX-10, FLX-11).
 func (b Builder) Automation(namespace string, s Source) *autov1.ImageUpdateAutomation {
+	push := s.Pusher()
+	var notes map[string]string
+	if push != s.GitRepository {
+		notes = map[string]string{b.AppliedFromKey(): s.GitRepository.String()}
+	}
 	return &autov1.ImageUpdateAutomation{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: namespace,
-			Name:      AutomationName(s.GitRepository),
-			Labels:    map[string]string{ManagedByLabel: ManagedByValue},
+			Annotations: notes,
+			Namespace:   namespace,
+			Name:        AutomationName(s.GitRepository),
+			Labels:      map[string]string{ManagedByLabel: ManagedByValue},
 		},
 		Spec: autov1.ImageUpdateAutomationSpec{
 			Interval: metav1.Duration{Duration: b.AutomationInterval},
 			SourceRef: autov1.CrossNamespaceSourceReference{
 				Kind:      sourcev1.GitRepositoryKind,
-				Name:      s.GitRepository.Name,
-				Namespace: s.GitRepository.Namespace,
+				Name:      push.Name,
+				Namespace: push.Namespace,
 			},
 			GitSpec: &autov1.GitSpec{
 				Checkout: &autov1.GitCheckoutSpec{Reference: sourcev1.GitRepositoryRef{Branch: s.Branch}},

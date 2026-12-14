@@ -23,6 +23,33 @@ type Target struct {
 	Source    locate.Source
 	Namespace string
 	Name      string
+	// Release is set when a chart renders the workload: Git declares the
+	// HelmRelease, not the Deployment (LOC-12). Markers still name policies
+	// in the workload's namespace.
+	Release *Release
+	// Kind is the kind of document Git declares the workload with when it is
+	// not a Deployment: a chart's OCIRepository or a FluxInstance, which have
+	// one version line each (LOC-17, LOC-18).
+	Kind string
+}
+
+// Release is the HelmRelease that renders a workload.
+type Release struct {
+	Namespace string
+	Name      string
+	// Images is what each container of the workload is running. A tag in
+	// chart values is found by it (LOC-13).
+	Images map[string]string
+}
+
+// workload is what the locator is asked to find for the target.
+func (t Target) workload() locate.Workload {
+	if t.Release == nil {
+		return locate.Workload{Kind: t.Kind, Namespace: t.Namespace, Name: t.Name}
+	}
+	return locate.Workload{
+		Kind: locate.KindHelmRelease, Namespace: t.Release.Namespace, Name: t.Release.Name, Images: t.Release.Images,
+	}
 }
 
 // MarkerChange asks for a container's setter marker to be present or absent.
@@ -46,6 +73,10 @@ type Edit struct {
 	// Untrack removes every annotation in the P/ vocabulary from the manifest.
 	Untrack bool
 	Tag     *TagChange
+	// Unpin names containers of a Deployment a HelmRelease renders whose tag
+	// is to be taken out of the values, so that the chart decides it
+	// (GIT-18).
+	Unpin []string
 	// LiveImages, when set, makes adding a marker conditional on Git
 	// producing exactly the live image for that container (CTL-4).
 	LiveImages map[string]string
@@ -73,6 +104,8 @@ type Outcome struct {
 	Problems []Problem
 	// Files is what Check found would change (GIT-13). Apply leaves it empty.
 	Files []FileDiff
+	// Took is how long Apply's parts took (GIT-20). Check leaves it zero.
+	Took Took
 }
 
 // Step is one workload's part of a change that spans several workloads.
@@ -164,7 +197,7 @@ func (w *Writer) ApplyAll(ctx context.Context, steps []Step, commit Commit) (Out
 	if err != nil {
 		return Outcome{}, err
 	}
-	out.Head, out.Changed = res.Head, res.Changed
+	out.Head, out.Changed, out.Took = res.Head, res.Changed, res.Took
 	return out, nil
 }
 
@@ -180,7 +213,7 @@ func MarkerRef(namespace, policy string, tagOnly bool) string {
 // plan computes every file edit for e and buffers the results in tree. It
 // buffers nothing unless the whole edit is possible.
 func (w *Writer) plan(tree *Tree, t Target, e Edit) []Problem {
-	wl := locate.Workload{Namespace: t.Namespace, Name: t.Name}
+	wl := t.workload()
 	seen := map[string]bool{}
 	want := func(c string) {
 		if !seen[c] {
@@ -193,6 +226,9 @@ func (w *Writer) plan(tree *Tree, t Target, e Edit) []Problem {
 	}
 	if e.Tag != nil {
 		want(e.Tag.Container)
+	}
+	for _, c := range e.Unpin {
+		want(c)
 	}
 
 	res, lerr := locate.Find(tree.FS(), t.Source, wl)
@@ -280,6 +316,29 @@ func (w *Writer) plan(tree *Tree, t Target, e Edit) []Problem {
 				return yamledit.SetScalar(b, site.Doc, site.Path, value)
 			})
 		}
+	}
+
+	// GIT-18: the tag's line goes, and with it whatever marker it carries.
+	for _, c := range e.Unpin {
+		site, ok := res.Sites[c]
+		if !ok {
+			le := res.Errors[c]
+			if le != nil && le.Reason != locate.ReasonValuesImageNotFound && le.Reason != locate.ReasonValuesTagUnset {
+				problems = append(problems, Problem{Container: c, Reason: le.Reason, Message: le.Message})
+			}
+			continue // the values set no tag: the chart decides it already
+		}
+		if t.Release == nil || !site.TagOnly || len(site.Path) == 0 {
+			problems = append(problems, Problem{
+				Container: c, Reason: locate.ReasonValuesTagNotSeparate,
+				Message: fmt.Sprintf("%s holds the tag of %s as part of one string, so there is no line of its own to take out; remove it by hand", site.File, site.Image),
+			})
+			continue
+		}
+		mapping := site.Path[:len(site.Path)-1]
+		edit(c, site.File, func(b []byte) ([]byte, error) {
+			return yamledit.RemoveMapEntry(b, site.Doc, mapping, "tag")
+		})
 	}
 
 	annPath := yamledit.Keys("metadata", "annotations")

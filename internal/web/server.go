@@ -14,9 +14,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
+	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -63,14 +65,21 @@ type Server struct {
 	pending map[types.NamespacedName]pendingChange
 	logs    map[gitops.RepoRef]cachedLog
 	pushes  map[gitops.RepoRef]cachedPush
+	// refused remembers, per branch, the last push a branch rule turned
+	// down, until a push goes through (WEB-23).
+	refused map[gitops.RepoRef]refusedPush
 	now     func() time.Time
+
+	// trails holds how each workload's last change went (WEB-24).
+	trailMu sync.Mutex
+	trails  map[types.NamespacedName]*trail
 }
 
 // APIs is which of the kinds flux-retro needs the API server serves.
 type APIs = flux.APIs
 
 // AllAPIs is a cluster with everything installed.
-var AllAPIs = APIs{Flux: true, Images: true}
+var AllAPIs = APIs{Flux: true, Images: true, Helm: true, Charts: true, Instances: true}
 
 func (s *Server) apis(ctx context.Context) APIs {
 	if s.APIs == nil {
@@ -238,8 +247,20 @@ func (s *Server) visible(ctx context.Context, u auth.User) ([]Workload, error) {
 	}
 	for i := range list {
 		w := &list[i]
-		w.CanWrite = s.Authz.CanWrite(ctx, u, w.Namespace, w.Name)
+		if w.Kind != flux.KindDeployment {
+			w.CanWrite = s.Authz.CanWriteKind(ctx, u, w.Kind, w.Namespace, w.Name) // AUTHZ-6
+		} else {
+			w.CanWrite = s.Authz.CanWrite(ctx, u, w.Namespace, w.Name)
+			if hr := w.Source.src.HelmRelease; w.CanWrite && hr.Name != "" {
+				w.CanWrite = s.Authz.CanWriteRelease(ctx, u, hr.Namespace, hr.Name) // AUTHZ-5
+			}
+		}
 		w.Pending = s.pendingFor(*w)
+	}
+	s.follow(ctx, list)
+	for i := range list {
+		w := &list[i]
+		w.Trail = s.trailFor(types.NamespacedName{Namespace: w.Namespace, Name: flux.WorkloadID(w.Kind, w.Name)})
 	}
 	return list, nil
 }
@@ -281,7 +302,7 @@ func (s *Server) listWorkloads(r *http.Request, u auth.User) (int, any, *apiErro
 // pendingFor returns the workload's pending change, dropping it once it is
 // live or too old (WEB-9).
 func (s *Server) pendingFor(w Workload) *Pending {
-	key := types.NamespacedName{Namespace: w.Namespace, Name: w.Name}
+	key := types.NamespacedName{Namespace: w.Namespace, Name: flux.WorkloadID(w.Kind, w.Name)}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.pending[key]
@@ -309,62 +330,121 @@ func (s *Server) setPending(key types.NamespacedName, action, commit string, don
 
 // subject is a workload a user is allowed to change, with its Git target.
 type subject struct {
-	d      *appsv1.Deployment
+	w *flux.Workload
+	// wanted is the annotations that say what is wanted for the workload:
+	// its own, or for a Deployment a chart renders, those of its HelmRelease.
+	wanted map[string]string
 	src    flux.Source
 	target gitops.Target
 	images map[string]string
 	names  struct{ regular, init []string }
 }
 
+// key names the subject among the workloads of every kind.
+func (sub *subject) key() types.NamespacedName {
+	return types.NamespacedName{Namespace: sub.w.Namespace(), Name: sub.w.ID()}
+}
+
+// kindOf reads the kind a request names; a Deployment when it names none
+// (WEB-17).
+func kindOf(raw string) (string, *apiError) {
+	switch raw {
+	case "", flux.KindDeployment:
+		return flux.KindDeployment, nil
+	case flux.KindChart, flux.KindInstance:
+		return raw, nil
+	}
+	return "", fail(http.StatusBadRequest, "BadRequest", "kind must be %s, %s or %s", flux.KindDeployment, flux.KindChart, flux.KindInstance)
+}
+
 // resolve finds the workload and checks the caller may change it (WEB-7,
 // AUTHZ-2). Workloads the caller cannot see are indistinguishable from ones
 // that do not exist.
 func (s *Server) resolve(r *http.Request, u auth.User) (*subject, *apiError) {
-	return s.lookup(r.Context(), u, types.NamespacedName{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")})
+	kind, e := kindOf(r.URL.Query().Get("kind"))
+	if e != nil {
+		return nil, e
+	}
+	return s.lookup(r.Context(), u, kind, types.NamespacedName{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")})
 }
 
-func (s *Server) lookup(ctx context.Context, u auth.User, key types.NamespacedName) (*subject, *apiError) {
-	notFound := fail(http.StatusNotFound, "NotFound", "no Deployment %s", key)
+// find reads the workload of a kind. It is nil when there is none: no such
+// object, or an OCIRepository that holds no chart.
+func (s *Server) find(ctx context.Context, kind string, key types.NamespacedName) (*flux.Workload, error) {
+	if kind == flux.KindDeployment {
+		var d appsv1.Deployment
+		if err := s.Reader.Get(ctx, key, &d); err != nil {
+			return nil, client.IgnoreNotFound(err)
+		}
+		if s.apis(ctx).Instances && flux.PartOfInstance(d.Labels).Name != "" {
+			return nil, nil // part of a FluxInstance, not a row (DSC-12)
+		}
+		return flux.ForDeployment(&d), nil
+	}
+	others, _, err := flux.Others(ctx, s.Reader, s.apis(ctx), key.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	for _, wl := range others {
+		if wl.Kind == kind && wl.Name() == key.Name {
+			return wl, nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *Server) lookup(ctx context.Context, u auth.User, kind string, key types.NamespacedName) (*subject, *apiError) {
+	notFound := fail(http.StatusNotFound, "NotFound", "no %s %s", kind, key)
 
 	if (s.Watches != nil && !s.Watches(key.Namespace)) || !s.Authz.CanView(ctx, u, key.Namespace) {
 		return nil, notFound
 	}
-	var d appsv1.Deployment
-	if err := s.Reader.Get(ctx, key, &d); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, notFound
-		}
-		return nil, fail(http.StatusInternalServerError, "Internal", "cannot read Deployment: %v", err)
+	wl, err := s.find(ctx, kind, key)
+	if err != nil {
+		return nil, fail(http.StatusInternalServerError, "Internal", "cannot read %s: %v", kind, err)
 	}
-	if !s.Authz.CanWrite(ctx, u, key.Namespace, key.Name) {
-		return nil, fail(http.StatusForbidden, "Forbidden", "you may not change Deployment %s (needs permission to patch it)", key)
+	if wl == nil {
+		return nil, notFound
+	}
+	allowed := s.Authz.CanWrite(ctx, u, key.Namespace, key.Name)
+	if kind != flux.KindDeployment {
+		allowed = s.Authz.CanWriteKind(ctx, u, kind, key.Namespace, key.Name) // AUTHZ-6
+	}
+	if !allowed {
+		return nil, fail(http.StatusForbidden, "Forbidden", "you may not change %s %s (needs permission to patch it)", kind, key)
 	}
 	if apis := s.apis(ctx); !apis.Flux || !apis.Images {
 		return nil, fail(http.StatusConflict, "SetupIncomplete", "Flux's image controllers are not installed yet; see Setup")
 	}
-	src, err := flux.Discover(ctx, s.Reader, &d)
+	src, err := wl.Discover(ctx, s.Reader)
 	if err != nil {
 		return nil, fail(http.StatusInternalServerError, "Internal", "cannot trace the workload's source: %v", err)
 	}
+	if hr := src.HelmRelease; hr.Name != "" && !s.Authz.CanWriteRelease(ctx, u, hr.Namespace, hr.Name) {
+		return nil, fail(http.StatusForbidden, "Forbidden",
+			"you may not change HelmRelease %s, which renders Deployment %s (needs permission to patch it)", hr, key)
+	}
 	if !src.Writable() {
 		return nil, fail(http.StatusConflict, src.Reason, "%s", src.Message)
+	}
+	// DSC-11: with no pinned version in Git there is nothing to change.
+	switch {
+	case wl.Follows != "":
+		return nil, fail(http.StatusConflict, flux.ReasonFollowsRange,
+			"%s follows the range %q: Flux already upgrades it, without a commit. Pin one version in Git to manage it here.", wl, wl.Follows)
+	case wl.Reason != "":
+		return nil, fail(http.StatusConflict, wl.Reason, "%s %s", wl, wl.Message)
 	}
 	creds, err := flux.LoadCredentials(ctx, s.APIReader, src)
 	if err != nil {
 		return nil, fail(http.StatusInternalServerError, "GitError", "%v", err)
 	}
-	sub := &subject{
-		d: &d, src: src, images: map[string]string{},
-		target: gitops.Target{Repo: src.RepoRef(), Creds: creds, Source: src.Locate, Namespace: d.Namespace, Name: d.Name},
+	wanted, err := wl.Intent(ctx, s.Reader)
+	if err != nil {
+		return nil, fail(http.StatusInternalServerError, "Internal", "cannot read the workload's HelmRelease: %v", err)
 	}
-	for _, c := range d.Spec.Template.Spec.Containers {
-		sub.names.regular = append(sub.names.regular, c.Name)
-		sub.images[c.Name] = c.Image
-	}
-	for _, c := range d.Spec.Template.Spec.InitContainers {
-		sub.names.init = append(sub.names.init, c.Name)
-		sub.images[c.Name] = c.Image
-	}
+	sub := &subject{w: wl, wanted: wanted, src: src, images: wl.Images, target: src.TargetFor(creds, wl)}
+	sub.names.regular, sub.names.init = wl.Regular, wl.Init
 	return sub, nil
 }
 
@@ -375,6 +455,8 @@ type change struct {
 	body    []string
 	action  string
 	items   []changeItem
+	// notes go to whoever reviews the change, not into the commit.
+	notes []string
 }
 
 type changeItem struct {
@@ -395,7 +477,7 @@ func (c change) commit(author *gitops.Identity) gitops.Commit {
 	body := append([]string{}, c.body...)
 	named := map[string]bool{}
 	for _, it := range c.items {
-		line := fmt.Sprintf("Workload: Deployment %s/%s", it.sub.d.Namespace, it.sub.d.Name)
+		line := "Workload: " + it.sub.w.String()
 		if !named[line] {
 			named[line] = true
 			body = append(body, line)
@@ -415,6 +497,10 @@ type Plan struct {
 	Changed    bool              `json:"changed"`
 	Workloads  []string          `json:"workloads"`
 	Files      []gitops.FileDiff `json:"files"`
+	// Rollout is what the change will set running (WEB-16).
+	Rollout []Rollout `json:"rollout"`
+	// Notes say what the change leaves undone and why (WEB-18).
+	Notes []string `json:"notes,omitempty"`
 }
 
 func refusal(problems []gitops.Problem) *apiError {
@@ -458,12 +544,13 @@ func (s *Server) run(r *http.Request, u auth.User, changes ...change) (int, any,
 				Repository: gitops.Redact(src.URL), Branch: src.Branch,
 				Subject: "flux-retro: " + commit.Subject, Message: commit.Message(), Author: author,
 				Head: out.Head, Changed: out.Changed, Files: out.Files,
+				Rollout: s.rollout(ctx, ch), Notes: ch.notes,
 			}
 			if plan.Files == nil {
 				plan.Files = []gitops.FileDiff{}
 			}
 			for _, it := range ch.items {
-				plan.Workloads = append(plan.Workloads, it.sub.d.Namespace+"/"+it.sub.d.Name)
+				plan.Workloads = append(plan.Workloads, it.sub.w.Label())
 			}
 			plans = append(plans, plan)
 			changed = changed || out.Changed
@@ -482,22 +569,33 @@ func (s *Server) run(r *http.Request, u auth.User, changes ...change) (int, any,
 	var commits []made
 	changed := false
 	for _, ch := range changes {
+		src := ch.items[0].sub.src
+		started := s.clock()
 		out, err := s.Writer.ApplyAll(ctx, ch.steps(), ch.commit(&author))
+		var refused *gitops.RefusedError
+		if errors.As(err, &refused) {
+			s.rememberRefusal(src.RepoRef(), refused)
+			msg := err.Error()
+			return 0, nil, fail(http.StatusConflict, "PushRefused", "%s%s.", strings.ToUpper(msg[:1]), msg[1:])
+		}
 		if err != nil {
 			return 0, nil, fail(http.StatusBadGateway, "GitError", "%v", err)
 		}
 		if len(out.Problems) > 0 {
 			return 0, nil, refusal(out.Problems)
 		}
-		src := ch.items[0].sub.src
+		if out.Changed {
+			s.rememberRefusal(src.RepoRef(), nil)
+		}
 		commits = append(commits, made{Commit: out.Head, Changed: out.Changed, Repository: gitops.Redact(src.URL), Branch: src.Branch})
 		if !out.Changed {
 			continue
 		}
 		changed = true
 		for _, it := range ch.items {
-			key := client.ObjectKeyFromObject(it.sub.d)
+			key := it.sub.key()
 			s.setPending(key, ch.action, out.Head, it.done)
+			s.startTrail(ctx, it, ch.action, out.Head, started, out.Took)
 			s.Log.Info("committed", "workload", key.String(), "action", ch.action, "commit", out.Head, "user", u.Username)
 		}
 		s.forgetLog(src.RepoRef())
@@ -519,6 +617,9 @@ func one(sub *subject, edit gitops.Edit, subject, action string, done func(Workl
 type automationRequest struct {
 	Automated *bool   `json:"automated"`
 	Policy    *string `json:"policy"`
+	// Unpin, with automating a chart, also takes the image tags out of the
+	// values of the HelmReleases that install it (WEB-22).
+	Unpin bool `json:"unpin"`
 }
 
 func (s *Server) setAutomation(r *http.Request, u auth.User) (int, any, *apiError) {
@@ -532,6 +633,15 @@ func (s *Server) setAutomation(r *http.Request, u auth.User) (int, any, *apiErro
 	sub, e := s.resolve(r, u)
 	if e != nil {
 		return 0, nil, e
+	}
+
+	if req.Unpin && (!*req.Automated || sub.w.Kind != flux.KindChart) {
+		return 0, nil, fail(http.StatusBadRequest, "BadRequest", `"unpin" goes with automating a chart: it hands the images of its releases over to it`)
+	}
+	if *req.Automated {
+		if e := s.chartLed(r.Context(), sub); e != nil {
+			return 0, nil, e
+		}
 	}
 
 	// Work out what the annotations will be, and refuse a result that the
@@ -549,19 +659,68 @@ func (s *Server) setAutomation(r *http.Request, u auth.User) (int, any, *apiErro
 	verb, action := "track", "track"
 	if *req.Automated {
 		verb, action = "automate", "automate"
-	} else if intent.Tracked && wasAutomated(s.Annotations, sub.d) {
+	} else if intent.Tracked && wasAutomated(s.Annotations, sub.wanted) {
 		verb, action = "stop automating", "deautomate"
 	}
 	want := *req.Automated
-	return s.run(r, u, one(sub, edit, fmt.Sprintf("%s %s/%s", verb, sub.d.Namespace, sub.d.Name), action,
-		func(w Workload) bool { return w.Tracked && w.Automated == want }))
+	ch := one(sub, edit, verb+" "+sub.w.Label(), action,
+		func(w Workload) bool { return w.Tracked && w.Automated == want })
+	if sub.w.Kind == flux.KindInstance && want {
+		s.pairOperator(r.Context(), u, sub, &ch)
+	}
+	if sub.w.Kind == flux.KindChart && want {
+		s.leadReleases(r.Context(), u, sub, &ch, req.Unpin)
+	}
+	return s.run(r, u, ch)
+}
+
+// pairOperator adds the operator's chart to a change that automates a
+// FluxInstance (WEB-18). Flux moves forward only as far as its operator
+// installs, so automating one without the other stops at the next release.
+// Where the chart cannot join the commit, the plan says why.
+func (s *Server) pairOperator(ctx context.Context, u auth.User, sub *subject, ch *change) {
+	op, err := flux.FindOperator(ctx, s.Reader, s.apis(ctx))
+	if err != nil || !op.Found() {
+		return
+	}
+	alone := func(format string, args ...any) {
+		ch.notes = append(ch.notes, fmt.Sprintf(format, args...)+
+			" Flux will then be upgraded only as far as the operator that runs installs.")
+	}
+	if op.Chart.Name == "" {
+		alone("The Flux Operator's own version is not automated with it: it is not installed from an OCIRepository that Git declares.")
+		return
+	}
+	chart, e := s.lookup(ctx, u, flux.KindChart, op.Chart)
+	if e != nil {
+		alone("The Flux Operator's chart %s is not automated with it: %s", op.Chart, e.Message)
+		return
+	}
+	if wasAutomated(s.Annotations, chart.wanted) {
+		return
+	}
+	if chart.src.RepoRef() != sub.src.RepoRef() {
+		alone("The Flux Operator's chart %s is declared in another repository or branch, so it is not part of this commit: automate it there.", op.Chart)
+		return
+	}
+	ann := s.Annotations.Render(true, nil)
+	intent, selected, err := s.after(chart, ann)
+	if err != nil {
+		alone("The Flux Operator's chart %s is not automated with it: %v.", op.Chart, err)
+		return
+	}
+	edit := gitops.Edit{Annotations: &ann, LiveImages: map[string]string{}}
+	s.markers(&edit, chart, selected, !intent.Locked)
+	ch.items = append(ch.items, changeItem{sub: chart, edit: edit,
+		done: func(w Workload) bool { return w.Tracked && w.Automated }})
+	ch.subject += " and its operator"
 }
 
 // after returns what the workload's annotations will ask for once ch is
 // applied, and the containers that will be selected.
 func (s *Server) after(sub *subject, ch annotations.Change) (annotations.Intent, []string, error) {
 	result := map[string]string{}
-	for k, v := range sub.d.Annotations {
+	for k, v := range sub.wanted {
 		result[k] = v
 	}
 	for _, k := range ch.Remove {
@@ -583,7 +742,7 @@ func (s *Server) after(sub *subject, ch annotations.Change) (annotations.Intent,
 func (s *Server) markers(edit *gitops.Edit, sub *subject, selected []string, present bool) {
 	for _, c := range selected {
 		edit.Markers = append(edit.Markers, gitops.MarkerChange{
-			Container: c, Policy: flux.ImagePolicyName(sub.d.Name, c), Present: present,
+			Container: c, Policy: sub.w.PolicyName(c), Present: present,
 		})
 		if present {
 			if edit.LiveImages == nil {
@@ -594,13 +753,13 @@ func (s *Server) markers(edit *gitops.Edit, sub *subject, selected []string, pre
 	}
 }
 
-func wasAutomated(cfg annotations.Config, d *appsv1.Deployment) bool {
-	in, err := cfg.Parse(d.Annotations)
+func wasAutomated(cfg annotations.Config, wanted map[string]string) bool {
+	in, err := cfg.Parse(wanted)
 	return err == nil && in.Automated
 }
 
-func isLocked(cfg annotations.Config, d *appsv1.Deployment) bool {
-	in, err := cfg.Parse(d.Annotations)
+func isLocked(cfg annotations.Config, wanted map[string]string) bool {
+	in, err := cfg.Parse(wanted)
 	return err == nil && in.Locked
 }
 
@@ -612,10 +771,10 @@ func (s *Server) untrack(r *http.Request, u auth.User) (int, any, *apiError) {
 	edit := gitops.Edit{Untrack: true}
 	for _, c := range append(append([]string{}, sub.names.regular...), sub.names.init...) {
 		edit.Markers = append(edit.Markers, gitops.MarkerChange{
-			Container: c, Policy: flux.ImagePolicyName(sub.d.Name, c), Present: false,
+			Container: c, Policy: sub.w.PolicyName(c), Present: false,
 		})
 	}
-	return s.run(r, u, one(sub, edit, fmt.Sprintf("untrack %s/%s", sub.d.Namespace, sub.d.Name), "untrack",
+	return s.run(r, u, one(sub, edit, "untrack "+sub.w.Label(), "untrack",
 		func(w Workload) bool { return !w.Tracked && w.Invalid == "" }))
 }
 
@@ -657,7 +816,7 @@ func (s *Server) setLock(r *http.Request, u auth.User) (int, any, *apiError) {
 		verb = "lock"
 	}
 	want := *req.Locked
-	ch := one(sub, edit, fmt.Sprintf("%s %s/%s", verb, sub.d.Namespace, sub.d.Name), verb,
+	ch := one(sub, edit, verb+" "+sub.w.Label(), verb,
 		func(w Workload) bool { return w.Locked == want })
 	if msg != "" && *req.Locked {
 		ch.body = []string{"Reason: " + msg}
@@ -671,19 +830,22 @@ type imageRequest struct {
 }
 
 // tagChange validates a tag change for a workload (WEB-6, WEB-7).
-func (s *Server) tagChange(sub *subject, container, tag string) (changeItem, string, *apiError) {
-	name := sub.d.Namespace + "/" + sub.d.Name
+func (s *Server) tagChange(ctx context.Context, sub *subject, container, tag string) (changeItem, string, *apiError) {
+	name := sub.w.Namespace() + "/" + sub.w.Name()
 	if !imageref.ValidTag(tag) {
 		return changeItem{}, "", fail(http.StatusBadRequest, "InvalidTag", "%q is not a valid image tag", tag)
 	}
 	image, ok := sub.images[container]
 	if !ok {
-		return changeItem{}, "", fail(http.StatusBadRequest, "BadRequest", "Deployment %s has no container %q", name, container)
+		return changeItem{}, "", fail(http.StatusBadRequest, "BadRequest", "%s has no %s %q", sub.w, sub.w.LineWord(), container)
 	}
-	if isLocked(s.Annotations, sub.d) {
+	if e := s.withinCap(ctx, sub, tag); e != nil {
+		return changeItem{}, "", e
+	}
+	if isLocked(s.Annotations, sub.wanted) {
 		return changeItem{}, "", fail(http.StatusConflict, "Locked", "%s is locked. Unlock it first.", name)
 	}
-	if wasAutomated(s.Annotations, sub.d) {
+	if wasAutomated(s.Annotations, sub.wanted) {
 		return changeItem{}, "", fail(http.StatusConflict, "Automated",
 			"%s is automated; automation would immediately replace the tag. Turn automation off first.", name)
 	}
@@ -703,7 +865,35 @@ func (s *Server) tagChange(sub *subject, container, tag string) (changeItem, str
 	if old == "" {
 		old = "(untagged)"
 	}
+	if sub.w.Kind != flux.KindDeployment {
+		name = sub.w.Kind + " " + name
+	}
 	return item, fmt.Sprintf("Tag: %s %s %s -> %s", name, container, old, tag), nil
+}
+
+// withinCap refuses a Flux version the operator that runs is not known to
+// install: the FluxInstance would stop reconciling until its operator is
+// upgraded (FLX-19, WEB-18).
+func (s *Server) withinCap(ctx context.Context, sub *subject, tag string) *apiError {
+	u, ok := sub.w.Object.(*unstructured.Unstructured)
+	if !ok || sub.w.Kind != flux.KindInstance {
+		return nil
+	}
+	want, err := semver.StrictNewVersion(strings.TrimPrefix(tag, "v"))
+	if err != nil {
+		return fail(http.StatusBadRequest, "InvalidTag", "%q is not a Flux version", tag)
+	}
+	known := ""
+	var have imagev1.ImagePolicy
+	if err := s.Reader.Get(ctx, types.NamespacedName{Namespace: sub.w.Namespace(), Name: sub.w.PolicyName(flux.LineFlux)}, &have); err == nil {
+		known = have.Annotations[flux.Builder{Annotations: s.Annotations}.CapKey()]
+	}
+	limit, err := semver.StrictNewVersion(flux.InstanceCap(ctx, s.APIReader, u, known))
+	if err != nil || !want.GreaterThan(limit) {
+		return nil
+	}
+	return fail(http.StatusConflict, "OperatorTooOld",
+		"Flux %s is newer than the Flux Operator that runs is known to install (up to %s). Upgrade the operator first.", want, limit)
 }
 
 func (s *Server) setImage(r *http.Request, u auth.User) (int, any, *apiError) {
@@ -718,18 +908,20 @@ func (s *Server) setImage(r *http.Request, u auth.User) (int, any, *apiError) {
 	if e != nil {
 		return 0, nil, e
 	}
-	item, line, e := s.tagChange(sub, req.Container, req.Tag)
+	item, line, e := s.tagChange(r.Context(), sub, req.Container, req.Tag)
 	if e != nil {
 		return 0, nil, e
 	}
 	return s.run(r, u, change{
-		subject: fmt.Sprintf("update %s/%s %s to %s", sub.d.Namespace, sub.d.Name, req.Container, req.Tag),
+		subject: fmt.Sprintf("update %s %s to %s", sub.w.Label(), req.Container, req.Tag),
 		body:    []string{line}, action: "update", items: []changeItem{item},
 	})
 }
 
 type releaseRequest struct {
 	Updates []struct {
+		// Kind is the kind of workload; a Deployment when empty (WEB-17).
+		Kind      string `json:"kind"`
 		Namespace string `json:"namespace"`
 		Name      string `json:"name"`
 		Container string `json:"container"`
@@ -755,21 +947,25 @@ func (s *Server) release(r *http.Request, u auth.User) (int, any, *apiError) {
 	seen := map[string]bool{}
 	subs := map[types.NamespacedName]*subject{}
 	for _, up := range req.Updates {
-		key := types.NamespacedName{Namespace: up.Namespace, Name: up.Name}
+		kind, e := kindOf(up.Kind)
+		if e != nil {
+			return 0, nil, e
+		}
+		named := types.NamespacedName{Namespace: up.Namespace, Name: up.Name}
+		key := types.NamespacedName{Namespace: up.Namespace, Name: flux.WorkloadID(kind, up.Name)}
 		if id := key.String() + "/" + up.Container; seen[id] {
-			return 0, nil, fail(http.StatusBadRequest, "BadRequest", "%s container %s is listed twice", key, up.Container)
+			return 0, nil, fail(http.StatusBadRequest, "BadRequest", "%s %s %s is listed twice", kind, named, up.Container)
 		} else {
 			seen[id] = true
 		}
 		sub, ok := subs[key]
 		if !ok {
-			var e *apiError
-			if sub, e = s.lookup(ctx, u, key); e != nil {
+			if sub, e = s.lookup(ctx, u, kind, named); e != nil {
 				return 0, nil, e
 			}
 			subs[key] = sub
 		}
-		item, line, e := s.tagChange(sub, up.Container, up.Tag)
+		item, line, e := s.tagChange(ctx, sub, up.Container, up.Tag)
 		if e != nil {
 			return 0, nil, e
 		}
@@ -812,6 +1008,7 @@ func (s *Server) Serve(ctx context.Context, addr string) error {
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
+	go s.watchTrails(ctx)
 	select {
 	case err := <-errc:
 		return err

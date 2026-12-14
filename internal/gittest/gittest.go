@@ -43,6 +43,40 @@ func New(t testing.TB, files map[string]string) *Remote {
 // URL is the remote's file:// URL.
 func (r *Remote) URL() string { return "file://" + r.Dir }
 
+// Protect puts a rule on the remote the way a Git host does: every push is
+// declined, with the lines given as the host's explanation. Unprotect lifts
+// it.
+func (r *Remote) Protect(lines ...string) { r.ProtectFrom("", lines...) }
+
+// ProtectFrom is Protect for the commits of one committer, by e-mail
+// address; everyone else's go in. An empty address is everyone's.
+func (r *Remote) ProtectFrom(committer string, lines ...string) {
+	r.t.Helper()
+	hook := "#!/bin/sh\n"
+	if committer != "" {
+		hook += "[ \"$(git log -1 --format=%ce \"$3\")\" = '" + strings.ReplaceAll(committer, "'", "") + "' ] || exit 0\n"
+	}
+	for _, l := range lines {
+		hook += "echo '" + strings.ReplaceAll(l, "'", "") + "' >&2\n"
+	}
+	hook += "exit 1\n"
+	dir := filepath.Join(r.Dir, "hooks")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "update"), []byte(hook), 0o755); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// Unprotect removes the rule of Protect.
+func (r *Remote) Unprotect() {
+	r.t.Helper()
+	if err := os.Remove(filepath.Join(r.Dir, "hooks", "update")); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
 // Push commits files on top of main from a throwaway clone and returns the
 // new head.
 func (r *Remote) Push(message string, files map[string]string) string {

@@ -20,7 +20,14 @@ import {
   notices,
   parseRoute,
   pendingLabel,
+  changeLabel,
+  trailView,
+  trailOpen,
+  took,
   planView,
+  pushesWith,
+  SOURCE_STATES,
+  rolloutLines,
   refreshDelay,
   releaseCandidates,
   releaseConfirmation,
@@ -42,6 +49,31 @@ import {
   validTag,
   workloadId,
   workloadKinds,
+  automateCell,
+  credentialsNote,
+  FLUX_IMAGE_GUIDE,
+  newerNote,
+  workloadKey,
+  workloadLabel,
+  kindOf,
+  followsNote,
+  fluxNotes,
+  pairNote,
+  laterVersion,
+  beyondCap,
+  OPERATOR_INSTALL_DOCS,
+  rows,
+  members,
+  flatten,
+  findRow,
+  rowLines,
+  isRelease,
+  chartLed,
+  releaseWays,
+  releaseAutomateCell,
+  releaseChoice,
+  releaseDetail,
+  oneWayNote,
 } from "./static/logic.js";
 
 function workload(over = {}) {
@@ -227,6 +259,73 @@ test("UI-10 only a row with an update that can be released by hand gets a checkb
   assert.equal(canPick(workload({ automated: true })), false);
 });
 
+test("UI-14 Automate is a button on the row until the workload is automated", () => {
+  const off = automateCell(workload({ tracked: false }));
+  assert.deepEqual([off.kind, off.label, off.action, off.enabled], ["button", "Automate", "automate", true]);
+  // Tracked and not automated is offered it too.
+  assert.equal(automateCell(workload({ tracked: true, automated: false })).kind, "button");
+
+  // On: the mark, not a button. Stopping is in the detail.
+  const on = automateCell(workload({ automated: true }));
+  assert.equal(on.kind, "on");
+  assert.match(on.label, /Automated/);
+
+  // Disabled, with the reason, where the user may not or it cannot work now.
+  const readOnly = automateCell(workload({ canWrite: false }));
+  assert.deepEqual([readOnly.kind, readOnly.enabled], ["button", false]);
+  assert.match(readOnly.title, /Read-only/);
+  const busy = automateCell(workload({ pending: { action: "update", commit: "abc" } }));
+  assert.equal(busy.enabled, false);
+  assert.match(busy.title, /waiting for Flux/);
+
+  // Nothing at all where it can never work.
+  assert.equal(automateCell(workload({ source: { writable: false, reason: "Unmanaged" } })).kind, "none");
+});
+
+test("UI-15 a later version than the policy selects is hinted at, naming the policy", () => {
+  const held = { name: "app", image: "ghcr.io/x/podinfo", tag: "6.7.1", latest: "6.7.1", newest: "7.0.0", selected: true, policy: "semver:^6.0.0", status: "up-to-date" };
+  const note = newerNote(workload({ containers: [held] }), held);
+  assert.equal(note.tag, "7.0.0");
+  assert.match(note.text, /7\.0\.0/);
+  assert.match(note.title, /semver:\^6\.0\.0/);
+  // An automated workload is held back just the same.
+  assert.ok(newerNote(workload({ automated: true, containers: [held] }), held));
+
+  assert.equal(newerNote(workload({ containers: [{ ...held, newest: "" }] }), { ...held, newest: "" }), null);
+  assert.equal(newerNote(workload({ tracked: false, containers: [held] }), held), null);
+  assert.equal(newerNote(workload({ containers: [{ ...held, selected: false }] }), { ...held, selected: false }), null);
+});
+
+test("UI-16 an image that needs credentials says so, says what to do, and is not offered automation", () => {
+  const priv = { name: "app", image: "registry.example.com/team/api", tag: "1", selected: true, status: "error", message: "401 Unauthorized", needsCredentials: true };
+  const w = workload({ automated: false, containers: [priv] });
+
+  const cell = latestCell(w, priv);
+  assert.deepEqual([cell.kind, cell.text], ["error", "Needs credentials"]);
+  assert.match(cell.title, /public images/);
+
+  const [n] = notices(w);
+  assert.equal(n.link, FLUX_IMAGE_GUIDE);
+  assert.match(n.text, /registry\.example\.com\/team\/api/);
+  assert.match(n.text, /ImageRepository/);
+  assert.equal(n.text.includes("401"), false);
+  assert.equal(credentialsNote(priv), n.text.replace(/^app: /, ""));
+
+  const auto = automateCell(w);
+  assert.deepEqual([auto.kind, auto.enabled], ["button", false]);
+  assert.match(auto.title, /without credentials/);
+  assert.equal(detailView(w).actions.automate.enabled, false);
+  // Tracking and locking stay possible, and so does stopping.
+  assert.equal(detailView(w).actions.track.enabled, true);
+  assert.equal(controls(workload({ automated: true, containers: [priv] })).automate.enabled, true);
+
+  // Any other scan failure reads as before.
+  const down = { ...priv, needsCredentials: false, message: "no such host" };
+  assert.equal(latestCell(workload({ containers: [down] }), down).text, "Scan failed");
+  assert.equal(notices(workload({ containers: [down] }))[0].link, undefined);
+  assert.equal(automateCell(workload({ automated: false, containers: [down] })).enabled, true);
+});
+
 test("UI-3 update is unavailable for automated and for locked workloads, and says why", () => {
   const auto = workload({ automated: true, containers: [{ name: "app", image: "x", tag: "1", latest: "2", selected: true, status: "automated" }] });
   assert.equal(controls(auto).update.app.enabled, false);
@@ -287,6 +386,127 @@ test("UI-4 notices carry the controller's reasons and scan failures", () => {
   assert.deepEqual(notices(workload()), []);
 });
 
+// ---- UI-26 ----
+
+// The trail of a change as the server gives it (WEB-24): automating a chart,
+// with times like those measured on a cluster.
+function trail(upTo, over = {}) {
+  const at = (s) => new Date(Date.UTC(2026, 11, 14, 0, 32, 57) + s * 1000).toISOString();
+  const first = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
+  const second = "89abcdef0123456789abcdef0123456789abcdef";
+  const ks = (name, from, to) => ({ id: "apply", of: `Kustomization flux-system/${name}`, start: at(from), ...(to === undefined ? {} : { end: at(to) }) });
+  const steps = [
+    { id: "commit", commit: first, start: at(0), end: at(2), steps: [
+      { id: "clone", start: at(0), end: at(1.1) }, { id: "edit", start: at(1.1), end: at(1.2) }, { id: "push", start: at(1.2), end: at(2) }] },
+    { id: "fetch", of: "GitRepository flux-system/flux-system", commit: first, start: at(2), end: at(3) },
+    { id: "apply", of: "Kustomization flux-system/apps", commit: first, start: at(3), end: at(18),
+      steps: [ks("crds", 3, 3), ks("infra-controllers", 3, 8), ks("infra-configs", 8, 13), ks("apps", 13, 18)] },
+    { id: "scan", start: at(18), end: at(19) },
+    { id: "select", start: at(19), end: at(20) },
+    { id: "write", of: "ImageUpdateAutomation flux-system/flux-retro-flux-system-flux-system", commit: second, start: at(20), end: at(23) },
+    { id: "fetch", of: "GitRepository flux-system/flux-system", commit: second, start: at(23), end: at(24) },
+    { id: "apply", of: "Kustomization flux-system/apps", commit: second, start: at(24), end: at(39),
+      steps: [ks("crds", 24, 24), ks("infra-controllers", 24, 29), ks("infra-configs", 29, 34), ks("apps", 34, 39)] },
+    { id: "rollout", start: at(39), end: at(41), steps: [
+      { id: "rollout", of: "OCIRepository flux-system/engine", start: at(39), end: at(41) },
+      { id: "rollout", of: "HelmRelease releases/engine", start: at(39), end: at(41) }] },
+  ];
+  const done = upTo === undefined || upTo >= steps.length;
+  const shown = done ? steps : steps.slice(0, upTo + 1).map((s, i) => (i === upTo ? { ...s, end: undefined } : s));
+  return { action: "automate", commit: first, start: at(0), steps: shown, ...(done ? { end: at(41), outcome: "live" } : {}), at, ...over };
+}
+
+test("UI-26 a length of time is written to the tenth while it is short", () => {
+  assert.deepEqual([0, 400, 999, 1000, 1100, 2000, 9940, 9950, 15400, 59400, 60000, 95000, 600000].map(took),
+    ["under 1 s", "under 1 s", "under 1 s", "1 s", "1.1 s", "2 s", "9.9 s", "10 s", "15 s", "59 s", "1 min", "1 min 35 s", "10 min"]);
+  assert.equal(took(-5), "");
+  assert.equal(took(NaN), "");
+});
+
+test("UI-26 the trail of a change lists each step with how long it took", () => {
+  const v = trailView(trail());
+  assert.equal(v.title, "Automated · 0a1b2c3");
+  assert.equal(v.state, "live");
+  assert.equal(v.total, "41 s in all");
+  assert.deepEqual(v.steps.map((s) => `${s.label}: ${s.took}`), [
+    "Committed and pushed: 2 s",
+    "Flux fetched the commit: 1 s",
+    "Flux applied it: 15 s",
+    "Flux scanned for versions: 1 s",
+    "The policy selected a version: 1 s",
+    "Flux's automation committed the version: 3 s",
+    "Flux fetched that commit: 1 s",
+    "Flux applied it: 15 s",
+    "The version is running: 2 s",
+  ]);
+  // The parts of a step: the commit's own, each Kustomization on the way
+  // with how long it had to itself, and what takes the version up.
+  assert.deepEqual(v.steps[0].parts.map((p) => `${p.label} ${p.took}`), ["fetched the branch 1.1 s", "wrote the change under 1 s", "pushed under 1 s"]);
+  assert.deepEqual(v.steps[2].parts.map((p) => `${p.label} ${p.took}`),
+    ["Kustomization crds under 1 s", "Kustomization infra-controllers 5 s", "Kustomization infra-configs 5 s", "Kustomization apps 5 s"]);
+  assert.equal(v.steps[2].parts[3].title, "Kustomization flux-system/apps");
+  assert.deepEqual(v.steps[8].parts.map((p) => p.label), ["OCIRepository engine", "HelmRelease engine"]);
+  // The commit Flux wrote is named; the one the change began with is in the title.
+  assert.deepEqual(v.steps.map((s) => s.sha), ["0a1b2c3", "", "", "", "", "89abcde", "89abcde", "", ""]);
+  assert.equal(v.steps[1].of, "GitRepository flux-system/flux-system");
+  assert.equal(trailView(null), null);
+  assert.equal(trailView({ steps: [] }), null);
+});
+
+test("UI-26 the step under way says what is waited for and for how long", () => {
+  const t = trail(2);
+  // A part under way begins where the last of what it waits for ended, as
+  // far as that is known: apps still waits for infra-configs.
+  t.steps[2].steps = t.steps[2].steps.map((p, i) => (i < 2 ? p : { ...p, end: undefined, start: i === 3 ? t.steps[2].start : p.start }));
+  const now = Date.parse(t.at(12));
+  const v = trailView(t, now);
+  assert.equal(v.state, "open");
+  assert.equal(v.total, "12 s so far");
+  const step = v.steps[2];
+  assert.deepEqual([step.label, step.open, step.took], ["Waiting for Flux to apply it", true, "9 s"]);
+  assert.deepEqual(step.parts.map((p) => `${p.label} ${p.took}`),
+    ["Kustomization crds under 1 s", "Kustomization infra-controllers 5 s", "Kustomization infra-configs waiting 4 s", "Kustomization apps waiting 9 s"]);
+  assert.equal(trailOpen({ trail: t }), true);
+  assert.equal(trailOpen({ trail: trail() }), false);
+  assert.equal(trailOpen({}), false);
+
+  // The row says it in one line, pending or not: automating stops being
+  // pending once the annotation is applied, and Flux still has work to do.
+  const w = workload({ pending: { action: "automate", commit: t.commit }, trail: t });
+  assert.equal(changeLabel(w, now), "Automating · 0a1b2c3 · waiting for Flux to apply it · 9 s");
+  const later = trail(5);
+  assert.equal(changeLabel(workload({ automated: true, trail: later }), Date.parse(later.at(21))),
+    "Automated · 0a1b2c3 · waiting for Flux's automation to commit the version · 1 s");
+  assert.equal(trailView(trail(6), Date.parse(t.at(23.5))).steps[6].label, "Waiting for Flux to fetch that commit");
+  // A pending change with no trail, or with the trail of an earlier one, is said as before.
+  assert.equal(changeLabel(workload({ pending: { action: "lock", commit: "0123456789abcdef" } })), "Locking · 0123456 · waiting for Flux");
+  assert.equal(changeLabel(workload({ pending: { action: "lock", commit: "0123456789abcdef" }, trail: t }), now), "Locking · 0123456 · waiting for Flux");
+  assert.equal(changeLabel(workload({ trail: trail() })), "");
+  // While a change is on its way the page reloads often.
+  assert.equal(refreshDelay([workload({ trail: t })]), 3000);
+  assert.equal(refreshDelay([workload({ trail: trail() })]), 15000);
+});
+
+test("UI-26 steps that took no time say why, and a change nobody saw finish says so", () => {
+  const t = trail();
+  t.steps[3] = { ...t.steps[3], note: "before", end: t.steps[3].start };
+  t.steps[4] = { ...t.steps[4], note: "before", end: t.steps[4].start };
+  t.steps[5] = { id: "write", of: t.steps[5].of, start: t.at(20), end: t.at(20), note: "nothing" };
+  t.steps = t.steps.slice(0, 6);
+  const v = trailView(t);
+  assert.deepEqual(v.steps.slice(3).map((s) => [s.took, s.note]), [
+    ["", "done before this change"],
+    ["", "done before this change"],
+    ["", "nothing to commit: Git already has the version the policy selects"],
+  ]);
+
+  const lost = trail(1, { end: trail().at(600), outcome: "unseen" });
+  const u = trailView(lost);
+  assert.equal(u.state, "unseen");
+  assert.equal(u.total, "not seen to finish: flux-retro watched for 10 min");
+  assert.deepEqual([u.steps[1].label, u.steps[1].took], ["Not seen: Flux to fetch the commit", ""]);
+});
+
 // ---- UI-5 ----
 
 test("UI-5 a pending change shows its action and short commit", () => {
@@ -326,7 +546,7 @@ test("UI-6 the policy is sent only when the user edited it", () => {
 test("UI-7 the detail shows the source, the controls and each container's releases", () => {
   const d = detailView(workload());
   assert.equal(d.id.text, "default:deployment/podinfo");
-  assert.deepEqual(d.source, { repository: "github.com/acme/fleet", branch: "main", path: "./apps", kustomization: "flux-system/apps", inSync: true });
+  assert.deepEqual(d.source, { repository: "github.com/acme/fleet", branch: "main", path: "./apps", kustomization: "flux-system/apps", helmRelease: "", pushWith: "", inSync: true });
   assert.equal(d.block, "");
   assert.deepEqual(
     [d.actions.automate, d.actions.lock, d.actions.track].map((a) => [a.label, a.action, a.enabled]),
@@ -359,6 +579,12 @@ test("UI-7 the detail's controls follow the workload's state", () => {
   assert.equal(helm.source, null);
   assert.match(helm.block, /HelmRelease/);
   assert.equal(helm.actions.automate.enabled, false);
+
+  // A chart's workload that can be changed says whose values hold its tag.
+  const chart = detailView(workload({ source: { writable: true, url: "https://example.com/fleet.git", branch: "main", kustomization: "flux-system/apps", helmRelease: "releases/podinfo" } }));
+  assert.equal(chart.source.helmRelease, "releases/podinfo");
+  assert.equal(chart.actions.automate.enabled, true);
+  assert.equal(detailView(workload({})).source.helmRelease, "");
 });
 
 test("UI-7 the detail lists the workload's own history only", () => {
@@ -444,6 +670,45 @@ test("UI-9 a plan shows the files and lines that will change", () => {
 test("UI-9 a plan that changes nothing offers nothing to commit", () => {
   assert.equal(planView({ dryRun: true, changed: false, plans: [{ repository: "x", branch: "main", files: [] }] }).changed, false);
   assert.deepEqual(planView(undefined), { changed: false, plans: [] });
+});
+
+test("UI-17 the plan says what will roll out, and how", () => {
+  const base = { workload: "podinfo/podinfo-chart", container: "podinfo", image: "ghcr.io/stefanprodan/podinfo", from: "6.14.0" };
+  const [commit] = rolloutLines([{ ...base, to: "6.15.0", by: "commit" }]);
+  assert.deepEqual(commit, { who: "podinfo/podinfo-chart (podinfo)", change: "6.14.0 → 6.15.0", note: "Rolls out with this commit.", warn: false });
+
+  const [flux] = rolloutLines([{ ...base, to: "6.17.0", by: "automation", policy: "semver:^6.0.0" }]);
+  assert.equal(flux.change, "6.14.0 → 6.17.0");
+  assert.match(flux.note, /Flux's automation writes it right after this commit, under semver:\^6\.0\.0, without asking again\./);
+  assert.equal(flux.warn, false);
+
+  const v = planView({ changed: true, plans: [{ repository: "x", branch: "main", changed: true, files: [], rollout: [{ ...base, to: "6.17.0", by: "automation", policy: "semver:^6.0.0" }] }] });
+  assert.deepEqual(v.plans[0].rollout, [flux]);
+});
+
+test("UI-17 it says when nothing rolls out, when the version is not known, and when it goes back", () => {
+  const base = { workload: "default/api", container: "app", image: "ghcr.io/org/api", from: "7.0.0", by: "automation", policy: "semver:^6.0.0" };
+
+  const [same] = rolloutLines([{ ...base, from: "6.17.0", to: "6.17.0" }]);
+  assert.equal(same.change, "");
+  assert.equal(same.note, "Stays at 6.17.0: it is already the newest version that semver:^6.0.0 selects.");
+
+  const [unknown] = rolloutLines([{ ...base }]);
+  assert.equal(unknown.change, "7.0.0 → ?");
+  assert.match(unknown.note, /Flux will scan ghcr\.io\/org\/api and roll out the newest version that semver:\^6\.0\.0 selects, without asking again\. That version is not known yet\./);
+
+  const [back] = rolloutLines([{ ...base, to: "6.17.0", older: true }]);
+  assert.equal(back.change, "7.0.0 → 6.17.0");
+  assert.equal(back.warn, true);
+  assert.match(back.note, /This is older than what runs now\.$/);
+  const [byHand] = rolloutLines([{ ...base, by: "commit", policy: undefined, to: "6.0.0", older: true }]);
+  assert.equal(byHand.note, "Rolls out with this commit. This is older than what runs now.");
+  assert.equal(byHand.warn, true);
+
+  for (const none of [[], undefined, null]) {
+    assert.deepEqual(rolloutLines(none), [{ who: "", change: "", note: "This commit changes no running version.", warn: false }]);
+  }
+  assert.equal(rolloutLines([{ ...base, from: "", by: "commit", to: "1.0.0" }])[0].change, "(untagged) → 1.0.0");
 });
 
 // ---- UI-10 ----
@@ -624,4 +889,555 @@ test("UI-13 with no sign-in the page says which mode it is in", () => {
   assert.equal(none.label, "auth disabled");
   // An older server says only that auth is disabled.
   assert.equal(authBadge({ authDisabled: true }).label, "auth disabled");
+});
+
+// ---- UI-18, UI-19, UI-20: rows that are not Deployments ----
+
+const chart = (over = {}) =>
+  workload({
+    kind: "OCIRepository",
+    usedBy: ["default/podinfo-release"],
+    containers: [
+      { name: "chart", image: "ghcr.io/stefanprodan/charts/podinfo", tag: "6.5.0", selected: true, policy: "semver:*", latest: "6.7.1", candidates: ["6.7.1"], status: "update-available" },
+    ],
+    ...over,
+  });
+
+const fluxRow = (over = {}, fluxOver = {}) =>
+  workload({
+    kind: "FluxInstance",
+    namespace: "flux-system",
+    name: "flux",
+    containers: [
+      { name: "flux", image: "ghcr.io/fluxcd/flux-manifests", tag: "2.6.1", selected: true, policy: "semver:*", latest: "2.6.1", newest: "2.7.0", candidates: ["2.7.0", "2.6.1"], status: "up-to-date" },
+    ],
+    flux: {
+      running: "v2.6.1",
+      cap: "2.6.1",
+      components: ["helm-controller", "source-controller"],
+      inGit: true,
+      install: "paired",
+      path: "./clusters/prod",
+      operator: { deployment: "flux-system/flux-operator", version: "0.20.0", helmRelease: "flux-system/flux-operator", inGit: true, chart: { kind: "OCIRepository", namespace: "flux-system", name: "flux-operator" } },
+      ...fluxOver,
+    },
+    ...over,
+  });
+
+const operatorRow = (over = {}) =>
+  chart({
+    namespace: "flux-system",
+    name: "flux-operator",
+    tracked: false,
+    containers: [{ name: "chart", image: "ghcr.io/controlplaneio-fluxcd/charts/flux-operator", tag: "0.20.0", selected: false, status: "untracked" }],
+    ...over,
+  });
+
+test("UI-18 a chart and a FluxInstance are rows with their own names, keys and paths", () => {
+  assert.equal(kindOf(workload()), "Deployment");
+  assert.equal(workloadId(chart()).text, "default:chart/podinfo");
+  assert.equal(workloadId(fluxRow()).text, "flux-system:flux/flux");
+  // A chart and the Deployment it renders share a name and are two rows.
+  assert.equal(workloadKey(workload()), "default/podinfo");
+  assert.equal(workloadKey(chart()), "default/chart:podinfo");
+  assert.notEqual(workloadKey(chart()), workloadKey(workload()));
+  assert.deepEqual(parseRoute(routeTo("deploy", workloadKey(chart()))), { view: "deploy", workload: "default/chart:podinfo" });
+  assert.equal(workloadLabel(chart()), "chart default/podinfo");
+  assert.equal(workloadLabel(fluxRow()), "Flux flux-system/flux");
+
+  // Requests name the kind; a Deployment's do not change.
+  assert.equal(automationRequest(chart(), true).path, "/api/v1/workloads/default/podinfo/automation?kind=OCIRepository");
+  assert.equal(updateRequest(fluxRow(), "flux", "2.6.2").path, "/api/v1/workloads/flux-system/flux/image?kind=FluxInstance");
+  assert.equal(dryRun(lockRequest(chart(), true)).path, "/api/v1/workloads/default/podinfo/lock?kind=OCIRepository&dryRun=true");
+  assert.equal(automationRequest(workload(), true).path, "/api/v1/workloads/default/podinfo/automation");
+  const release = releaseRequest([
+    { w: chart(), c: chart().containers[0], tag: "6.7.1" },
+    { w: workload(), c: workload().containers[0], tag: "6.7.1" },
+  ]);
+  assert.deepEqual(release.body.updates, [
+    { kind: "OCIRepository", namespace: "default", name: "podinfo", container: "chart", tag: "6.7.1" },
+    { namespace: "default", name: "podinfo", container: "app", tag: "6.7.1" },
+  ]);
+});
+
+test("UI-18 a chart is updated and automated like any row, in words that fit it", () => {
+  const cell = updateCell(chart(), chart().containers[0]);
+  assert.equal(cell.kind, "button");
+  assert.equal(cell.tag, "6.7.1");
+  assert.equal(automateCell(chart()).kind, "button");
+  assert.ok(canPick(chart()));
+
+  const auto = confirmation("automate", chart(), me);
+  assert.equal(auto.title, "Automate chart default/podinfo?");
+  assert.match(auto.lines[1], /marker on the chart version \(spec\.ref\.tag\)/);
+  assert.match(confirmation("update", fluxRow(), me, { container: "flux" }).lines[1], /sets the Flux version \(spec\.distribution\.version\)/);
+  assert.match(controls(chart({ canWrite: false })).automate.reason, /may not patch this OCIRepository/);
+
+  const d = detailView(chart(), [
+    { workloads: [{ kind: "OCIRepository", namespace: "default", name: "podinfo" }], commit: "a" },
+    { workloads: [{ namespace: "default", name: "podinfo" }], commit: "b" },
+  ]);
+  assert.equal(d.lineHeading, "Version");
+  assert.deepEqual(d.usedBy, ["default/podinfo-release"]);
+  assert.deepEqual(d.history.map((e) => e.commit), ["a"], "the Deployment of the same name has its own history");
+  assert.equal(detailView(workload(), []).lineHeading, "Container");
+  assert.equal(historyRows([{ time: new Date().toISOString(), action: "automate", workloads: [{ kind: "OCIRepository", namespace: "default", name: "podinfo" }] }])[0].workloads[0], "default:chart/podinfo");
+  assert.equal(filterWorkloads([chart(), workload()], { text: "chart" }).length, 1);
+});
+
+test("UI-19 a range in Git is shown as automation that is already there", () => {
+  const range = chart({ follows: "6.x", tracked: false, containers: [{ name: "chart", image: "ghcr.io/stefanprodan/charts/podinfo", tag: "6.7.1", selected: false, status: "untracked" }] });
+  const cell = automateCell(range);
+  assert.equal(cell.kind, "follows");
+  assert.equal(cell.label, "Flux follows 6.x");
+  // The range is its own part, so the row can show all of it.
+  assert.equal(cell.words, "Flux follows");
+  assert.equal(cell.range, "6.x");
+  assert.match(cell.title, /automation in its simplest form/);
+  assert.match(cell.title, /pin one version in Git and automate it here/);
+  assert.equal(cell.action, undefined, "no Automate button is offered");
+  assert.equal(followsNote(range), cell.title);
+
+  // Counted as automated, never as untracked or as an update to release.
+  const kinds = workloadKinds(range);
+  assert.ok(kinds.has("automated"));
+  assert.ok(!kinds.has("untracked"));
+  const behind = chart({ follows: "6.x" });
+  assert.ok(!workloadKinds(behind).has("updates"));
+  assert.equal(releaseCandidates([behind]).length, 0);
+  assert.ok(!canPick(behind));
+
+  // Nothing about it can be changed from here, and the reason is the range.
+  const up = updateCell(range, range.containers[0]);
+  assert.equal(up.kind, "text");
+  assert.equal(up.label, "Upgraded by Flux");
+  const ctl = controls(range);
+  assert.ok(!ctl.automate.enabled && !ctl.lock.enabled && !ctl.track.enabled);
+  assert.match(ctl.automate.reason, /Follows the range 6\.x/);
+});
+
+test("UI-20 the Flux row says how far its operator lets Flux go", () => {
+  assert.ok(laterVersion("v2.7.0", "2.6.1"));
+  assert.ok(!laterVersion("2.6.1", "v2.6.1"));
+  assert.ok(!laterVersion("2.6.0", "2.6.1"));
+  assert.ok(!laterVersion("main", "2.6.1"));
+
+  const w = fluxRow();
+  const newer = newerNote(w, w.containers[0]);
+  assert.equal(newer.tag, "2.7.0");
+  assert.match(newer.title, /Flux Operator that runs installs up to 2\.6\.1/);
+  assert.match(newer.title, /Upgrade the operator first/);
+
+  const op = operatorRow({ tracked: true, containers: [{ name: "chart", image: "x", tag: "0.20.0", selected: true, latest: "0.21.0", status: "update-available" }] });
+  const notes = fluxNotes(w, [w, op]);
+  assert.equal(notes[0].level, "warn");
+  assert.match(notes[0].text, /Flux 2\.7\.0 is out/);
+  assert.match(notes[0].text, /\(0\.20\.0\) installs up to 2\.6\.1/);
+  assert.match(notes[0].text, /flux-system\/flux-operator, has 0\.21\.0 available/);
+  assert.match(notes.at(-1).text, /Installs helm-controller, source-controller/);
+
+  // A version beyond the cap is shown and not offered.
+  assert.deepEqual(tagChoices(w.containers[0], w), ["2.6.1"].filter((t) => t !== w.containers[0].tag));
+  const shown = detailView(w, []).containers[0].releases;
+  assert.deepEqual(shown.map((r) => [r.tag, !!r.beyond]), [["2.6.1", false], ["2.7.0", true]]);
+  assert.ok(!beyondCap(workload(), "9.9.9"), "only Flux has a cap");
+
+  // Within the cap there is nothing to warn about, and a Deployment has no such notes.
+  const within = fluxRow({ containers: [{ ...w.containers[0], newest: undefined }] });
+  assert.ok(!fluxNotes(within, [within, op]).some((n) => /is out/.test(n.text)));
+  assert.deepEqual(fluxNotes(workload(), []), []);
+});
+
+test("UI-20 automating Flux brings its operator along, and says so", () => {
+  const w = fluxRow();
+  const op = operatorRow();
+  assert.match(pairNote(w, [w, op]), /same commit automates the Flux Operator's chart, flux-system\/flux-operator/);
+  const text = confirmation("automate", w, me, { pair: pairNote(w, [w, op]) });
+  assert.equal(text.title, "Automate Flux flux-system/flux?");
+  assert.equal(text.lines.length, 3);
+  assert.match(text.lines[2], /the operator first, then Flux/);
+  assert.match(fluxNotes(w, [w, op]).find((n) => n.level === "info").text, /Automating this row automates both/);
+
+  // Nothing to add when the chart is automated already, follows a range, or is no pair.
+  assert.equal(pairNote(w, [w, operatorRow({ automated: true })]), "");
+  assert.equal(pairNote(w, [w, operatorRow({ follows: "0.x" })]), "");
+  assert.equal(pairNote(fluxRow({}, { install: "operator-not-in-git" }), [w, op]), "");
+  assert.equal(pairNote(chart(), [w, op]), "");
+  assert.equal(confirmation("automate", chart(), me, { pair: "" }).lines.length, 2);
+  assert.match(fluxNotes(w, [w, operatorRow({ follows: "0.x" })])[1].text, /follows the range 0\.x/);
+
+  // Flux automated alone is a state worth a warning.
+  const alone = fluxNotes(fluxRow({ automated: true }), [w, op]).find((n) => /its operator is not/.test(n.text));
+  assert.equal(alone.level, "warn");
+  assert.match(alone.text, /automate that row too/);
+
+  // What the server leaves out of a paired change reaches the review.
+  const view = planView({ changed: true, plans: [{ repository: "https://github.com/acme/fleet.git", branch: "main", changed: true, notes: ["The Flux Operator's chart is not automated with it."], rollout: [], files: [] }] });
+  assert.deepEqual(view.plans[0].notes, ["The Flux Operator's chart is not automated with it."]);
+  assert.deepEqual(planView({ plans: [{ repository: "x", branch: "main" }] }).plans[0].notes, []);
+});
+
+test("UI-20 what is not in Git is named, with the manifests that would bring it in", () => {
+  const manifests = "kind: OCIRepository\n---\nkind: HelmRelease\n";
+  const byHand = fluxRow({}, { install: "operator-not-in-git", suggest: manifests, operator: { deployment: "flux-system/flux-operator", version: "0.20.0", inGit: false } });
+  let note = fluxNotes(byHand, [byHand]).find((n) => n.code);
+  assert.equal(note.level, "warn");
+  assert.match(note.text, /installed by hand/);
+  assert.match(note.text, /add these manifests under \.\/clusters\/prod, next to the FluxInstance/);
+  assert.match(note.text, /flux-retro does not add files/);
+  assert.equal(note.code, manifests);
+  assert.equal(note.link, OPERATOR_INSTALL_DOCS);
+
+  const loose = fluxRow({ source: { writable: false, reason: "Unmanaged" } }, { install: "instance-not-in-git", inGit: false, path: "", suggest: "kind: FluxInstance\n" });
+  note = fluxNotes(loose, [loose]).find((n) => n.code);
+  assert.match(note.text, /applied by hand/);
+  assert.equal(note.code, "kind: FluxInstance\n");
+  assert.equal(automateCell(loose).kind, "none");
+
+  const neither = fluxRow({ source: { writable: false, reason: "Unmanaged" } }, { install: "neither-in-git", inGit: false, suggest: manifests + "---\nkind: FluxInstance\n" });
+  note = fluxNotes(neither, [neither]).find((n) => n.code);
+  assert.match(note.text, /Neither this FluxInstance nor the Flux Operator is in Git/);
+  assert.match(note.code, /kind: FluxInstance/);
+
+  const other = fluxRow({}, { install: "chart-not-followed", operator: { deployment: "flux-system/flux-operator", helmRelease: "flux-system/flux-operator", inGit: true } });
+  assert.match(fluxNotes(other, [other]).find((n) => /HelmRelease/.test(n.text)).text, /does not take its chart from an OCIRepository/);
+
+  // No operator found: nothing is claimed about it.
+  const unknown = fluxRow({ containers: [{ ...fluxRow().containers[0], newest: undefined }] }, { install: "operator-not-found", operator: undefined, components: [] });
+  assert.deepEqual(fluxNotes(unknown, [unknown]), []);
+});
+
+// ---- HelmReleases: UI-21, UI-22, UI-23 ----
+
+// The chart of HelmRelease default/podinfo-release, untracked unless said
+// otherwise, and the Deployment that release renders.
+const relChart = (over = {}) =>
+  chart({
+    name: "podinfo-chart",
+    tracked: false,
+    containers: [{ name: "chart", image: "ghcr.io/stefanprodan/charts/podinfo", tag: "6.5.0", selected: false, status: "untracked" }],
+    ...over,
+  });
+const rendered = (over = {}, chartOver = {}) =>
+  workload({
+    name: "podinfo-app",
+    tracked: false,
+    source: { ...workload().source, helmRelease: "default/podinfo-release" },
+    chart: { namespace: "default", name: "podinfo-chart", ...chartOver },
+    containers: [{ name: "app", image: "ghcr.io/stefanprodan/podinfo", tag: "6.5.0", selected: false, status: "untracked", pin: "tag" }],
+    ...over,
+  });
+const tracked = (c) => ({ ...c, selected: true, policy: "semver:*", latest: "6.7.1", candidates: ["6.7.1"], status: "update-available" });
+
+test("UI-21 a HelmRelease is one row; its chart and its images are lines of it", () => {
+  const plain = workload({ name: "plain" });
+  const lone = chart({ name: "lone", usedBy: [] });
+  const list = rows([relChart(), plain, rendered(), lone]);
+  assert.deepEqual(list.map((r) => workloadId(r).text), [
+    "default:chart/lone",
+    "default:deployment/plain",
+    "default:helmrelease/podinfo-release",
+  ], "a chart nobody installs and a Deployment no chart renders stay rows");
+
+  const rel = list[2];
+  assert.ok(isRelease(rel) && !isRelease(plain));
+  assert.equal(workloadKey(rel), "default/helmrelease:podinfo-release");
+  assert.deepEqual(members(rel).map(workloadKey), ["default/chart:podinfo-chart", "default/podinfo-app"]);
+  assert.deepEqual(rowLines(rel).map((l) => [l.label, l.c.image]), [
+    ["chart", "ghcr.io/stefanprodan/charts/podinfo"],
+    ["image", "ghcr.io/stefanprodan/podinfo"],
+  ], "the chart first, then each image");
+
+  // One place in the address, which the address of any line leads to.
+  assert.equal(findRow(list, "default/helmrelease:podinfo-release"), rel);
+  assert.equal(findRow(list, "default/chart:podinfo-chart"), rel);
+  assert.equal(findRow(list, "default/podinfo-app"), rel);
+  assert.equal(findRow(list, "default/plain"), plain);
+  assert.equal(findRow(list, "default/gone"), null);
+  assert.deepEqual(parseRoute(routeTo("deploy", workloadKey(rel)), null), { view: "deploy", workload: "default/helmrelease:podinfo-release" });
+
+  // A chart that two releases install is a line of each, and one workload.
+  const shared = rows([
+    relChart({ usedBy: ["default/a", "default/b"] }),
+    rendered({ name: "a", source: { ...workload().source, helmRelease: "default/a" } }),
+  ]);
+  assert.deepEqual(shared.map((r) => [r.name, members(r).length]), [["a", 2], ["b", 1]]);
+  assert.equal(flatten(shared).length, 2);
+
+  // Several images are told apart by the Deployment and container.
+  const two = rows([relChart(), rendered(), rendered({ name: "worker" })])[0];
+  assert.deepEqual(rowLines(two).map((l) => l.label), ["chart", "image · podinfo-app/app", "image · worker/app"]);
+
+  // One history, made of its lines'.
+  const d = releaseDetail(rel, [
+    { workloads: [{ kind: "OCIRepository", namespace: "default", name: "podinfo-chart" }], commit: "a" },
+    { workloads: [{ namespace: "default", name: "podinfo-app" }], commit: "b" },
+    { workloads: [{ namespace: "default", name: "plain" }], commit: "c" },
+  ]);
+  assert.deepEqual(d.history.map((e) => e.commit), ["a", "b"]);
+  assert.deepEqual(d.members.map((m) => `${m.what} ${m.name}`), ["Chart default/podinfo-chart", "Image default/podinfo-app"]);
+});
+
+test("UI-21 the summary and the filter count a release once", () => {
+  const untouched = rows([relChart(), rendered(), workload({ name: "plain" })]);
+  assert.deepEqual(summary(untouched), { all: 2, automated: 0, locked: 0, updates: 1, problems: 0, untracked: 1 });
+
+  // Automated when either line is; not "untracked" while anything is tracked.
+  const byChart = rows([relChart({ tracked: true, automated: true }), rendered({}, { automated: true })])[0];
+  assert.deepEqual([...workloadKinds(byChart)], ["automated"]);
+  const byRange = rows([relChart({ follows: "6.x" }), rendered({}, { follows: "6.x" })])[0];
+  assert.deepEqual([...workloadKinds(byRange)], ["automated"]);
+  const byImage = rows([relChart(), rendered({ tracked: true, automated: true })])[0];
+  assert.deepEqual([...workloadKinds(byImage)], ["automated"]);
+
+  // The filter finds a release by its own name, its kind, or a line's image.
+  for (const text of ["podinfo-release", "helmrelease", "charts/podinfo", "podinfo-app"]) {
+    assert.equal(filterWorkloads(untouched, { text }).length, 1, text);
+  }
+  assert.equal(filterWorkloads(untouched, { kind: "untracked" })[0].name, "podinfo-release");
+});
+
+test("UI-22 one Automate, and one choice: the chart, recommended, before the image tag", () => {
+  const rel = rows([relChart(), rendered()])[0];
+  const cell = releaseAutomateCell(rel);
+  assert.equal(cell.kind, "button");
+  assert.equal(cell.label, "Automate");
+  assert.ok(cell.enabled);
+
+  const choice = releaseChoice(rel, me);
+  assert.deepEqual(choice.ways.map((w) => [w.way, w.recommended, w.enabled]), [["chart", true, true], ["image", false, true]]);
+  assert.equal(choice.chosen, "chart", "the chart is chosen to begin with");
+  assert.match(choice.title, /HelmRelease default\/podinfo-release/);
+  assert.match(choice.lines[0], /github\.com\/acme\/fleet \(branch main\) as Jane Doe/);
+  assert.match(choice.lines[1], /upgraded one way/);
+  assert.match(choice.ways[0].text, /one line in Git moves the whole release/);
+  assert.match(choice.ways[1].text, /chart cannot be followed/);
+  // The values set the image's tag: the chart's way says what that means,
+  // and offers to take it out (UI-24).
+  assert.match(choice.ways[0].unpin.kept, /outranks the chart's own/);
+  assert.equal(choice.ways[1].unpin, undefined, "the image tag's way has nothing to take out");
+  // Each way is carried by its own workload.
+  assert.equal(workloadKey(choice.ways[0].w), "default/chart:podinfo-chart");
+  assert.equal(workloadKey(choice.ways[1].w), "default/podinfo-app");
+  assert.equal(automationRequest(choice.ways[0].w, true).path, "/api/v1/workloads/default/podinfo-chart/automation?kind=OCIRepository");
+});
+
+test("UI-22 a way that cannot be chosen says why, and the other is chosen", () => {
+  // The image is the chart's own: only the chart can be automated.
+  const own = rows([relChart(), rendered({ containers: [{ name: "app", image: "ghcr.io/acme/search", tag: "2.3.1", selected: false, status: "untracked", chartDefault: true }] })])[0];
+  let [byChart, byImage] = releaseWays(own);
+  assert.ok(byChart.enabled);
+  assert.ok(!byImage.enabled);
+  assert.match(byImage.reason, /values of the HelmRelease set no tag for this image/);
+  assert.equal(byChart.caveats.length, 0, "nothing in the values holds the image back");
+  assert.equal(byChart.unpin, null, "and there is nothing to take out of them");
+  assert.equal(releaseChoice(own, me).chosen, "chart");
+
+  // No chart that flux-retro follows: only the image tag.
+  const noChart = rows([rendered({ chart: undefined })])[0];
+  [byChart, byImage] = releaseWays(noChart);
+  assert.ok(!byChart.enabled);
+  assert.match(byChart.reason, /does not take its chart from an OCIRepository/);
+  assert.ok(byImage.enabled);
+  assert.equal(releaseChoice(noChart, me).chosen, "image");
+  assert.ok(releaseAutomateCell(noChart).enabled);
+
+  // The chart cannot be changed: its reason is the chart's own.
+  const readonly = rows([relChart({ canWrite: false }), rendered()])[0];
+  [byChart, byImage] = releaseWays(readonly);
+  assert.ok(!byChart.enabled);
+  assert.match(byChart.reason, /you may not patch this OCIRepository/);
+  assert.equal(releaseChoice(readonly, me).chosen, "image");
+
+  // Neither: the button is there, disabled, and says why.
+  const stuck = rows([relChart({ canWrite: false }), rendered({ canWrite: false })])[0];
+  const cell = releaseAutomateCell(stuck);
+  assert.equal(cell.kind, "button");
+  assert.ok(!cell.enabled);
+  assert.match(cell.title, /may not patch/);
+  assert.equal(releaseChoice(stuck, me).chosen, "");
+  // Nothing in Git to write to at all: no control.
+  const unwritable = { writable: false, reason: "UnsupportedRef" };
+  assert.equal(releaseAutomateCell(rows([relChart({ source: unwritable }), rendered({ source: { ...unwritable, helmRelease: "default/podinfo-release" } })])[0]).kind, "none");
+});
+
+test("UI-22 the row is automated when either way is, and says which", () => {
+  const byChart = rows([relChart({ tracked: true, automated: true }), rendered({}, { automated: true })])[0];
+  assert.deepEqual([releaseAutomateCell(byChart).kind, releaseAutomateCell(byChart).way], ["on", "chart"]);
+  const byImage = rows([relChart(), rendered({ tracked: true, automated: true })])[0];
+  assert.deepEqual([releaseAutomateCell(byImage).kind, releaseAutomateCell(byImage).way], ["on", "image tag"]);
+  const byRange = rows([relChart({ follows: "6.x" }), rendered({}, { follows: "6.x" })])[0];
+  assert.equal(releaseAutomateCell(byRange).kind, "follows");
+  assert.equal(releaseAutomateCell(byRange).range, "6.x");
+});
+
+test("UI-23 with the chart automated or following a range, the image tag is not offered", () => {
+  for (const [how, chartOver, rowChart] of [
+    ["is automated", { automated: true }, relChart({ tracked: true, automated: true })],
+    ["follows the range 6.x", { follows: "6.x" }, relChart({ follows: "6.x" })],
+  ]) {
+    const image = rendered({ tracked: true, containers: [tracked(rendered().containers[0])] }, chartOver);
+    assert.match(chartLed(image), new RegExp(`default/podinfo-chart ${how.replace(".", "\\.")}`));
+
+    // No Update, no Set tag, no checkbox, no update counted.
+    const cell = updateCell(image, image.containers[0]);
+    assert.deepEqual([cell.kind, cell.label], ["text", "With the chart"]);
+    assert.match(cell.title, /Comes with the chart/);
+    assert.equal(releaseCandidates([image]).length, 0);
+    assert.ok(!canPick(image));
+    assert.ok(!workloadKinds(image).has("updates"));
+    const ctl = controls(image);
+    assert.ok(!ctl.automate.enabled && !ctl.update.app.enabled);
+    assert.match(ctl.automate.reason, /Comes with the chart/);
+
+    // Not in the choice either, nor in the detail.
+    const rel = rows([rowChart, image])[0];
+    const [, byImage] = releaseWays(rel);
+    assert.ok(!byImage.enabled);
+    assert.match(byImage.reason, /Comes with the chart/);
+    const d = releaseDetail(rel, []);
+    assert.equal(d.ways[1].action, null);
+    assert.match(d.members[1].view.containers[0].led, /Comes with the chart/);
+  }
+  assert.equal(chartLed(rendered()), "", "a chart that is only pinned leads nothing");
+  assert.equal(chartLed(workload()), "");
+});
+
+test("UI-23 an image the chart alone decides has nothing to release by hand", () => {
+  const own = rendered({ containers: [{ name: "app", image: "ghcr.io/acme/search", tag: "2.3.1", selected: false, status: "untracked", chartDefault: true }] });
+  const cell = updateCell(own, own.containers[0]);
+  assert.deepEqual([cell.kind, cell.label], ["text", "With the chart"]);
+  assert.match(cell.title, /values of the HelmRelease set no tag for this image/);
+  assert.ok(!controls(own).automate.enabled);
+});
+
+test("UI-23 an image tag automation that is on can be stopped, and the detail offers the move to the chart", () => {
+  const image = rendered({ tracked: true, automated: true, containers: [tracked(rendered().containers[0])] });
+  const rel = rows([relChart(), image])[0];
+  const d = releaseDetail(rel, []);
+  const [byChart, byImage] = d.ways;
+  assert.deepEqual([byChart.action.label, byChart.action.action, byChart.action.enabled], ["Move to the chart", "automate", true]);
+  assert.ok(byChart.caveats.some((c) => /same commit ends that/.test(c)));
+  assert.deepEqual([byImage.state, byImage.action.label, byImage.action.action, byImage.action.enabled], ["On", "Stop automating", "deautomate", true]);
+  assert.equal(workloadKey(byImage.w), "default/podinfo-app");
+
+  // The confirmation of the move repeats it.
+  const note = oneWayNote(rel.chart, [rel.chart, image]);
+  assert.match(note, /ends the image tag automation of HelmRelease default\/podinfo-release/);
+  assert.ok(confirmation("automate", rel.chart, me, { pair: note }).lines.includes(note));
+  assert.equal(oneWayNote(rel.chart, [rel.chart, rendered()]), "");
+
+  // Both on, as Git may have it by hand: the image's can still be stopped.
+  const both = rows([relChart({ tracked: true, automated: true }), rendered({ tracked: true, automated: true }, { automated: true })])[0];
+  const ways = releaseDetail(both, []).ways;
+  assert.deepEqual(ways.map((w) => w.action && w.action.label), ["Stop automating", "Stop automating"]);
+  assert.ok(ways[1].action.enabled);
+  assert.equal(releaseAutomateCell(both).way, "chart");
+});
+
+test("UI-24 choosing the chart offers to take the image's tag out of the values, in the same commit", () => {
+  const rel = rows([relChart(), rendered()])[0];
+  const [byChart] = releaseWays(rel);
+  assert.equal(byChart.caveats.length, 0, "the offer says it; there is no second warning");
+  assert.deepEqual(byChart.unpin.images, [{ workload: "default/podinfo-app", container: "app", image: "ghcr.io/stefanprodan/podinfo", tag: "6.5.0" }]);
+  assert.match(byChart.unpin.label, /^Take the tag of stefanprodan\/podinfo \(6\.5\.0\) out of the values, so the image comes with the chart$/);
+  assert.match(byChart.unpin.kept, /Left in, that line outranks the chart's own, and new chart versions will not change this image/);
+  assert.match(byChart.unpin.unknown, /does not read charts/);
+  assert.equal(byChart.unpin.also, "", "an image that is not tracked has no policy to end");
+  // A tracked image's policy has nothing left to follow, and the offer says so.
+  const followed = releaseWays(rows([relChart(), rendered({ tracked: true, containers: [{ ...tracked(rendered().containers[0]) }] })])[0])[0];
+  assert.match(followed.unpin.also, /image's own policy and scanning end in the same commit/);
+
+  // Taken, the request says so; left, it is the request it always was.
+  assert.deepEqual(automationRequest(byChart.w, true, undefined, { unpin: true }).body, { automated: true, unpin: true });
+  assert.deepEqual(automationRequest(byChart.w, true, undefined, { unpin: false }).body, { automated: true });
+  assert.deepEqual(automationRequest(byChart.w, false, undefined, { unpin: true }).body, { automated: false }, "it goes with automating only");
+
+  // Asked in the detail as well, where the chart's way is chosen by a button.
+  const way = releaseDetail(rel).ways[0];
+  assert.equal(way.action.label, "Automate the chart");
+  assert.match(way.unpin.offer, /offers to take the tag of stefanprodan\/podinfo \(6\.5\.0\) out of the values in the same commit/);
+  assert.equal(way.more, null, "nothing is automated yet, so there is no second button");
+
+  // Two images of one release are named together.
+  const two = rows([
+    relChart(),
+    rendered(),
+    rendered({ name: "podinfo-proxy", containers: [{ name: "proxy", image: "ghcr.io/acme/proxy", tag: "1.0.0", selected: false, status: "untracked", pin: "tag" }] }),
+  ])[0];
+  const u = releaseWays(two)[0].unpin;
+  assert.match(u.label, /^Take the tags of stefanprodan\/podinfo \(6\.5\.0\) and acme\/proxy \(1\.0\.0\) out of the values, so the images come with the chart$/);
+  assert.match(u.kept, /those lines outrank/);
+});
+
+test("UI-24 a tag that cannot be taken out here is said, with why", () => {
+  const pinned = (pin, over = {}) =>
+    releaseWays(rows([relChart(), rendered({ containers: [{ name: "app", image: "ghcr.io/stefanprodan/podinfo", tag: "6.5.0", selected: false, status: "untracked", pin }], ...over })])[0])[0];
+  let byChart = pinned("image");
+  assert.equal(byChart.unpin, null);
+  assert.match(byChart.caveats[0], /set the tag of stefanprodan\/podinfo to 6\.5\.0/);
+  assert.match(byChart.caveats[0], /one string with the image's name, so it has to be taken out by hand/);
+  byChart = pinned("other");
+  assert.equal(byChart.unpin, null);
+  assert.match(byChart.caveats[0], /has to be taken out by hand/);
+  byChart = pinned("tag", { locked: true, tracked: true });
+  assert.equal(byChart.unpin, null);
+  assert.match(byChart.caveats[0], /locked, and a lock holds its image/);
+  // A chart that follows a range is not flux-retro's to change at all.
+  const ranged = releaseWays(rows([relChart({ follows: "6.x" }), rendered({}, { follows: "6.x" })])[0])[0];
+  assert.equal(ranged.unpin, null);
+});
+
+test("UI-24 a chart that is automated already offers to remove a tag still in the values", () => {
+  const rel = rows([relChart({ tracked: true, automated: true }), rendered({}, { automated: true })])[0];
+  const way = releaseDetail(rel).ways[0];
+  assert.equal(way.action.label, "Stop automating");
+  assert.deepEqual([way.more.label, way.more.action, way.more.enabled], ["Let the chart decide the image", "unpin", true]);
+  assert.match(way.unpin.still, /values still set the tag of stefanprodan\/podinfo \(6\.5\.0\)\. That line outranks the chart's own/);
+  const text = confirmation("unpin", way.w, me, { unpin: way.unpin });
+  assert.equal(text.title, "Let chart default/podinfo-chart decide the image?");
+  assert.match(text.lines[0], /github\.com\/acme\/fleet \(branch main\) as Jane Doe/);
+  assert.match(text.lines[1], /takes the tag of stefanprodan\/podinfo \(6\.5\.0\) out of the values of the HelmRelease/);
+  assert.match(text.lines[2], /does not read charts/);
+  assert.equal(text.confirm, "Commit and remove");
+  // Once nothing is left in the values, there is nothing to offer.
+  const done = rows([relChart({ tracked: true, automated: true }), rendered({ containers: [{ name: "app", image: "ghcr.io/stefanprodan/podinfo", tag: "6.5.0", selected: false, status: "untracked", chartDefault: true }] }, { automated: true })])[0];
+  assert.equal(releaseDetail(done).ways[0].more, null);
+});
+
+test("UI-24 the review says the image will come from the chart, and that its version is not known here", () => {
+  const [line] = rolloutLines([{ workload: "default/podinfo-app", container: "app", image: "ghcr.io/stefanprodan/podinfo", from: "6.5.0", by: "chart" }]);
+  assert.equal(line.who, "default/podinfo-app (app)");
+  assert.equal(line.change, "6.5.0 → the chart's own");
+  assert.match(line.note, /takes this tag out of the values/);
+  assert.match(line.note, /does not read charts, so it cannot say/);
+  assert.ok(!line.warn);
+  assert.match(pendingLabel({ action: "unpin", commit: "0123456789abcdef" }), /^Handing the image to the chart · 0123456/);
+  assert.equal(historyRows([{ commit: "0123456789abcdef", time: "2026-01-01T00:00:00Z", action: "unpin", workloads: [], changes: [] }])[0].what, "Image left to the chart");
+});
+
+test("UI-25 Setup says whose credentials were checked, not which branch", () => {
+  const reader = { gitRepository: "flux-system/flux-system", url: "ssh://git@github.com/acme/fleet.git", branch: "main" };
+  // Flux reads without a key, and a GitRepository beside it holds the one that pushes.
+  const both = pushesWith({ ...reader, pushWith: "flux-system/fleet-push", secret: "flux-system/fleet-push-auth", state: "ok" });
+  assert.match(both, /Flux deploys from GitRepository flux-system\/flux-system, which has no credentials/);
+  assert.match(both, /pushed with GitRepository flux-system\/fleet-push \(secret flux-system\/fleet-push-auth\)/);
+  // One GitRepository for both, with a secret or with none.
+  assert.match(pushesWith({ ...reader, secret: "flux-system/flux-system", state: "denied" }), /pushed with its credentials \(secret flux-system\/flux-system\)/);
+  assert.match(pushesWith({ ...reader, state: "no-credentials" }), /pushed with its credentials \(no credentials\)/);
+  for (const text of [both, pushesWith(reader)]) assert.ok(!/branch/.test(text), text);
+
+  assert.deepEqual(SOURCE_STATES, {
+    ok: "can push",
+    "no-credentials": "no credentials",
+  "no-access": "secret not readable",
+    denied: "read-only key",
+    refused: "last commit refused",
+    error: "check failed",
+  });
+
+  // The detail names the GitRepository pushed with, when it is another one.
+  const d = detailView(workload({ source: { ...workload().source, pushWith: "flux-system/fleet-push" } }));
+  assert.equal(d.source.pushWith, "flux-system/fleet-push");
+  assert.equal(detailView(workload()).source.pushWith, "");
 });

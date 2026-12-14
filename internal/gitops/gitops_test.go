@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 	"golang.org/x/crypto/ssh"
@@ -303,6 +305,27 @@ func TestReposChange(t *testing.T) {
 		}
 	})
 
+	t.Run("GIT-20 a change says how long its parts took", func(t *testing.T) {
+		r := newRemote(t, map[string]string{"a.txt": "one\n"})
+		repos := &Repos{WorkDir: t.TempDir(), Bot: bot}
+		const thinking = 30 * time.Millisecond
+		res, err := repos.Change(ctx, ref(r), Credentials{}, Commit{Subject: "edit a"}, func(tree *Tree) error {
+			time.Sleep(thinking)
+			return tree.WriteFile("a.txt", []byte("two\n"))
+		})
+		if err != nil || !res.Changed {
+			t.Fatalf("res = %+v, err = %v", res, err)
+		}
+		if res.Took.Fetch <= 0 || res.Took.Push <= 0 || res.Took.Edit < thinking || res.Took.Edit > thinking+2*time.Second {
+			t.Fatalf("took = %+v", res.Took)
+		}
+		// A change that writes nothing pushes nothing, and says so.
+		res, err = repos.Change(ctx, ref(r), Credentials{}, Commit{Subject: "nothing"}, func(*Tree) error { return nil })
+		if err != nil || res.Changed || res.Took.Fetch <= 0 || res.Took.Push != 0 {
+			t.Fatalf("res = %+v, err = %v", res, err)
+		}
+	})
+
 	t.Run("GIT-2 an error from the change function commits nothing", func(t *testing.T) {
 		r := newRemote(t, map[string]string{"a.txt": "one\n"})
 		repos := &Repos{WorkDir: t.TempDir(), Bot: bot}
@@ -389,6 +412,63 @@ func TestReposChange(t *testing.T) {
 			}
 			return nil
 		})
+	})
+
+	t.Run("GIT-19 a branch rule that refuses the push is told apart, once", func(t *testing.T) {
+		r := newRemote(t, map[string]string{"a.txt": "one\n"})
+		// The host's rule: nothing reaches this branch but through a review.
+		r.Protect("GH013: Repository rule violations found for refs/heads/main.", "- Changes must be made through a pull request.")
+		repos := &Repos{WorkDir: t.TempDir(), Bot: bot}
+		before, calls := r.SHA(), 0
+		_, err := repos.Change(ctx, ref(r), Credentials{}, Commit{Subject: "edit a"}, func(tree *Tree) error {
+			calls++
+			return tree.WriteFile("a.txt", []byte("two\n"))
+		})
+		var refused *RefusedError
+		if !errors.As(err, &refused) {
+			t.Fatalf("err = %v", err)
+		}
+		if calls != 1 || r.SHA() != before {
+			t.Fatalf("calls = %d, head moved: %v", calls, r.SHA() != before)
+		}
+		for _, want := range []string{"declined", "branch main", "remove that rule", "requires pull requests"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("message lacks %q: %v", want, err)
+			}
+		}
+		t.Logf("reason: %s", refused.Reason)
+
+		// With the rule gone the same change goes in.
+		r.Unprotect()
+		res, err := repos.Change(ctx, ref(r), Credentials{}, Commit{Subject: "edit a"}, func(tree *Tree) error {
+			return tree.WriteFile("a.txt", []byte("two\n"))
+		})
+		if err != nil || !res.Changed || r.File("a.txt") != "two\n" {
+			t.Fatalf("res = %+v, err = %v", res, err)
+		}
+	})
+
+	t.Run("GIT-19 a branch that moved is not a refusal", func(t *testing.T) {
+		main := RepoRef{URL: "https://example.com/acme/fleet", Branch: "main"}
+		for _, msg := range []string{
+			"command error on refs/heads/main: non-fast-forward",
+			"command error on refs/heads/main: failed to update ref",
+			"command error on refs/heads/other: protected branch hook declined",
+			"authentication required",
+		} {
+			if got := refusal(main, errors.New(msg), ""); got != nil {
+				t.Errorf("%q read as a refusal: %v", msg, got)
+			}
+		}
+		for _, msg := range []string{
+			"command error on refs/heads/main: protected branch hook declined",
+			"command error on refs/heads/main: push declined due to repository rule violations",
+			"command error on refs/heads/main: pre-receive hook declined",
+		} {
+			if got := refusal(main, errors.New(msg), "remote: error: GH006\n"); got == nil || !strings.Contains(got.Reason, "GH006") {
+				t.Errorf("%q not read as a refusal: %v", msg, got)
+			}
+		}
 	})
 
 	t.Run("GIT-1 a missing branch is an error", func(t *testing.T) {

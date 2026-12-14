@@ -21,6 +21,13 @@ type Authorizer interface {
 	CanView(ctx context.Context, u auth.User, namespace string) bool
 	// CanWrite reports whether the user may change a workload.
 	CanWrite(ctx context.Context, u auth.User, namespace, name string) bool
+	// CanWriteRelease reports whether the user may change a HelmRelease,
+	// which is what changes for a workload a chart renders (AUTHZ-5).
+	CanWriteRelease(ctx context.Context, u auth.User, namespace, name string) bool
+	// CanWriteKind reports whether the user may change a workload that is
+	// not a Deployment: an OCIRepository or a FluxInstance (AUTHZ-6). A kind
+	// flux-retro does not know is refused.
+	CanWriteKind(ctx context.Context, u auth.User, kind, namespace, name string) bool
 }
 
 // AllowAll permits everything; it backs --insecure-no-auth.
@@ -28,6 +35,13 @@ type AllowAll struct{}
 
 func (AllowAll) CanView(context.Context, auth.User, string) bool          { return true }
 func (AllowAll) CanWrite(context.Context, auth.User, string, string) bool { return true }
+func (AllowAll) CanWriteRelease(context.Context, auth.User, string, string) bool {
+	return true
+}
+func (AllowAll) CanWriteKind(_ context.Context, _ auth.User, kind, _, _ string) bool {
+	_, known := byKind[kind]
+	return known
+}
 
 const cacheTTL = 30 * time.Second
 
@@ -61,20 +75,44 @@ type decision struct {
 	at      time.Time
 }
 
+// resource is the kind of object a review asks about.
+type resource struct{ group, version, name string }
+
+var (
+	deployments  = resource{"apps", "v1", "deployments"}
+	helmReleases = resource{"helm.toolkit.fluxcd.io", "v2", "helmreleases"}
+
+	// byKind is the resource to ask about for each kind of workload.
+	byKind = map[string]resource{
+		"Deployment":    deployments,
+		"OCIRepository": {"source.toolkit.fluxcd.io", "v1", "ocirepositories"},
+		"FluxInstance":  {"fluxcd.controlplane.io", "v1", "fluxinstances"},
+	}
+)
+
 func (r *RBAC) CanView(ctx context.Context, u auth.User, namespace string) bool {
-	return r.can(ctx, u, "list", namespace, "")
+	return r.can(ctx, u, deployments, "list", namespace, "")
 }
 
 func (r *RBAC) CanWrite(ctx context.Context, u auth.User, namespace, name string) bool {
-	return r.can(ctx, u, "patch", namespace, name)
+	return r.can(ctx, u, deployments, "patch", namespace, name)
 }
 
-func (r *RBAC) can(ctx context.Context, u auth.User, verb, namespace, name string) bool {
+func (r *RBAC) CanWriteRelease(ctx context.Context, u auth.User, namespace, name string) bool {
+	return r.can(ctx, u, helmReleases, "patch", namespace, name)
+}
+
+func (r *RBAC) CanWriteKind(ctx context.Context, u auth.User, kind, namespace, name string) bool {
+	res, known := byKind[kind]
+	return known && r.can(ctx, u, res, "patch", namespace, name)
+}
+
+func (r *RBAC) can(ctx context.Context, u auth.User, res resource, verb, namespace, name string) bool {
 	now := time.Now
 	if r.Now != nil {
 		now = r.Now
 	}
-	key := strings.Join([]string{u.Username, strings.Join(u.Groups, ","), verb, namespace, name}, "\x00")
+	key := strings.Join([]string{u.Username, strings.Join(u.Groups, ","), res.group, res.name, verb, namespace, name}, "\x00")
 
 	r.mu.Lock()
 	d, ok := r.cache[key]
@@ -87,7 +125,7 @@ func (r *RBAC) can(ctx context.Context, u auth.User, verb, namespace, name strin
 		User:   u.Username,
 		Groups: u.Groups,
 		ResourceAttributes: &authorizationv1.ResourceAttributes{
-			Group: "apps", Version: "v1", Resource: "deployments",
+			Group: res.group, Version: res.version, Resource: res.name,
 			Verb: verb, Namespace: namespace, Name: name,
 		},
 	})

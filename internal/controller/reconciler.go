@@ -1,6 +1,6 @@
 // Package controller reconciles namespaces: it derives Flux image objects
-// from Deployment annotations and converges setter markers in Git
-// (docs/spec/04-controller.md).
+// from the annotations of workloads (Deployments, charts, FluxInstances) and
+// converges setter markers in Git (docs/spec/04-controller.md).
 package controller
 
 import (
@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -42,6 +44,11 @@ const (
 
 const syncRequeue = 15 * time.Second
 
+// capRecheck is how often a namespace with a FluxInstance is looked at again
+// with nothing having changed in it: what the operator says it can install
+// arrives as an Event, which is not watched (FLX-19).
+const capRecheck = 10 * time.Minute
+
 // gitRetry is how long to wait before trying again after Git failed
 // (CTL-14). Nothing in the cluster changes when a clone or push fails, so
 // without it no event would ever bring the workload back.
@@ -65,7 +72,7 @@ func (c Config) Watches(namespace string) bool {
 
 // EventSink receives Kubernetes events about workloads.
 type EventSink interface {
-	Event(d *appsv1.Deployment, warning bool, reason, message string)
+	Event(o client.Object, warning bool, reason, message string)
 }
 
 // Reconciler reconciles one namespace per request; the request's Name is the
@@ -78,6 +85,12 @@ type Reconciler struct {
 	Writer    *gitops.Writer
 	Status    *status.Store
 	Events    EventSink
+	// Helm says the cluster serves HelmReleases, so they can be watched.
+	Helm bool
+	// Charts and Instances say the cluster serves OCIRepositories and the
+	// Flux Operator's FluxInstances: the workloads that are not Deployments
+	// (CTL-16).
+	Charts, Instances bool
 
 	mu sync.Mutex
 	// fetched remembers, per ImageUpdateAutomation, the pushed commit that
@@ -86,12 +99,11 @@ type Reconciler struct {
 }
 
 type workload struct {
-	d         *appsv1.Deployment
+	*flux.Workload
 	automated bool
-	locked    bool              // ANN-16: no markers while locked
-	selected  []string          // containers that get a policy
-	images    map[string]string // live image by container
-	source    *flux.Source      // set once discovered
+	locked    bool         // ANN-16: no markers while locked
+	selected  []string     // lines that get a policy
+	source    *flux.Source // set once discovered
 	report    status.Workload
 	committed string
 }
@@ -113,6 +125,7 @@ type pass struct {
 	invalid      bool                   // some workload has invalid annotations
 	waiting      bool
 	retry        bool // a Git operation failed; come back on our own (CTL-14)
+	recheck      bool // a cap is in force; look again later (FLX-19)
 }
 
 // Reconcile implements reconcile.Reconciler.
@@ -145,11 +158,29 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 	sort.Slice(deps.Items, func(i, j int) bool { return deps.Items[i].Name < deps.Items[j].Name })
 
-	var workloads []*workload
+	var found []*flux.Workload
 	for i := range deps.Items {
-		if d := &deps.Items[i]; d.DeletionTimestamp == nil {
-			workloads = append(workloads, r.desire(p, d))
+		d := &deps.Items[i]
+		// What a FluxInstance's operator installs is not a workload of its
+		// own: its version is the FluxInstance's (DSC-12).
+		if d.DeletionTimestamp != nil || (r.Instances && flux.PartOfInstance(d.Labels).Name != "") {
+			continue
 		}
+		found = append(found, flux.ForDeployment(d))
+	}
+	others, _, err := flux.Others(ctx, r.Client, flux.APIs{Helm: r.Helm, Charts: r.Charts, Instances: r.Instances}, ns)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	found = append(found, others...)
+
+	var workloads []*workload
+	for _, wl := range found {
+		w, err := r.desire(ctx, p, wl)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		workloads = append(workloads, w)
 	}
 
 	if err := r.applyObjects(ctx, p); err != nil {
@@ -174,6 +205,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{RequeueAfter: syncRequeue}, nil
 	case p.retry:
 		return reconcile.Result{RequeueAfter: gitRetry}, nil
+	case p.recheck:
+		return reconcile.Result{RequeueAfter: capRecheck}, nil
 	}
 	return reconcile.Result{}, nil
 }
@@ -204,47 +237,61 @@ func (r *Reconciler) load(ctx context.Context, p *pass) error {
 	return nil
 }
 
-// desire computes the objects one Deployment calls for.
-func (r *Reconciler) desire(p *pass, d *appsv1.Deployment) *workload {
-	w := &workload{d: d, images: map[string]string{}}
-	var regular, init []string
-	for _, c := range d.Spec.Template.Spec.Containers {
-		regular = append(regular, c.Name)
-		w.images[c.Name] = c.Image
-	}
-	for _, c := range d.Spec.Template.Spec.InitContainers {
-		init = append(init, c.Name)
-		w.images[c.Name] = c.Image
-	}
+// desire computes the objects one workload calls for. What is wanted is read
+// from the workload's annotations, or for a Deployment a chart renders, from
+// those of its HelmRelease. The returned error is for cluster API failures
+// only.
+func (r *Reconciler) desire(ctx context.Context, p *pass, wl *flux.Workload) (*workload, error) {
+	w := &workload{Workload: wl}
 
-	intent, err := r.Builder.Annotations.Parse(d.Annotations)
+	wanted, err := wl.Intent(ctx, r.Client)
+	if err != nil {
+		return nil, err
+	}
+	intent, err := r.Builder.Annotations.Parse(wanted)
 	var selected []string
 	if err == nil {
-		selected, err = intent.Select(regular, init)
+		selected, err = intent.Select(wl.Regular, wl.Init)
 	}
 	if err != nil {
 		// ANN-2: report, and leave everything that exists for it untouched.
 		w.report.Add("", ReasonInvalidAnnotations, err.Error())
 		p.invalid = true
 		for name, pol := range p.policies {
-			if pol.Annotations[r.Builder.WorkloadKey()] == d.Name {
+			if pol.Annotations[r.Builder.WorkloadKey()] == wl.ID() {
 				p.keep[name] = true
 			}
 		}
-		return w
+		return w, nil
 	}
 	switch {
 	case intent.Tracked:
 		w.automated, w.locked = intent.Automated, intent.Locked
 	case r.Config.ScanAll:
-		selected = regular
+		selected = wl.Regular
 	default:
-		return w
+		return w, nil
+	}
+	if !wl.Pinned() {
+		// There is no pinned version to put a marker on (DSC-11, DSC-12).
+		switch {
+		case wl.Reason != "":
+			if intent.Tracked {
+				w.report.Add("", wl.Reason, fmt.Sprintf("%s %s", wl, wl.Message))
+			}
+			w.automated = false
+			return w, nil
+		case w.automated:
+			w.report.Add("", flux.ReasonFollowsRange, fmt.Sprintf(
+				"%s follows the range %q: Flux already upgrades it, without a commit. To have each upgrade committed to Git instead, pin one version there; otherwise remove the %s annotation",
+				wl, wl.Follows, r.Builder.Annotations.Key("automated")))
+		}
+		w.automated = false
 	}
 
-	auth := flux.RegistryAuthFor(d)
+	auth := wl.RegistryAuth()
 	for _, c := range selected {
-		ref := imageref.Parse(w.images[c])
+		ref := imageref.Parse(wl.Images[c])
 		if ref.Name == "" {
 			continue
 		}
@@ -252,17 +299,35 @@ func (r *Reconciler) desire(p *pass, d *appsv1.Deployment) *workload {
 		if intent.Tracked {
 			policy, _ = intent.PolicyFor(c) // validated by Parse
 		}
+		if u, ok := wl.Object.(*unstructured.Unstructured); ok && wl.Kind == flux.KindInstance {
+			if policy.SemVer == "" {
+				w.report.Add(c, ReasonInvalidAnnotations, "Flux's versions are followed with a semver policy only")
+				continue
+			}
+			// FLX-19: never select a Flux the operator would refuse. What is
+			// known only grows, so the cap found before is kept.
+			known := ""
+			if have, ok := p.policies[wl.PolicyName(c)]; ok {
+				known = have.Annotations[r.Builder.CapKey()]
+			}
+			wl.Cap = flux.InstanceCap(ctx, r.APIReader, u, known)
+			p.recheck = true
+		}
 		repo := r.Builder.ImageRepository(p.ns, ref.Name, auth)
 		if _, ok := p.wantRepos[repo.Name]; !ok {
 			p.wantRepos[repo.Name] = repo // first workload by name decides (FLX-4)
 		}
 		p.repoUsers[repo.Name] = append(p.repoUsers[repo.Name], w)
-		pol := r.Builder.ImagePolicy(d, c, repo.Name, policy)
+		pol := r.Builder.Policy(wl, c, repo.Name, policy)
 		p.wantPolicies[pol.Name] = pol
 		p.policyOwner[pol.Name] = w
+		if newest := r.Builder.Newest(wl, c, repo.Name, policy); newest != nil {
+			p.wantPolicies[newest.Name] = newest
+			p.policyOwner[newest.Name] = w
+		}
 		w.selected = append(w.selected, c)
 	}
-	return w
+	return w, nil
 }
 
 // applyObjects creates or updates ImageRepositories and ImagePolicies,
@@ -290,7 +355,20 @@ func (r *Reconciler) applyObjects(ctx context.Context, p *pass) error {
 		upd.Spec.Interval = want.Spec.Interval
 		upd.Spec.SecretRef = want.Spec.SecretRef
 		upd.Spec.ServiceAccountName = want.Spec.ServiceAccountName
-		if !equality.Semantic.DeepEqual(have.Spec, upd.Spec) {
+		upd.Spec.ExclusionList = want.Spec.ExclusionList
+		key := r.Builder.AppliedFromKey()
+		from := want.Annotations[key]
+		if from != upd.Annotations[key] {
+			if from == "" {
+				delete(upd.Annotations, key)
+			} else {
+				if upd.Annotations == nil {
+					upd.Annotations = map[string]string{}
+				}
+				upd.Annotations[key] = from
+			}
+		}
+		if !equality.Semantic.DeepEqual(have.Spec, upd.Spec) || have.Annotations[key] != from {
 			if err := r.Client.Update(ctx, upd); err != nil {
 				return err
 			}
@@ -365,7 +443,7 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 	var changes []gitops.MarkerChange
 	if w.automated && !w.locked { // CTL-12
 		for _, c := range w.selected {
-			name := flux.ImagePolicyName(w.d.Name, c)
+			name := w.PolicyName(c)
 			if p.conflicts[name] {
 				continue
 			}
@@ -375,7 +453,7 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 	}
 	for _, name := range sortedKeys(p.policies) {
 		pol := p.policies[name]
-		if pol.Annotations[r.Builder.WorkloadKey()] == w.d.Name &&
+		if pol.Annotations[r.Builder.WorkloadKey()] == w.ID() &&
 			pol.Annotations[r.Builder.MarkedKey()] == "true" && !wantMarked[name] && !p.keep[name] {
 			changes = append(changes, gitops.MarkerChange{
 				Container: pol.Annotations[r.Builder.ContainerKey()], Policy: name, Present: false,
@@ -386,7 +464,7 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		return nil // CTL-7: nothing to look up in Git
 	}
 
-	src, err := flux.Discover(ctx, r.Client, w.d)
+	src, err := w.Discover(ctx, r.Client)
 	if err != nil {
 		return err
 	}
@@ -396,30 +474,39 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		return nil
 	}
 	if !src.InSync {
-		w.report.Wait(ReasonWaitingForSync, fmt.Sprintf("Kustomization %s has not yet applied %s", src.Kustomization, orUnknown(src.Revision)))
+		waitingOn := fmt.Sprintf("Kustomization %s has not yet applied %s", src.Kustomization, orUnknown(src.Revision))
+		switch {
+		case src.AppliedSHA != src.SHA:
+		case src.HelmRelease.Name != "":
+			waitingOn = fmt.Sprintf("HelmRelease %s has not yet finished upgrading to %s", src.HelmRelease, orUnknown(src.Revision))
+		case w.Kind != flux.KindDeployment:
+			// DSC-13: applied, but its controller has not finished with it.
+			waitingOn = fmt.Sprintf("%s is not ready yet at %s", w, orUnknown(src.Revision))
+		}
+		w.report.Wait(ReasonWaitingForSync, waitingOn)
 		p.waiting = true
 		return nil
 	}
 	creds, err := flux.LoadCredentials(ctx, r.APIReader, src)
 	if err != nil {
 		w.report.Add("", ReasonGitError, err.Error())
-		log.FromContext(ctx).Info("git operation failed; will retry", "workload", w.d.Namespace+"/"+w.d.Name, "error", err.Error())
+		log.FromContext(ctx).Info("git operation failed; will retry", "workload", w.String(), "error", err.Error())
 		p.retry = true
 		return nil
 	}
 
-	target := gitops.Target{Repo: src.RepoRef(), Creds: creds, Source: src.Locate, Namespace: w.d.Namespace, Name: w.d.Name}
+	target := src.TargetFor(creds, w.Workload)
 	edit := gitops.Edit{Markers: changes, LiveImages: map[string]string{}}
 	for _, ch := range changes {
 		if ch.Present {
-			edit.LiveImages[ch.Container] = w.images[ch.Container]
+			edit.LiveImages[ch.Container] = w.Images[ch.Container]
 		}
 	}
 
 	out, err := r.Writer.Check(ctx, target, edit, src.SHA)
 	if err != nil {
 		w.report.Add("", ReasonGitError, err.Error())
-		log.FromContext(ctx).Info("git operation failed; will retry", "workload", w.d.Namespace+"/"+w.d.Name, "error", err.Error())
+		log.FromContext(ctx).Info("git operation failed; will retry", "workload", w.String(), "error", err.Error())
 		p.retry = true
 		return nil
 	}
@@ -430,13 +517,13 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		return nil
 	}
 	if out.Changed && len(out.Problems) == 0 {
-		subject := fmt.Sprintf("stop automating %s/%s", w.d.Namespace, w.d.Name)
+		subject := "stop automating " + w.Label()
 		if w.automated && !w.locked {
-			subject = fmt.Sprintf("automate %s/%s", w.d.Namespace, w.d.Name)
+			subject = "automate " + w.Label()
 		}
 		out, err = r.Writer.Apply(ctx, target, edit, gitops.Commit{
 			Subject: subject,
-			Body:    []string{fmt.Sprintf("Workload: Deployment %s/%s", w.d.Namespace, w.d.Name)},
+			Body:    []string{"Workload: " + w.String()},
 			Parent:  src.SHA, // CTL-5: never build on a revision Flux has not applied
 		})
 		if errors.Is(err, gitops.ErrBranchMoved) {
@@ -446,12 +533,12 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		}
 		if err != nil {
 			w.report.Add("", ReasonGitError, err.Error())
-			log.FromContext(ctx).Info("git operation failed; will retry", "workload", w.d.Namespace+"/"+w.d.Name, "error", err.Error())
+			log.FromContext(ctx).Info("git operation failed; will retry", "workload", w.String(), "error", err.Error())
 			p.retry = true
 			return nil
 		}
 		if out.Changed {
-			log.FromContext(ctx).Info("committed", "workload", w.d.Namespace+"/"+w.d.Name, "subject", subject, "commit", out.Head)
+			log.FromContext(ctx).Info("committed", "workload", w.String(), "subject", subject, "commit", out.Head)
 			w.committed = out.Head
 			w.report.LastCommit, w.report.LastCommitTime = out.Head, time.Now()
 			if err := flux.RequestReconcile(ctx, r.Client, src.GitRepository); err != nil {
@@ -513,6 +600,11 @@ func (r *Reconciler) followPushes(ctx context.Context, p *pass) {
 		if repo.Namespace == "" {
 			repo.Namespace = auto.Namespace
 		}
+		// Pushed with one GitRepository, applied from another (DSC-15): the
+		// one the Kustomizations read is the one that has to fetch.
+		if ns, name, ok := strings.Cut(auto.Annotations[r.Builder.AppliedFromKey()], "/"); ok && ns != "" && name != "" {
+			repo = types.NamespacedName{Namespace: ns, Name: name}
+		}
 		var gr sourcev1.GitRepository
 		if err := r.Client.Get(ctx, repo, &gr); err != nil {
 			log.FromContext(ctx).Info("could not read the GitRepository an automation pushed to", "automation", key.String(), "error", err.Error())
@@ -548,7 +640,7 @@ func (r *Reconciler) applyAutomations(ctx context.Context, p *pass, workloads []
 		}
 		marked := false
 		for _, c := range w.selected {
-			if pol, ok := p.policies[flux.ImagePolicyName(w.d.Name, c)]; ok && pol.Annotations[r.Builder.MarkedKey()] == "true" {
+			if pol, ok := p.policies[w.PolicyName(c)]; ok && pol.Annotations[r.Builder.MarkedKey()] == "true" {
 				marked = true
 			}
 		}
@@ -588,7 +680,19 @@ func (r *Reconciler) applyAutomations(ctx context.Context, p *pass, workloads []
 		} else {
 			upd.Spec.Update.Strategy = want.Spec.Update.Strategy
 		}
-		if !equality.Semantic.DeepEqual(have.Spec, upd.Spec) {
+		key := r.Builder.AppliedFromKey()
+		from := want.Annotations[key]
+		if from != upd.Annotations[key] {
+			if from == "" {
+				delete(upd.Annotations, key)
+			} else {
+				if upd.Annotations == nil {
+					upd.Annotations = map[string]string{}
+				}
+				upd.Annotations[key] = from
+			}
+		}
+		if !equality.Semantic.DeepEqual(have.Spec, upd.Spec) || have.Annotations[key] != from {
 			if err := r.Client.Update(ctx, upd); err != nil {
 				return err
 			}
@@ -638,22 +742,22 @@ func (r *Reconciler) prune(ctx context.Context, p *pass) error {
 func (r *Reconciler) publish(p *pass, workloads []*workload) {
 	keep := map[string]bool{}
 	for _, w := range workloads {
-		keep[w.d.Name] = true
-		key := types.NamespacedName{Namespace: p.ns, Name: w.d.Name}
+		keep[w.ID()] = true
+		key := types.NamespacedName{Namespace: p.ns, Name: w.ID()}
 		previous := r.Status.Set(key, w.report)
 		if r.Events == nil {
 			continue
 		}
 		if w.committed != "" {
-			r.Events.Event(w.d, false, ReasonCommitted, "pushed commit "+short(w.committed))
+			r.Events.Event(w.Object, false, ReasonCommitted, "pushed commit "+short(w.committed))
 		}
 		if previous.Signature() != w.report.Signature() {
 			for _, reason := range w.report.Reasons {
 				msg := reason.Message
 				if reason.Container != "" {
-					msg = "container " + reason.Container + ": " + msg
+					msg = w.LineWord() + " " + reason.Container + ": " + msg
 				}
-				r.Events.Event(w.d, !reason.Waiting, reason.Reason, msg)
+				r.Events.Event(w.Object, !reason.Waiting, reason.Reason, msg)
 			}
 		}
 	}

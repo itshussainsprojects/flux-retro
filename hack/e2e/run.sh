@@ -14,6 +14,11 @@
 #      the history shows it
 #   4. untick, pick a tag by hand, lock, unlock, release, untrack
 #   5. the Flux v1 way: push an annotation to Git, the controller adds the marker
+#   6. a HelmRelease whose chart comes from an OCIRepository: the Deployment
+#      it renders names its release and chart, and the chart names the
+#      release; the image tag in its values is automated, then the release
+#      is moved to its chart in one commit, and each change says how long
+#      its steps took
 #
 # Needs: docker, kind, kubectl, helm, flux, git, curl, jq, and network access
 # to ghcr.io and Docker Hub.
@@ -42,7 +47,7 @@ cleanup() {
     # What flux-retro itself says is wrong is on the workloads, not in its log.
     echo; echo "--- what flux-retro reports per workload ---"
     curl -sS -m 5 "http://127.0.0.1:$UI_PORT/api/v1/workloads" 2>/dev/null \
-      | jq -c '.workloads[] | {workload: (.namespace + "/" + .name), tracked, automated, inSync, pending, invalid, reasons, source: .source.reason}' 2>/dev/null || true
+      | jq -c '.workloads[] | {workload: (.kind + " " + .namespace + "/" + .name), tracked, automated, inSync, pending, invalid, reasons, source: .source.reason}' 2>/dev/null || true
     echo "--- can this script still reach the Git server? ---"
     git_ fetch origin main 2>&1 | tail -3 || true
     git_ log --format='%h %an %s' -5 origin/main 2>/dev/null || true
@@ -51,6 +56,7 @@ cleanup() {
     echo "--- Flux ---"
     kubectl -n flux-system get gitrepository,kustomization 2>/dev/null || true
     kubectl get imagerepository,imagepolicy,imageupdateautomation -A 2>/dev/null || true
+    kubectl get ocirepository,helmrelease -A 2>/dev/null || true
     echo "--- flux-retro logs ---"
     kubectl -n flux-retro logs deploy/flux-retro --tail=60 2>/dev/null || true
   fi
@@ -103,6 +109,28 @@ expect() { # expect STATUS METHOD PATH [JSON]
 }
 workload() { curl -sS "http://127.0.0.1:$UI_PORT/api/v1/workloads" | jq -e --arg n "$1" '.workloads[] | select(.namespace=="demo" and .name==$n)'; }
 workload_is() { workload "$1" | jq -e "$2"; }
+# row KIND NAMESPACE NAME: a workload of any kind, in any namespace.
+row() { curl -sS "http://127.0.0.1:$UI_PORT/api/v1/workloads" | jq -e --arg k "$1" --arg ns "$2" --arg n "$3" '.workloads[] | select(.kind==$k and .namespace==$ns and .name==$n)'; }
+row_is() { row "$1" "$2" "$3" | jq -e "$4"; }
+# trail KIND NAMESPACE NAME: how the row's last change went, a line a step (WEB-24).
+trail() {
+  row "$1" "$2" "$3" | jq -r '
+    def at: (sub("\\.[0-9]+"; "") | fromdate) + ("0" + (capture("(?<f>\\.[0-9]+)").f // ".0") | tonumber);
+    def took: if .end then "\(((.end | at) - (.start | at)) * 10 | round / 10) s" else "open" end;
+    def line: "\(.id)\(if .of then " " + .of else "" end)\t\(took)\(if .note then "\t(" + .note + ")" else "" end)";
+    .trail | "\(.action) \(.commit[0:7]): \(.outcome // "open"), \(took) in all",
+      (.steps[] | "  " + line, (.steps[]? | "      " + line))'
+}
+chart_tag() { remote_file apps/shop-chart.yaml | sed -n 's/^ *tag: *\([^ ]*\) *#.*/\1/p'; }
+chart_tag_moved() { local t; t=$(chart_tag); [ -n "$t" ] && [ "$t" != "6.5.0" ]; }
+release_field() { kubectl -n shop get helmrelease podinfo -o jsonpath="{.status.history[0].$1}"; }
+release_runs_chart() { # the release's newest history entry is this chart version, deployed
+  local v; v=$(release_field chartVersion)
+  [ "$(release_field status)" = "deployed" ] || return 1
+  case "$v" in "$1"|"$1+"*) return 0 ;; *) return 1 ;; esac
+}
+shop_image() { kubectl -n shop get deploy podinfo -o jsonpath='{.spec.template.spec.containers[0].image}'; }
+shop_image_is() { [ "$(shop_image)" = "$1" ]; }
 setup() { curl -sS "http://127.0.0.1:$UI_PORT/api/v1/setup"; }
 setup_is() { setup | jq -e "$1"; }
 history_has() { curl -sS "http://127.0.0.1:$UI_PORT/api/v1/history" | jq -e "$1"; }
@@ -364,10 +392,120 @@ wait_for "cluster moves off 6.5.0 within ~6.5" 420 live_image_is_not annotated g
 echo "annotated now runs $(live_image annotated)"
 live_image annotated | grep -q ':6\.5\.' || fail "policy semver:~6.5 was not respected"
 
+say "10. a HelmRelease whose chart comes from an OCIRepository in another namespace"
+git_ pull -q --ff-only origin main
+cat >"$TMP/fleet/apps/shop-chart.yaml" <<'EOF'
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: podinfo-chart
+  namespace: flux-system
+spec:
+  interval: 1m
+  url: oci://ghcr.io/stefanprodan/charts/podinfo
+  ref:
+    tag: 6.5.0   # an old chart, on purpose
+EOF
+cat >"$TMP/fleet/apps/shop-release.yaml" <<'EOF'
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: podinfo
+  namespace: shop
+spec:
+  interval: 1m
+  chartRef:
+    kind: OCIRepository
+    name: podinfo-chart
+    namespace: flux-system
+  values:
+    replicaCount: 1   # one is plenty here
+    image:
+      repository: ghcr.io/stefanprodan/podinfo
+      tag: 6.5.1   # pinned: this, not the chart, decides the image
+EOF
+git_ add -A && git_ commit -qm "add a HelmRelease" && git_ push -q origin main
+wait_for "HelmRelease shop/podinfo installed" 420 kubectl -n shop wait helmrelease/podinfo --for=condition=Ready --timeout=5s
+wait_for "cluster runs the pinned podinfo:6.5.1" 120 shop_image_is ghcr.io/stefanprodan/podinfo:6.5.1
+
+say "10a. inventory (DSC-9, WEB-19): the Deployment is traced to its release and chart; the chart is a row too"
+wait_for "the release's row: untracked, writable, tag pinned in the values" 180 \
+  row_is Deployment shop podinfo '.tracked == false and .source.writable and .canWrite and .source.helmRelease == "shop/podinfo"
+    and .containers[0].tag == "6.5.1" and .containers[0].pin == "tag"
+    and .chart.namespace == "flux-system" and .chart.name == "podinfo-chart" and (.chart.automated | not)'
+wait_for "the chart's row: used by the release" 60 \
+  row_is OCIRepository flux-system podinfo-chart '.tracked == false and .source.writable and (.usedBy | index("shop/podinfo") != null)'
+
+say "10b. automate the image tag (WEB-4): annotations on the HelmRelease, marker on the tag line of its values"
+expect 202 PUT /api/v1/workloads/shop/podinfo/automation '{"automated":true,"policy":"semver:^6.0.0"}'
+# Flux's automation rewrites the line within seconds: read the commit the API named.
+AUTO=$(jq -r .commit "$TMP/body")
+git_ fetch -q origin main
+git_ show "$AUTO:apps/shop-release.yaml" >"$TMP/release-marked"
+grep -qF 'image-automation.fluxcd.io/automated: "true"' "$TMP/release-marked" || fail "annotation not committed to the HelmRelease"
+grep -qE 'tag: 6\.5\.1 +# \{"\$imagepolicy": "shop:[^"]+:tag"\}' "$TMP/release-marked" || fail "marker not committed on the tag line of the values"
+grep -B1 -E 'tag: 6\.5\.1 +# \{' "$TMP/release-marked" | grep -qF '# pinned: this, not the chart, decides the image' \
+  || fail "the comment that was on the tag line is not on the line above the marker"
+grep -qF 'replicaCount: 1   # one is plenty here' "$TMP/release-marked" || fail "formatting was not preserved"
+wait_for "Git has the values at $LATEST" 240 remote_has apps/shop-release.yaml "tag: $LATEST "
+wait_for "the release upgraded: cluster runs podinfo:$LATEST" 240 shop_image_is "ghcr.io/stefanprodan/podinfo:$LATEST"
+row_is Deployment shop podinfo '.trail.outcome != "unseen"' >/dev/null || fail "the change was not followed to the end within ten minutes"
+wait_for "the change is live, with every step and part ended (WEB-24)" 120 \
+  row_is Deployment shop podinfo '.automated and .trail.action == "automate" and .trail.outcome == "live"
+    and ([.trail.steps[].id] | index("commit") != null and index("write") != null and index("rollout") != null)
+    and all(.trail.steps[] | ., (.steps[]?); .end != null)
+    and (.trail.steps[-1].steps | map(.of) | any(startswith("HelmRelease")) and any(startswith("Deployment")))'
+trail Deployment shop podinfo
+
+say "10c. move the release to its chart (WEB-20, WEB-22): the plan, then one commit"
+wait_for "no pending change" 180 row_is Deployment shop podinfo '.pending == null and .inSync'
+HEAD_BEFORE=$(git_ ls-remote origin main | cut -f1)
+expect 200 PUT '/api/v1/workloads/flux-system/podinfo-chart/automation?kind=OCIRepository&dryRun=true' '{"automated":true,"unpin":true}'
+jq -r '.plans[] | "commit to \(.repository) (\(.branch)): \(.subject)", (.files[] | .path, (.lines[] | "  \(.op) \(.text)"))' "$TMP/body"
+[ "$(jq '.plans | length' "$TMP/body")" = 1 ] || fail "the move to the chart is planned as more than one commit"
+[ "$(git_ ls-remote origin main | cut -f1)" = "$HEAD_BEFORE" ] || fail "a dry run pushed a commit"
+expect 202 PUT '/api/v1/workloads/flux-system/podinfo-chart/automation?kind=OCIRepository' '{"automated":true,"unpin":true}'
+[ "$(jq '.commits | length' "$TMP/body")" = 1 ] || fail "the move to the chart made more than one commit"
+MOVE=$(jq -r .commit "$TMP/body")
+git_ fetch -q origin main
+[ "$(git_ rev-parse "$MOVE^")" = "$HEAD_BEFORE" ] || fail "the move to the chart is not the one commit after $HEAD_BEFORE"
+git_ show "$MOVE:apps/shop-chart.yaml" | grep -qE 'tag: 6\.5\.0 +# \{"\$imagepolicy": "flux-system:[^"]+:tag"\}' || fail "no marker on the chart's ref.tag"
+git_ show "$MOVE:apps/shop-chart.yaml" | grep -B1 -E 'tag: 6\.5\.0 +# \{' | grep -qF '# an old chart, on purpose' \
+  || fail "the comment that was on the chart's tag line is not on the line above the marker"
+git_ show "$MOVE:apps/shop-chart.yaml" | grep -qF 'image-automation.fluxcd.io/automated: "true"' || fail "the chart is not annotated as automated"
+git_ show "$MOVE:apps/shop-release.yaml" >"$TMP/release-after"
+! grep -qF '$imagepolicy' "$TMP/release-after" || fail "the image tag's marker is still in the values"
+! grep -qF 'image-automation.fluxcd.io' "$TMP/release-after" || fail "the HelmRelease still carries the image automation's annotations"
+! grep -q '^ *tag:' "$TMP/release-after" || fail "the pinned tag is still in the values"
+grep -qF 'repository: ghcr.io/stefanprodan/podinfo' "$TMP/release-after" || fail "more than the tag was taken out of the values"
+git_ log -1 --format='%an%n%B' "$MOVE"
+
+say "10d. Flux raises the chart, the release upgrades, and the image is the chart's"
+wait_for "Git has a newer chart version on the marked line" 240 chart_tag_moved
+CHART=$(chart_tag)
+echo "the chart moved from 6.5.0 to $CHART"
+wait_for "the release runs chart $CHART" 240 release_runs_chart "$CHART"
+APP=$(release_field appVersion)
+wait_for "cluster runs the chart's own image, podinfo:$APP" 240 shop_image_is "ghcr.io/stefanprodan/podinfo:$APP"
+row_is OCIRepository flux-system podinfo-chart '.trail.outcome != "unseen"' >/dev/null || fail "the change was not followed to the end within ten minutes"
+wait_for "the chart's row: automated, and the change is live down to the release (WEB-24)" 120 \
+  row_is OCIRepository flux-system podinfo-chart '.tracked and .automated and .trail.outcome == "live"
+    and (.trail.steps[-1] | .id == "rollout" and ([.steps[].of] | any(startswith("HelmRelease"))))
+    and all(.trail.steps[] | ., (.steps[]?); .end != null)'
+trail OCIRepository flux-system podinfo-chart
+wait_for "the release's row is led by its chart" 120 row_is Deployment shop podinfo '.chart.automated and (.automated | not)'
+wait_for "the image's own policy is pruned" 300 sh -c 'out=$(kubectl -n shop get imagepolicy -o name) && [ -z "$out" ]'
+kubectl get ocirepository,helmrelease -A
+
 say "history of the fleet repository"
 git_ fetch -q origin main && git_ log --format='%h %<(22,trunc)%an %s' origin/main
 
 say "events"
-kubectl -n demo get events --field-selector reportingComponent=flux-retro 2>/dev/null | tail -8 || true
+kubectl get events -A --field-selector reportingComponent=flux-retro 2>/dev/null | tail -12 || true
 
 printf '\n\033[32mPASS\033[0m\n'

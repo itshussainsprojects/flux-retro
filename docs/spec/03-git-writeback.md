@@ -7,7 +7,7 @@ clones, commits and pushes.
 ## Locator
 
 Input: a read-only view of the repository tree, the resolved source (DSC-7) and
-a workload (namespace, name, container names). Output: the manifest document
+a workload (kind, namespace, name, container names). Output: the manifest document
 that declares the workload and, per container, the *site* that decides its tag.
 
 The locator follows the same graph kustomize-controller builds; it does not
@@ -52,6 +52,63 @@ grep the repository.
 - **LOC-11** The walk is bounded: it never revisits a directory on the current
   path (cycles), never descends more than 32 levels, and never follows a
   symbolic link out of the repository.
+
+### Workloads rendered by a HelmRelease
+
+The tag of a container that a chart renders is decided in the HelmRelease's
+values. The locator is then given the HelmRelease as the workload (DSC-2),
+and for each container the image it is running.
+
+- **LOC-12** The document to find is the `HelmRelease` of the
+  `helm.toolkit.fluxcd.io` group, in any version, matched by the HelmRelease's
+  name and namespace as LOC-4 and LOC-5 match a Deployment. Its annotations
+  are the ones reported for the workload.
+- **LOC-13** A container's site is found in the document's `spec.values` by
+  the image the container runs, never by the container's name. Mappings and
+  sequences are searched at any depth for either of:
+  - a mapping with a scalar `repository` and a scalar `tag`, whose
+    `repository` (joined to `registry` with a `/` when the mapping has one)
+    equals the running image name. A mapping without `registry` also matches
+    when the running image name ends with `/` and its `repository`, for charts
+    that put a registry in front. The site is the `tag` scalar, a tag-only
+    site.
+  - a scalar under a key `image` that holds `name:tag` with the running image
+    name. The site is that scalar.
+- **LOC-14** Exactly one place must match. More than one is `AmbiguousValues`
+  and names the places. None is `ValuesImageNotFound`: the chart's defaults,
+  or values from somewhere else (`spec.valuesFrom`), decide the image, and
+  the message says how to hand it over: write the repository and the running
+  tag into `spec.values`. A mapping that names the image and has no tag, or
+  an empty one, is `ValuesTagUnset`.
+- **LOC-15** Refused per container, as LOC-9 refuses for a manifest: a tag
+  containing `${` (`Substituted`); a tag or image pinned by digest, in the
+  value or in a `digest` key beside it (`DigestPinned`); a kustomize `images`
+  entry for the image in the HelmRelease's `spec.postRenderers`
+  (`PostRendered`); a patch on the way out, of any kind, that sets something
+  under the HelmRelease's `spec.values` (`UnsupportedPatch`). Kustomize
+  `images` entries and the Flux Kustomization's `spec.images` do not reach
+  into values and are ignored.
+- **LOC-16** The site reports the running image name and the tag the values
+  hold (LOC-10), so a tag that Git and the cluster disagree on is caught by
+  the same comparison as for a manifest (CTL-4).
+
+### Charts and FluxInstances
+
+- **LOC-17** For a chart (DSC-10) the document to find is the
+  `OCIRepository` of that namespace and name, and its one site, named
+  `chart`, is the scalar `spec.ref.tag`. The site is tag-only, and reports
+  the chart's name (DSC-10) and that tag. A document with `spec.ref.digest`
+  is refused with `DigestPinned`, one with `spec.ref.semver` with
+  `FollowsRange`, one with no tag with `VersionUnset`; LOC-9 and LOC-10
+  apply to the tag as they do to an image line.
+- **LOC-18** For a FluxInstance (DSC-12) the document to find is the
+  `FluxInstance` of that namespace and name, and its one site, named `flux`,
+  is the scalar `spec.distribution.version`. It is tag-only and reports
+  `<registry>/flux-manifests` and that version. A version that is not exact
+  is refused with `FollowsRange`, a missing one with `VersionUnset`. Flux's
+  releases are tagged with a leading `v` and a FluxInstance takes a version
+  with or without it. The marker writes the tag as published, so a version
+  written without the `v` gains it at the first automated commit.
 
 ## Editor
 
@@ -144,6 +201,15 @@ Built from the three layers; each is one commit.
   manifest document. Locking removes the workload's markers in the same
   commit; unlocking an automated workload sets them again, under the guard of
   CTL-4.
+- **GIT-18** *Hand an image to its chart* (UI): for a container of a
+  Deployment that a HelmRelease renders, remove the `tag` entry of its
+  tag-only site in the values (LOC-13), marker and all, in the same commit
+  as the rest of the operation. The `repository` beside it stays. Where the
+  values name the image without a tag (`ValuesTagUnset`) or do not name it
+  (`ValuesImageNotFound`) there is nothing to remove and nothing is refused.
+  A site that is one `image: name:tag` string has no line of its own for
+  the tag and is refused with `ValuesTagNotSeparate`; any other reason the
+  site cannot be found refuses as in GIT-12.
 
 ## Reading
 
@@ -152,3 +218,17 @@ Built from the three layers; each is one commit.
 - **GIT-17** *Push check.* Whether a repository's credentials may push is
   determined without pushing anything, by opening the receiving side of the
   transport. A refusal is reported as "cannot push" with the server's reason.
+  The check is of credentials only: a rule on the branch shows at the first
+  push (GIT-19).
+- **GIT-19** *Refused by a branch rule.* A push that the Git host turns
+  down for the branch after accepting the credentials (a protected branch,
+  a ruleset, a declining hook) is told apart from every other failure. It
+  is not retried. Its message carries what the host said, in the host's own
+  words, names the branch, and says what to do: image automation commits
+  straight to the branch Flux deploys from, so the rule is to be removed for
+  that branch or the pushing key exempted from it. A push that failed
+  because the branch moved is not such a refusal and is retried (GIT-3).
+- **GIT-20** *How long it took.* A change reports how long its three parts
+  took: bringing the clone to the head of the branch, working out and
+  writing the files, and committing and pushing. Every attempt is counted
+  (GIT-3). A change that writes nothing reports no push.

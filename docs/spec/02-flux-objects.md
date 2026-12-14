@@ -8,18 +8,30 @@ How a Deployment is traced back to the Git repository that declares it.
   `kustomize.toolkit.fluxcd.io/name` and `kustomize.toolkit.fluxcd.io/namespace`
   labels and the Kustomization they name exists. Otherwise it has no source:
   it can be tracked (scanned) but never written back, with reason `Unmanaged`.
-- **DSC-2** A Deployment carrying `helm.toolkit.fluxcd.io/name` is reported with
-  reason `HelmManaged` and is never written back.
+- **DSC-2** A Deployment carrying `helm.toolkit.fluxcd.io/name` and
+  `helm.toolkit.fluxcd.io/namespace` is *rendered by* the HelmRelease they
+  name. Its source is that HelmRelease's: the Kustomization named by the
+  HelmRelease's own `kustomize.toolkit.fluxcd.io` labels, and from there
+  DSC-3 to DSC-7 as for any workload. The resolved source names the
+  HelmRelease. Where the labels name no HelmRelease that exists, or the
+  cluster does not serve HelmReleases, the reason is `HelmManaged`; where the
+  HelmRelease is not applied by a Kustomization that exists, `Unmanaged`.
 - **DSC-3** The Kustomization's `spec.sourceRef` must be a `GitRepository`
   (namespace defaulting to the Kustomization's). Anything else is reason
   `UnsupportedSource`.
-- **DSC-4** The GitRepository must track a branch: `spec.ref.branch`, or no
-  `spec.ref` at all (Flux's default branch, `master`). A tag, semver, commit or
-  ref name is reason `UnsupportedRef`, since there is nothing to push to.
+- **DSC-4** The GitRepository must track a branch, read the way Flux
+  resolves `spec.ref`: of the fields that are set, the last of `branch`,
+  `tag`, `semver`, `name` and `commit` decides. A branch is one however it
+  is written: `branch: main`, or `name: refs/heads/main`, which is what the
+  Flux Operator's sync writes. No `spec.ref`, or an empty one, is Flux's
+  default branch, `master`. A tag, a semver range, a commit, or a name that
+  is not under `refs/heads/` is reason `UnsupportedRef`, since there is
+  nothing to push to, and the message says what is tracked instead.
 - **DSC-5** A GitRepository with `spec.provider` other than empty or `generic`
   is reason `UnsupportedProvider`.
-- **DSC-6** Git credentials are read from the GitRepository's `spec.secretRef`
-  in the GitRepository's namespace, at the moment of use and never cached.
+- **DSC-6** Git credentials are read from the `spec.secretRef` of the
+  GitRepository that is pushed with (DSC-15), in that GitRepository's
+  namespace, at the moment of use and never cached.
   Understood keys: `username` + `password`, `bearerToken`, `ca.crt` (HTTPS);
   `identity`, `known_hosts`, optional `password` as key passphrase (SSH).
   An SSH secret without `known_hosts` is refused.
@@ -30,6 +42,77 @@ How a Deployment is traced back to the Git repository that declares it.
 - **DSC-8** *In sync* means the Kustomization's `status.lastAppliedRevision`
   equals the GitRepository's `status.artifact.revision`. The commit SHA of a
   revision is the part after the last `:` (`main@sha1:<sha>`).
+- **DSC-9** For a workload rendered by a HelmRelease, *in sync* also requires
+  that helm-controller has finished with what the Kustomization applied: the
+  HelmRelease's `status.observedGeneration` equals its `metadata.generation`
+  and its `Ready` condition is `True`. Until then the running image may still
+  be the one from before the commit.
+
+### Charts and FluxInstances
+
+A workload is usually a Deployment. Two other objects are workloads too:
+each has one version that Git pins, and that version is what flux-retro
+follows.
+
+- **DSC-10** An `OCIRepository` is a *chart* when a HelmRelease names it in
+  `spec.chartRef` (from its own namespace or another), or when its
+  `spec.layerSelector.mediaType` is a Helm chart's. Its one version line is
+  `spec.ref.tag`, and the versions to choose from are those of `spec.url`
+  with `oci://` taken off. It is traced to its Kustomization and
+  GitRepository by the labels of DSC-1, and from there as DSC-3 to DSC-7. An
+  OCIRepository that is not a chart is not a workload. Where the cluster
+  does not serve `OCIRepository`, there are no charts.
+- **DSC-11** A chart with no pinned tag has nothing for flux-retro to
+  change, and nothing is written for it:
+  - `spec.ref.semver` set: the chart *follows a range*. Flux upgrades it by
+    itself, with no commit. That is automation already in use, in its
+    simplest form, and is shown as such; flux-retro never writes a range
+    and never offers to replace one. Asking for automation by annotation is
+    answered with reason `FollowsRange`.
+  - `spec.ref.digest` set: `DigestPinned`.
+  - neither a tag, a range nor a digest: `VersionUnset`.
+
+  As source-controller reads them, a digest wins over a range and a range
+  over a tag.
+- **DSC-12** A `FluxInstance` (`fluxcd.controlplane.io/v1`) is a workload.
+  Its one version line is `spec.distribution.version`, and the versions to
+  choose from are those of `<spec.distribution.registry>/flux-manifests`. A
+  version that is not one exact version (`2.x`, `2.6`) is a range as in
+  DSC-11; no version is `VersionUnset`; a registry other than
+  `ghcr.io/fluxcd` is `UnsupportedRegistry`, since flux-retro follows Flux's
+  public releases only. The Deployments its operator installed, which carry
+  `fluxcd.controlplane.io/name` and `fluxcd.controlplane.io/namespace`, are
+  not workloads: their version is the FluxInstance's. Where the cluster does
+  not serve `FluxInstance`, there are none, and those Deployments are
+  workloads like any other.
+- **DSC-13** For a chart, *in sync* (DSC-8) also requires that
+  source-controller is done with the OCIRepository as it now stands:
+  `status.observedGeneration` equals `metadata.generation` and the `Ready`
+  condition is `True`. For a FluxInstance it requires a `Ready` condition
+  that is `True` for the current generation.
+- **DSC-14** The Flux Operator is found as a Deployment labelled
+  `app.kubernetes.io/name: flux-operator`, and its version is its image's
+  tag. It was *installed by a HelmRelease* when DSC-2 finds one for it, and
+  the operator's chart is then the OCIRepository that HelmRelease names in
+  `spec.chartRef`, if it names one. An object is *in Git* when it carries
+  the labels of DSC-1: a Flux Kustomization applies it, so it is declared
+  somewhere already and is not to be created somewhere else.
+- **DSC-15** *The GitRepository that is pushed with.* Flux only needs to
+  read, so the GitRepository a Kustomization applies from often has no
+  credentials, and a second one for the same repository holds the key that
+  image automation pushes with. When the GitRepository of DSC-3 has no
+  `spec.secretRef`, a GitRepository in the same namespace that has one,
+  tracks the same branch (DSC-4), passes DSC-5 and names the same
+  repository is pushed with instead: its URL and its credentials are used
+  for every clone and push, and the first by name is taken when there are
+  several. Two URLs name the same repository when their host names (without
+  case) and their paths (without a trailing `.git`) are equal; the scheme,
+  the user and the port are not compared. Nothing else is borrowed: not a
+  GitRepository in another namespace, on another branch or of another
+  repository, and none at all when the GitRepository of DSC-3 has
+  credentials of its own, whatever they may do. Where the workload comes
+  from does not change: revisions, sync (DSC-8) and reconcile requests
+  (CTL-11, CTL-15) are those of the GitRepository the Kustomization names.
 
 ## Generated objects
 
@@ -52,6 +135,12 @@ All generated objects live in the workload's namespace, carry the label
   otherwise an explicit `serviceAccountName` becomes `spec.serviceAccountName`.
   When several workloads share the repository, the one whose name sorts first
   decides.
+- **FLX-20** `spec.exclusionList` keeps Flux's default (`^.*\.sig$`) and
+  adds the tags a registry uses for what is attached to an image or chart:
+  `sha256-` and a full digest, with or without a suffix. They name
+  signatures, attestations and SBOMs, not versions, and would otherwise
+  fill the short list of recent tags Flux reports. An `ImageRepository`
+  flux-retro made earlier gains the list at the next reconcile.
 
 ### ImagePolicy
 
@@ -63,6 +152,13 @@ All generated objects live in the workload's namespace, carry the label
   `alphabetical.order`, and `filterTags` when a filter applies.
 - **FLX-7** It is owned by the Deployment (controller owner reference) so that
   it is garbage-collected with the workload even if flux-retro is gone.
+- **FLX-17** A container whose policy is a semver range other than `*` gets
+  a second `ImagePolicy`, named `<deployment>-<container>.newest`: the same
+  repository, tag filter and owner, with the range `*`. It never gets a
+  marker. It is there so that a version the range does not select can be
+  shown (WEB-3): flux-retro asks no registry itself, Flux does, with whatever
+  credentials the `ImageRepository` has. A policy with no range to look past
+  (`*`, numerical, alphabetical) has no second policy.
 - **FLX-8** An existing `ImagePolicy`, `ImageRepository` or
   `ImageUpdateAutomation` of the desired name that lacks the managed-by label
   belongs to someone else. flux-retro does not modify it and reports
@@ -74,7 +170,10 @@ All generated objects live in the workload's namespace, carry the label
   that has at least one automated workload in that namespace. It is removed
   when the last such workload stops being automated.
 - **FLX-10** It checks out and pushes to the GitRepository's branch, references
-  the GitRepository across namespaces via `spec.sourceRef.namespace`, uses the
+  the GitRepository that is pushed with (DSC-15) across namespaces via
+  `spec.sourceRef.namespace`, and when that is not the GitRepository its
+  workloads are applied from, names the latter as `<namespace>/<name>` in
+  the annotation `P/applied-from`. It uses the
   `Setters` strategy over the whole repository, the bot identity as commit
   author, and `--automation-interval`.
 - **FLX-11** Its `spec.policySelector` matches only flux-retro's managed
@@ -89,6 +188,42 @@ All generated objects live in the workload's namespace, carry the label
 - **FLX-12** The setter marker for a container is
   `{"$imagepolicy": "<namespace>:<policy name>"}` on a full image reference and
   `{"$imagepolicy": "<namespace>:<policy name>:tag"}` on a tag-only field.
+
+### Workloads rendered by a HelmRelease
+
+- **FLX-16** What is generated for a Deployment that a HelmRelease renders is
+  the Deployment's, as for any other: it lives in the Deployment's namespace,
+  is named after it, is owned by it (FLX-7) and takes registry credentials
+  from its pod spec (FLX-4). The marker is written in the HelmRelease's
+  values (LOC-13) and names that policy, in the Deployment's namespace, in
+  the form the site calls for (FLX-12). A marker Flux has already acted on,
+  so that Git is ahead of what the chart has rolled out, is left as it is.
+
+### Charts and FluxInstances
+
+- **FLX-18** What is generated for a chart or a FluxInstance is as for a
+  Deployment's container, with these differences. The ImageRepository scans
+  the name of DSC-10 or DSC-12; for a chart it takes the OCIRepository's
+  `spec.secretRef`, or else its `spec.serviceAccountName`. The policies are
+  named `<object name>.chart` and `<object name>.flux` (and `….newest`,
+  FLX-17), names no Deployment's policy can have since a container's name
+  holds no dot, and are owned by the OCIRepository or the FluxInstance. The
+  policy's workload annotation is `<Kind>/<name>`. The marker is the
+  tag-only form of FLX-12. For what follows a range (DSC-11) the scanner
+  and policy are still generated when the object is tracked or the scan
+  mode is `all`, so that what is available can be shown; no marker is.
+- **FLX-19** An operator installs only the Flux versions it was built with,
+  and refuses any other, so a FluxInstance's policy is *capped*: its range
+  is narrowed, in every alternative, to versions no later than the newest
+  Flux the operator is known to install. That is the newest of: the version
+  the FluxInstance last applied, an exact version it asks for, the version
+  named by an `OutdatedVersion` Event of the operator on the FluxInstance
+  ("… the latest stable version is vX.Y.Z"), and the cap found before, which
+  is kept in an annotation on the policy so that what was learned outlives
+  the Event. The policy that looks past it (FLX-17) is always generated and
+  is not capped, so that a newer Flux is seen. A policy for a FluxInstance
+  must be a semver one. Nothing else may set a version beyond the cap
+  either (WEB-18).
 
 ### Scan mode
 

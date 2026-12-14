@@ -45,6 +45,13 @@ excludeNamespaces:
 gitSecretNamespaces:
   - flux-system
 
+# -- Single Secrets flux-retro may read (`get` only), each as
+# <namespace>/<name>. Use this in place of a whole namespace when other
+# Secrets are kept beside the Git credentials: flux-retro can then read the
+# named ones and nothing else there. An entry in a namespace that
+# gitSecretNamespaces lists already adds nothing.
+gitSecrets: []
+
 git:
   # -- Committer of every commit, and author of commits made by the controller.
   authorName: flux-retro

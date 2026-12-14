@@ -7,6 +7,7 @@ import (
 	"context"
 	"testing"
 
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
 	autov1 "github.com/fluxcd/image-automation-controller/api/v1"
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
@@ -15,6 +16,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -35,12 +37,15 @@ func Scheme() *runtime.Scheme {
 	s := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{
 		clientgoscheme.AddToScheme, sourcev1.AddToScheme, kustomizev1.AddToScheme,
-		imagev1.AddToScheme, autov1.AddToScheme,
+		imagev1.AddToScheme, autov1.AddToScheme, helmv2.AddToScheme,
 	} {
 		if err := add(s); err != nil {
 			panic(err)
 		}
 	}
+	// The Flux Operator's FluxInstance is read without its Go types.
+	s.AddKnownTypeWithName(flux.InstanceGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(flux.InstanceGVK.GroupVersion().WithKind(flux.KindInstance+"List"), &unstructured.UnstructuredList{})
 	return s
 }
 
@@ -93,6 +98,148 @@ func Deployment(t testing.TB, manifest string) *appsv1.Deployment {
 	return &d
 }
 
+// HelmRelease decodes a manifest, labels it as applied by the fixture
+// Kustomization and reports it as upgraded: helm-controller has seen its one
+// generation and it is Ready.
+func HelmRelease(t testing.TB, manifest string) *helmv2.HelmRelease {
+	t.Helper()
+	var hr helmv2.HelmRelease
+	if err := yaml.Unmarshal([]byte(manifest), &hr); err != nil {
+		t.Fatalf("bad manifest: %v", err)
+	}
+	if hr.Namespace == "" {
+		hr.Namespace = "default"
+	}
+	if hr.Labels == nil {
+		hr.Labels = map[string]string{}
+	}
+	hr.Labels[flux.KustomizeNameLabel] = KustomizationKey.Name
+	hr.Labels[flux.KustomizeNamespaceLabel] = KustomizationKey.Namespace
+	hr.UID = types.UID("uid-hr-" + hr.Name)
+	hr.Generation = 1
+	hr.Status.ObservedGeneration = 1
+	hr.Status.Conditions = []metav1.Condition{{
+		Type: meta.ReadyCondition, Status: metav1.ConditionTrue, Reason: "UpgradeSucceeded", ObservedGeneration: 1,
+	}}
+	return &hr
+}
+
+// Chart decodes an OCIRepository manifest, labels it as applied by the
+// fixture Kustomization and reports it as fetched: source-controller has
+// seen its one generation, it is Ready and holds the tag it asks for.
+func Chart(t testing.TB, manifest string) *sourcev1.OCIRepository {
+	t.Helper()
+	var o sourcev1.OCIRepository
+	if err := yaml.Unmarshal([]byte(manifest), &o); err != nil {
+		t.Fatalf("bad manifest: %v", err)
+	}
+	if o.Namespace == "" {
+		o.Namespace = "default"
+	}
+	if o.Labels == nil {
+		o.Labels = map[string]string{}
+	}
+	o.Labels[flux.KustomizeNameLabel] = KustomizationKey.Name
+	o.Labels[flux.KustomizeNamespaceLabel] = KustomizationKey.Namespace
+	o.UID = types.UID("uid-oci-" + o.Name)
+	o.Generation = 1
+	o.Status.ObservedGeneration = 1
+	o.Status.Conditions = []metav1.Condition{{
+		Type: meta.ReadyCondition, Status: metav1.ConditionTrue, Reason: "Succeeded", ObservedGeneration: 1,
+	}}
+	if ref := o.Spec.Reference; ref != nil && ref.Tag != "" {
+		o.Status.Artifact = &meta.Artifact{Revision: ref.Tag + "@sha256:0000"}
+	}
+	return &o
+}
+
+// Instance decodes a FluxInstance manifest, labels it as applied by the
+// fixture Kustomization and reports it as installed: the operator has seen
+// its one generation, it is Ready and running is the Flux version applied
+// (such as "v2.6.1").
+func Instance(t testing.TB, manifest, running string) *unstructured.Unstructured {
+	t.Helper()
+	u := &unstructured.Unstructured{}
+	if err := yaml.Unmarshal([]byte(manifest), &u.Object); err != nil {
+		t.Fatalf("bad manifest: %v", err)
+	}
+	if u.GetNamespace() == "" {
+		u.SetNamespace("default")
+	}
+	labels := u.GetLabels()
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	labels[flux.KustomizeNameLabel] = KustomizationKey.Name
+	labels[flux.KustomizeNamespaceLabel] = KustomizationKey.Namespace
+	u.SetLabels(labels)
+	u.SetUID(types.UID("uid-flux-" + u.GetName()))
+	u.SetGeneration(1)
+	status := map[string]any{
+		"conditions": []any{map[string]any{
+			"type": meta.ReadyCondition, "status": "True", "reason": "ReconciliationSucceeded", "observedGeneration": int64(1),
+		}},
+	}
+	if running != "" {
+		status["lastAppliedRevision"] = running + "@sha256:0000"
+	}
+	u.Object["status"] = status
+	return u
+}
+
+// SyncChart plays Flux's part after a commit that changes an OCIRepository:
+// the live object takes the manifest's annotations and spec, and
+// source-controller fetches what it now asks for.
+func SyncChart(t testing.TB, c client.Client, sha, manifest string) {
+	t.Helper()
+	ctx := context.Background()
+	want := Chart(t, manifest)
+	var live sourcev1.OCIRepository
+	if err := c.Get(ctx, client.ObjectKeyFromObject(want), &live); err != nil {
+		t.Fatal(err)
+	}
+	live.Annotations = want.Annotations
+	live.Spec = want.Spec
+	live.Status = want.Status
+	if err := c.Update(ctx, &live); err != nil {
+		t.Fatal(err)
+	}
+	Sync(t, c, sha)
+}
+
+// SyncInstance plays Flux's and the operator's part after a commit that
+// changes a FluxInstance: the live object takes the manifest's annotations
+// and spec, and the operator installs running.
+func SyncInstance(t testing.TB, c client.Client, sha, manifest, running string) {
+	t.Helper()
+	ctx := context.Background()
+	want := Instance(t, manifest, running)
+	live := &unstructured.Unstructured{}
+	live.SetGroupVersionKind(flux.InstanceGVK)
+	if err := c.Get(ctx, client.ObjectKeyFromObject(want), live); err != nil {
+		t.Fatal(err)
+	}
+	live.SetAnnotations(want.GetAnnotations())
+	live.Object["spec"] = want.Object["spec"]
+	live.Object["status"] = want.Object["status"]
+	if err := c.Update(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	Sync(t, c, sha)
+}
+
+// Rendered decodes a Deployment manifest and labels it the way
+// helm-controller labels what a HelmRelease's chart renders.
+func Rendered(t testing.TB, hr *helmv2.HelmRelease, manifest string) *appsv1.Deployment {
+	t.Helper()
+	d := Deployment(t, manifest)
+	delete(d.Labels, flux.KustomizeNameLabel)
+	delete(d.Labels, flux.KustomizeNamespaceLabel)
+	d.Labels[flux.HelmNameLabel] = hr.Name
+	d.Labels[flux.HelmNamespaceLabel] = hr.Namespace
+	return d
+}
+
 // Sync plays Flux's part after a commit: source-controller fetches sha,
 // kustomize-controller applies it, and the live Deployment takes the
 // annotations and pod spec of the manifest.
@@ -126,6 +273,45 @@ func Sync(t testing.TB, c client.Client, sha string, manifests ...string) {
 	}
 	ks.Status.LastAppliedRevision = Revision(sha)
 	if err := c.Update(ctx, &ks); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// SyncRelease plays Flux's part after a commit that changes a HelmRelease:
+// source-controller fetches sha, kustomize-controller applies the manifest
+// and helm-controller upgrades the release. The live HelmRelease takes the
+// manifest's annotations and spec; rendering the chart is the caller's part
+// (see Run).
+func SyncRelease(t testing.TB, c client.Client, sha, manifest string) {
+	t.Helper()
+	ctx := context.Background()
+	want := HelmRelease(t, manifest)
+	var live helmv2.HelmRelease
+	if err := c.Get(ctx, client.ObjectKeyFromObject(want), &live); err != nil {
+		t.Fatal(err)
+	}
+	live.Annotations = want.Annotations
+	live.Spec = want.Spec
+	if err := c.Update(ctx, &live); err != nil {
+		t.Fatal(err)
+	}
+	Sync(t, c, sha)
+}
+
+// Run makes a Deployment's container run an image, as a chart upgrade does.
+func Run(t testing.TB, c client.Client, key types.NamespacedName, container, image string) {
+	t.Helper()
+	ctx := context.Background()
+	var d appsv1.Deployment
+	if err := c.Get(ctx, key, &d); err != nil {
+		t.Fatal(err)
+	}
+	for i := range d.Spec.Template.Spec.Containers {
+		if d.Spec.Template.Spec.Containers[i].Name == container {
+			d.Spec.Template.Spec.Containers[i].Image = image
+		}
+	}
+	if err := c.Update(ctx, &d); err != nil {
 		t.Fatal(err)
 	}
 }

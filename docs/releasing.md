@@ -40,7 +40,7 @@ pushed; the name is there so that a build log says what it built.
 
 | Cache | What it saves | Kept by |
 | --- | --- | --- |
-| Go modules and build cache, for the checks | downloading and compiling dependencies in `make check` and `make build` | `actions/setup-go`, one per `go.sum` |
+| Go modules and build cache, for the checks | downloading and compiling dependencies in `make check` and `make build` | `actions/cache`, one per `go.sum` |
 | BuildKit layers | any Dockerfile step whose inputs did not change | `cache-to: type=gha,mode=max` |
 | Go modules and build cache, inside the image build | compiling everything again when only some source changed | `actions/cache` and the cache mounts in the [Dockerfile](../Dockerfile), one per `go.sum` |
 
@@ -58,9 +58,16 @@ GitHub decides who can read a cache:
   built once, with this workflow, a new pull request starts cold.
 - A release tag reads the caches of `main`, so a tag on a commit that `main`
   already built is quick.
+- A tag saves nothing. No other run can read what a tag saved: not the next
+  tag, and not the branch it was cut from.
+- A tag cut from a branch that is not `main`, as a release candidate may be,
+  cannot read that branch's caches either. It starts from the closest cache
+  `main` has, and compiles what the branch changed.
 
 The two Go caches are saved once per `go.sum`: they hold compiled
-dependencies, and flux-retro's own packages are compiled each time. GitHub
+dependencies, and flux-retro's own packages are compiled each time. A run
+with a new `go.sum` starts from the newest cache it may read and saves its
+own. GitHub
 drops caches unused for a week, and the oldest once a repository holds more
 than 10 GB.
 

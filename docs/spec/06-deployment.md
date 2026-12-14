@@ -5,13 +5,19 @@
   and the `RuntimeDefault` seccomp profile. The only writable paths are
   `emptyDir` volumes for the clone work directory and `/tmp`.
 - **DEP-2** Cluster-wide RBAC is limited to: read `deployments.apps`; read
-  `kustomizations`; read and patch `gitrepositories`; full control of
-  `imagerepositories`, `imagepolicies`, `imageupdateautomations`; read
-  `fluxinstances` (to tailor setup instructions, WEB-15); create
-  `subjectaccessreviews`; create and patch `events`.
+  `kustomizations`, `helmreleases` and `ocirepositories` (DSC-10); read and
+  patch `gitrepositories`; full control of `imagerepositories`,
+  `imagepolicies`, `imageupdateautomations`; read `fluxinstances` (DSC-12,
+  and to tailor setup instructions, WEB-15); create `subjectaccessreviews`;
+  create, patch and list `events` (listing is for FLX-19).
 - **DEP-3** Secret access is not cluster-wide: `get` on `secrets` is granted
   by a `Role` in each namespace listed in `gitSecretNamespaces` (default
-  `flux-system`), which is where GitRepository credentials live.
+  `flux-system`), which is where GitRepository credentials live. A Secret
+  listed in `gitSecrets` as `<namespace>/<name>` (default none) is granted
+  by a `Role` in its namespace that names it in `resourceNames`, so that
+  nothing else in that namespace can be read; one `Role` carries every name
+  of a namespace, a namespace listed whole is not narrowed by a name in it,
+  and an entry of any other form fails the rendering.
 - **DEP-4** The OIDC client secret and session key are supplied through a
   Kubernetes Secret (created by the chart or referenced by name) and reach
   the process as environment variables, never as command-line arguments.
@@ -39,8 +45,13 @@
   for `main` does not select. Every image build, whether or not it is pushed,
   starts the image once before the multi-platform build, and keeps two caches
   for the next build: BuildKit's layers, and the Go module and build caches
-  that the Dockerfile mounts. A newer push to a pull request cancels the run
-  before it; a run on `main` or on a tag is never cancelled once started.
+  that the Dockerfile mounts. The checks keep Go's caches too. A Go cache is
+  kept once per `go.sum`, and a run whose `go.sum` is new starts from the
+  closest one it may read. A run on a tag reads caches and saves none: a
+  cache is read only by the ref that saved it and by refs that start from
+  `main`, so nothing could read a tag's. A newer push to a pull request
+  cancels the run before it; a run on `main` or on a tag is never cancelled
+  once started.
 - **DEP-10** The chart's `version` and `appVersion` are the same semantic
   version, and a Git tag `vX.Y.Z` is refused unless both are `X.Y.Z`, so that
   the chart at a release tag installs the image built from that tag.

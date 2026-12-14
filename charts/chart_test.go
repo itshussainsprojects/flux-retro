@@ -215,13 +215,15 @@ func TestChart(t *testing.T) {
 		want := map[string][]string{
 			"apps/deployments":                               {"get", "list", "watch"},
 			"kustomize.toolkit.fluxcd.io/kustomizations":     {"get", "list", "watch"},
+			"helm.toolkit.fluxcd.io/helmreleases":            {"get", "list", "watch"},
 			"source.toolkit.fluxcd.io/gitrepositories":       {"get", "list", "patch", "watch"},
+			"source.toolkit.fluxcd.io/ocirepositories":       {"get", "list", "watch"},
 			"image.toolkit.fluxcd.io/imagerepositories":      all,
 			"image.toolkit.fluxcd.io/imagepolicies":          all,
 			"image.toolkit.fluxcd.io/imageupdateautomations": all,
-			"fluxcd.controlplane.io/fluxinstances":           {"get", "list"},
+			"fluxcd.controlplane.io/fluxinstances":           {"get", "list", "watch"},
 			"authorization.k8s.io/subjectaccessreviews":      {"create"},
-			"/events":              {"create", "patch"},
+			"/events":              {"create", "list", "patch"},
 			"events.k8s.io/events": {"create", "patch"},
 		}
 		cr := one(t, objs, "ClusterRole")
@@ -249,19 +251,29 @@ func TestChart(t *testing.T) {
 				t.Errorf("ClusterRole grants %s %v", key, verbs)
 			}
 		}
-		check := func(objs []object, namespaces ...string) {
+		// Each want is a namespace, or "<namespace>: <name> <name>" where only
+		// those Secrets may be read.
+		check := func(objs []object, want ...string) {
 			t.Helper()
 			roles, bindings := ofKind(objs, "Role"), ofKind(objs, "RoleBinding")
-			if len(roles) != len(namespaces) || len(bindings) != len(namespaces) {
-				t.Fatalf("want %d Role/RoleBinding pairs, got %d/%d", len(namespaces), len(roles), len(bindings))
+			if len(roles) != len(want) || len(bindings) != len(want) {
+				t.Fatalf("want %d Role/RoleBinding pairs, got %d/%d", len(want), len(roles), len(bindings))
 			}
-			for i, ns := range namespaces {
+			for i, w := range want {
+				ns, named, _ := strings.Cut(w, ": ")
 				role, rb := roles[i], bindings[i]
 				if str(role, "metadata", "namespace") != ns || str(rb, "metadata", "namespace") != ns {
 					t.Errorf("pair %d is in %q/%q, want %q", i, str(role, "metadata", "namespace"), str(rb, "metadata", "namespace"), ns)
 				}
 				if got := rules(role); !reflect.DeepEqual(got, map[string][]string{"/secrets": {"get"}}) {
 					t.Errorf("Role in %s grants %v, want only get on secrets", ns, got)
+				}
+				var names []string
+				for _, r := range list(role, "rules") {
+					names = append(names, strs(r, "resourceNames")...)
+				}
+				if got := strings.Join(names, " "); got != named {
+					t.Errorf("Role in %s is for the secrets %q, want %q", ns, got, named)
 				}
 				if str(rb, "roleRef", "kind") != "Role" || str(rb, "roleRef", "name") != str(role, "metadata", "name") {
 					t.Errorf("RoleBinding in %s roleRef = %v", ns, rb["roleRef"])
@@ -275,6 +287,20 @@ func TestChart(t *testing.T) {
 		check(objs, "flux-system")
 		check(render(t, append(oidc, "--set", "gitSecretNamespaces={flux-system,tenant-a}")...), "flux-system", "tenant-a")
 		check(render(t, append(oidc, "--set", "gitSecretNamespaces=null")...))
+
+		// Named Secrets: one Role in each namespace, for those names alone.
+		// A namespace that is listed whole is not narrowed by a name in it.
+		check(render(t, append(oidc, "--set", "gitSecretNamespaces={podinfo}",
+			"--set", "gitSecrets={tenant-b/deploy,flux-system/push-auth,flux-system/other,flux-system/push-auth,podinfo/key}")...),
+			"podinfo", "flux-system: push-auth other", "tenant-b: deploy")
+		check(render(t, append(oidc, "--set", "gitSecretNamespaces=null", "--set", "gitSecrets={flux-system/push-auth}")...),
+			"flux-system: push-auth")
+		for _, bad := range []string{"push-auth", "flux-system/", "/push-auth", "a/b/c"} {
+			_, stderr, err := helmTemplate(t, append(oidc, "--set", "gitSecrets={"+bad+"}")...)
+			if err == nil || !strings.Contains(stderr, "is not <namespace>/<name>") {
+				t.Errorf("gitSecrets={%s}: err %v, stderr %s", bad, err, stderr)
+			}
+		}
 	})
 
 	t.Run("DEP-4 secrets come from a Secret as environment variables", func(t *testing.T) {
