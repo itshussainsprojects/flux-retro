@@ -1878,3 +1878,18 @@ test("UI-27 UI-30 an image the values name in a shape that is not read is no tag
   // An update that is not offered at all is not among those "Update all" leaves out.
   assert.deepEqual(releaseLeftOut([w]), []);
 });
+
+// ---- UI-29: what this is ----
+
+import { ABOUT } from "./static/logic.js";
+
+test("UI-29 the page says what flux-retro is, and links to doing it without", () => {
+  assert.equal(ABOUT.label, "vibe coded");
+  // What the label means is on it: a prop, not a product, for what Flux has.
+  for (const said of [/theatrical prop/, /training wheels/, /ships inside Flux/, /not offered as a product/, /best effort/, /maintained/]) {
+    assert.match(ABOUT.title, said);
+  }
+  assert.equal(ABOUT.link, "https://github.com/kingdonb/flux-retro/blob/main/docs/without-flux-retro.md");
+  // It is the same whoever is signed in, and before anyone is: it takes nothing.
+  assert.ok(Object.isFrozen(ABOUT));
+});

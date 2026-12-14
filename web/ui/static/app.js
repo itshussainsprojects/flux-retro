@@ -48,6 +48,12 @@ function icon(name, { label = "", cls = "" } = {}) {
   return svg;
 }
 
+// What flux-retro is, beside its name on every view (UI-29). It is filled in
+// here, before anything is asked of the API, so it is there whatever follows.
+$("about").textContent = L.ABOUT.label;
+$("about").title = L.ABOUT.title;
+$("about").href = L.ABOUT.link;
+
 const state = {
   me: null,
   workloads: [],

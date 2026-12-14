@@ -1,5 +1,11 @@
 # Installing flux-retro
 
+> You do not have to install it. flux-retro writes three objects and one
+> comment that Flux acts on, and
+> [Doing it without flux-retro](without-flux-retro.md) shows them, short
+> enough to copy. The same page says how to remove flux-retro later and keep
+> the automation.
+
 This guide takes a cluster that runs Flux v2 to the point where a person signs
 in, ticks a checkbox, and Flux starts updating an image. It has two halves:
 
@@ -977,6 +983,12 @@ kubectl delete namespace flux-retro
 
 A Secret you created yourself is not removed by `helm uninstall`; deleting the
 namespace removes it.
+
+**If you kept the automation**, read
+[Leaving](without-flux-retro.md#leaving) next. The image objects are in the
+cluster and nowhere else, and each `ImagePolicy` is deleted with its
+workload, with nothing left to make it again. That page says how to put them
+in Git.
 
 ## When something is wrong
 

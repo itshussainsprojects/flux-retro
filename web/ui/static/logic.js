@@ -2,6 +2,19 @@
 // listed, which controls are usable and why, what a confirmation says, what a
 // request looks like — lives here so it can be tested with `node --test`.
 
+// ABOUT is what every view says about flux-retro itself, beside its name
+// (UI-29): a label, what the label means, and where the same automation is
+// written by hand. It is the same for everyone and takes nothing from the
+// API.
+export const ABOUT = Object.freeze({
+  label: "vibe coded",
+  title:
+    "flux-retro is vibe coded: a theatrical prop, training wheels for the image automation that ships inside Flux. " +
+    "It is not offered as a product to depend on. Help with it is best effort, and nobody should plan around it being maintained. " +
+    "This link shows how to do the same without flux-retro.",
+  link: "https://github.com/kingdonb/flux-retro/blob/main/docs/without-flux-retro.md",
+});
+
 export const DEFAULT_POLICY = "semver:*";
 
 export const STATUS_LABELS = {

@@ -392,6 +392,18 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
 A single embedded page with no build step and no third-party requests. It has
 three views: Deploy, History and Setup.
 
+- **UI-29** Every view says what flux-retro is. With its name in the top
+  bar stands the label `vibe coded`, beside the name or, where the bar is
+  short of room, under it. The label carries what it means: flux-retro is a
+  theatrical prop, training wheels for the image automation that ships
+  inside Flux; it is not offered as a product to depend on; help with it is
+  best effort; nobody should plan around it being maintained. The label is a
+  link to the guide *Doing it without flux-retro*
+  (`docs/without-flux-retro.md`), where the same automation is written by
+  hand and flux-retro is removed with the automation kept. It is shown in
+  every sign-in mode, needs nothing from the API, and takes no room from the
+  views. The objects and the marker lines in that guide are the ones
+  flux-retro generates for the guide's own example.
 - **UI-1** Deploy lists workloads in one table, one row per container,
   identified as `namespace:deployment/name`, with image, current tag, latest
   tag, policy, a lock indicator, an Automate control (UI-14) and an update
