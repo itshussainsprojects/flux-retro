@@ -819,8 +819,7 @@ browsers use, the pod reaching Pocket ID under the same name through the
 chart's host aliases. The first sign-in showed nothing, and nothing said
 why: Pocket ID sent the group as `flux_retro_admins`, the Name it had
 filled in from the friendly name, and the binding named
-`flux-retro-admins`. With the binding mended, Kubernetes lets the owner
-list every namespace. So
+`flux-retro-admins`. With the binding mended the owner saw every row. So
 0.2.0 also says whom Kubernetes was asked about where a person may see
 nothing (UI-33), logs each sign-in with the user name and groups (AUTH-16),
 and the guide gives Pocket ID's rule for the Name.
