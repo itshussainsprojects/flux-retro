@@ -9,7 +9,7 @@ cluster; each section says what that check is.
 | [0.0.1](#001) | First release: Deployments from plain manifests | Released |
 | [0.0.2](#002) | Reachable on a home network: Gateway API, LAN mode | Released |
 | [0.1.0](#010) | Automate HelmReleases | Released; [how it was checked](#before-it-is-released) |
-| [0.1.1](#011) | Track all, and the rough edges 0.1.0 leaves | In candidates |
+| [0.1.1](#011) | Track all, and the rough edges 0.1.0 leaves | Released |
 | [0.2.0](#020) | Sign-in with Pocket ID, over TLS; what this project is | Planned |
 | [0.3.0](#030) | StatefulSets, DaemonSets and CronJobs | Planned |
 | [0.4.0](#040) | From `flux bootstrap` to the Flux Operator; push to a review branch | Planned |
@@ -723,6 +723,22 @@ for the automation's interval. The cluster has no GitRepository with a key
 that cannot push, so a row disabled for its key stands on the tests and
 the demo, and the release says so. Tracking the cluster's own workloads
 for good is its owner's to do.
+
+**What 0.1.1-rc.1 showed.** The end-to-end job ran in the release workflow
+for the first time and passed before the image and the chart were
+published. On the cluster, the dashboard's "Track all" offered six rows
+and left one out, a Deployment that Flagger makes and no Kustomization
+applies, saying so. Its dry run planned two commits: five charts on `main`
+and Podinfo on the fixture's branch, each with an empty rollout. Run for
+the fixture's row alone, the commit went in and the row was tracked, its
+scan and select done, 5.7 s after the request. Automating that row then
+took 23.2 s in all: the automation wrote 2 s after the marker was applied,
+ten seconds into its five-minute interval. At 0.1.0 the same wait was 200
+s. Not seen on the cluster, and resting on the tests: a row disabled for
+a key that cannot push (the cluster has none) and the refusal text with
+its control character taken out (that needs a branch rule, which was put
+up once for 0.1.0 and taken down). 0.1.1 is that candidate with only its
+version changed.
 
 ## 0.2.0
 
