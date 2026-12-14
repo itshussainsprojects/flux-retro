@@ -11,7 +11,7 @@ cluster; each section says what that check is.
 | [0.1.0](#010) | Automate HelmReleases | Released; [how it was checked](#before-it-is-released) |
 | [0.1.1](#011) | Track all, and the rough edges 0.1.0 leaves | Released |
 | [0.2.0](#020) | Sign-in with Pocket ID, over TLS; what this project is | In candidates |
-| [0.3.0](#030) | StatefulSets, DaemonSets and CronJobs | Planned |
+| [0.3.0](#030) | StatefulSets, DaemonSets and CronJobs | In candidates |
 | [0.4.0](#040) | From `flux bootstrap` to the Flux Operator; push to a review branch | Planned |
 
 The cluster these are checked on is a single-node k3s with Flux, Traefik as the
@@ -815,11 +815,12 @@ listener there, and the owner's Pocket ID application and passkey.
 
 ## 0.3.0
 
-**StatefulSets, DaemonSets and CronJobs.** flux-retro handles `apps/v1`
-Deployments, from a plain manifest or rendered by a HelmRelease. A cluster's
-databases, its node agents and its scheduled jobs are the other three kinds,
-and they are shown nowhere. The image is on the same kind of line in each,
-and Flux's automation does not care which kind the line belongs to.
+**StatefulSets, DaemonSets and CronJobs.** Up to 0.2.0 flux-retro handled
+`apps/v1` Deployments only, from a plain manifest or rendered by a
+HelmRelease. A cluster's databases, its node agents and its scheduled jobs
+are the other three kinds, and they were shown nowhere. The image is on the
+same kind of line in each, and Flux's automation does not care which kind
+the line belongs to, so 0.3.0 makes them rows like a Deployment.
 
 - **The same row, the same four things.** Track, automate, lock, release a
   tag. The annotations go on the object, as for a Deployment. A CronJob's
@@ -836,6 +837,19 @@ and Flux's automation does not care which kind the line belongs to.
 - **Not in it:** Jobs, bare Pods, and kinds from other API groups (Argo
   Rollouts, Knative). A kind an operator renders from its own resource is
   shown as not declared in Git, as today.
+
+**Where it stands.** Written, each part by itself, and merged onto the
+first candidate of 0.2.0. Reading it where the parts meet found that
+automating a chart still put the change of its HelmRelease's annotations
+on the first workload the release renders. With every kind in that list,
+sorted by name, the first could be a StatefulSet the user may not see:
+the change was dropped, the chart automated while the release's image tag
+stayed automated, and the plan's note named the hidden StatefulSet. Any
+workload of the release the user may see and change now carries it, and
+the notes name no workload of a kind the user may not see (WEB-21,
+AUTHZ-7). `make check` cites all 230 requirements. The end-to-end run
+is to pass again after that mend, and then the check on the cluster below
+is what is left.
 
 **Before it is released:** the end-to-end run tracks and automates one of
 each kind and sees each updated; on the cluster, the kinds that are there
