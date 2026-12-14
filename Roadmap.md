@@ -8,7 +8,7 @@ cluster; each section says what that check is.
 | --- | --- | --- |
 | [0.0.1](#001) | First release: Deployments from plain manifests | Released |
 | [0.0.2](#002) | Reachable on a home network: Gateway API, LAN mode | Released |
-| [0.1.0](#010) | Automate HelmReleases | In candidates; [what one still has to show](#before-it-is-released) |
+| [0.1.0](#010) | Automate HelmReleases | Released; [how it was checked](#before-it-is-released) |
 | [0.1.1](#011) | Track all, and the rough edges 0.1.0 leaves | Planned, next |
 | [0.2.0](#020) | Sign-in with Pocket ID, over TLS; what this project is | Planned |
 | [0.3.0](#030) | StatefulSets, DaemonSets and CronJobs | Planned |
@@ -596,24 +596,35 @@ there is the cluster's own and is applied from `main`.
   on the fixture's branch, where the steps agree with the cluster's events
   to within about a second.
 
-**Still to be shown, by the candidate that becomes 0.1.0:**
+**Shown by `0.1.0-rc.10`, which became 0.1.0:**
 
 1. *The move to the chart, in one commit.* On the fixture: the marker goes
    on `ref.tag`, the image tag's automation ends and the pinned tag leaves
    the values, together. Flux raises the chart, the release upgrades, and
-   the image is the chart's. On the cluster the pinned tag was taken out
-   by hand, so the single commit has not run there.
+   the image is the chart's. Seen: the fixture was put back to chart 6.5.0
+   with the tag 6.5.1 pinned, its image was automated to 6.17.0 in 32
+   seconds, and one commit then moved it to the chart, which Flux raised
+   to 7.0.0 with the image following, in 49 seconds.
 2. *A whole trail on the deployed branch.* A chart of the cluster's own is
    automated from `main`. The trail goes through the chain of
    Kustomizations, Flux's own commit and the release's upgrade, ends as
    live, and adds up to what the cluster's events say, to within a few
-   seconds. This changes the cluster, so its owner clicks.
+   seconds. Seen, with the owner's leave: a chart of the cluster's own went
+   from 0.1.0 to 0.1.1 in 250 seconds, and the trail's end is within a
+   second of the Kustomization's own event. 200 of them were the wait for
+   Flux's automation to run: the chart was tracked before, so its policy
+   did not change and nothing woke the automation before its interval of
+   five minutes. The two passes through the four Kustomizations took 15
+   and 31 seconds, the second with the upgrade inside it.
 3. *A commit the Git host refuses for the branch.* A rule on the fixture's
    branch for a minute. For a change made from the dashboard, flux-retro
    says the commit was refused, in the host's words, does not retry, and
-   Setup remembers it until a commit gets through. The wording is matched against a test double so far; GitHub's
-   own has not been seen. If it is not recognised, that is a bug and a new
-   candidate.
+   Setup remembers it until a commit gets through. Seen against GitHub:
+   "GH013: Repository rule violations found … Changes must be made through
+   a pull request" came back as a refused commit, Setup said so for that
+   GitRepository, and cleared when the rule was gone and a commit got
+   through. GitHub's words arrive with a stray control character in front,
+   which is passed on as it is.
 4. *From nothing.* `make e2e` passes on the candidate's commit, and covers
    a HelmRelease whose chart comes from an OCIRepository in another
    namespace: the Deployment's row names its release and chart and the
@@ -621,7 +632,8 @@ there is the cluster's own and is applied from `main`.
    chart in one commit, and for each a trail that ends as live with every
    part ended. That the two are drawn as one row is a test of the
    dashboard's own (UI-21). Until rc.9 the run covered a Deployment from a
-   plain manifest only.
+   plain manifest only. Seen: it passed on the commit the candidate was
+   made from.
 
 **Then, with nothing changed but the version:** the pull request is
 described as what it became, and merged; the chart is `0.1.0`; the tag is
@@ -676,6 +688,13 @@ down while 0.1.0 was checked.
   Git by hand makes the controller commit the marker. Where the branch
   refuses that, it is tried again every half minute as if the host were
   down. It is treated as the refusal it is, and Setup is told.
+- *The automation is not woken.* Automating something that was tracked
+  before waits for the ImageUpdateAutomation's next run, up to its whole
+  interval, because the policy did not change. flux-retro asks for a run
+  when the marker has been applied, as it asks the GitRepository for a
+  fetch after its own commit.
+- *A control character in the Git host's words.* A refusal from GitHub is
+  shown with a NUL in front of "error:". It is taken out.
 - *Events with the same reason.* An event whose message changed and whose
   reason did not is folded into the first one, so the newest message is
   not in `kubectl get events`. Each message is recorded.
