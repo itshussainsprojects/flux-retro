@@ -86,6 +86,9 @@ type Source struct {
 	Path        string `json:"path,omitempty"`
 	// Applied is the commit the Kustomization last applied.
 	Applied string `json:"applied,omitempty"`
+	// Push is what the last check of the credentials commits are pushed
+	// with found (WEB-26). It is absent when nothing can be written anyway.
+	Push *PushVerdict `json:"push,omitempty"`
 
 	repo gitops.RepoRef
 	src  flux.Source

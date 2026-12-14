@@ -64,7 +64,9 @@ type Server struct {
 	mu      sync.Mutex
 	pending map[types.NamespacedName]pendingChange
 	logs    map[gitops.RepoRef]cachedLog
-	pushes  map[gitops.RepoRef]cachedPush
+	pushes  map[pushKey]cachedPush
+	// verdicts is what the last push check of each source found (WEB-26).
+	verdicts map[pushKey]PushVerdict
 	// refused remembers, per branch, the last push a branch rule turned
 	// down, until a push goes through (WEB-23).
 	refused map[gitops.RepoRef]refusedPush
@@ -127,6 +129,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/workloads/{namespace}/{name}/image", s.api(true, s.setImage))
 	mux.Handle("PUT /api/v1/workloads/{namespace}/{name}/lock", s.api(true, s.setLock))
 	mux.Handle("POST /api/v1/releases", s.api(true, s.release))
+	mux.Handle("POST /api/v1/tracks", s.api(true, s.track))
 	mux.Handle("GET /api/v1/history", s.api(false, s.history))
 	mux.Handle("GET /api/v1/setup", s.api(false, s.setup))
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
@@ -296,6 +299,7 @@ func (s *Server) listWorkloads(r *http.Request, u auth.User) (int, any, *apiErro
 	if list == nil {
 		list = []Workload{}
 	}
+	s.pushVerdicts(ctx, list)
 	return http.StatusOK, map[string]any{"workloads": list, "generatedAt": s.clock()}, nil
 }
 
@@ -435,9 +439,10 @@ func (s *Server) lookup(ctx context.Context, u auth.User, kind string, key types
 	case wl.Reason != "":
 		return nil, fail(http.StatusConflict, wl.Reason, "%s %s", wl, wl.Message)
 	}
-	creds, err := flux.LoadCredentials(ctx, s.APIReader, src)
-	if err != nil {
-		return nil, fail(http.StatusInternalServerError, "GitError", "%v", err)
+	// WEB-26: a commit that could not be pushed is not planned either.
+	check, creds, secretErr := s.pushCheck(ctx, src)
+	if e := cannotPush(src, check, secretErr); e != nil {
+		return nil, e
 	}
 	wanted, err := wl.Intent(ctx, s.Reader)
 	if err != nil {

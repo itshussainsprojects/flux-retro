@@ -292,6 +292,49 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   view the workload, and is held in memory only. It follows one commit of
   Flux's automation: a later one that the first makes possible is in the
   history (WEB-14).
+- **WEB-25** *Track many.* `POST /api/v1/tracks` with
+  `{"workloads": [{"kind", "namespace", "name"}]}` starts tracking every
+  workload it names, as `{"automated": false}` does for one (WEB-4): one
+  commit per repository and branch, authored by the user, whose body names
+  each workload. `kind` is as in WEB-17. Tracking only starts the scanning:
+  the commit sets no marker and no tag, so nothing is automated and nothing
+  is released, and the plan's `rollout` (WEB-16) is empty. No request
+  automates many. Between 1 and 200 workloads are taken. Each is validated
+  as in WEB-7 first, and the whole request is refused, with nothing
+  committed, if one of them is refused there, is listed twice, is tracked
+  already (`409` and `AlreadyTracked`: writing `"false"` over its
+  annotation would end an automation), is locked (`409` and `Locked`) or
+  has invalid annotations (`409` and `InvalidAnnotations`). A lock and a
+  mistake made by hand are for a person to look at, one workload at a time.
+  A workload whose manifest the Git layers cannot edit (GIT-12) does not
+  stop the others: it is left out of the commit, and the plan's `notes`
+  name it with the reason. A dry run (WEB-12) and the request itself leave
+  out the same. Only when no workload is left is the request refused, with
+  `422` and every reason. It answers `202` with the commits, and every
+  workload tracked has its pending change (WEB-9) and its trail (WEB-24).
+- **WEB-26** *Whether a workload's repository can be pushed to.* A
+  workload's `source` carries `push`: the verdict of WEB-23 on the
+  credentials its commits are pushed with (DSC-15), as `state` (`ok`,
+  `no-credentials`, `no-access`, `denied` or `error`), the `message` of a
+  verdict that is not `ok`, and `checkedAt`, the time of the check. A
+  verdict is about a repository, a branch and the secret that is pushed
+  with, so two GitRepositories of one repository with different keys have
+  a verdict each, and each is an entry of Setup's push step. Listing
+  workloads asks the Git host nothing and reads no secret: it carries the
+  verdict of the last check. The checks are Setup's (WEB-15) and those of
+  writes. They ask the Git host at most once in five minutes while the
+  answer is `ok`, and once in twenty seconds while it is not, so that a
+  fix shows soon. The page asks for Setup with every refresh, so the
+  verdict a row shows is at most that old, and one refresh more. Only
+  credentials that were never checked are checked by the list itself,
+  once. A write to a workload whose
+  verdict is `no-credentials`, `no-access` or `denied` is refused before
+  any Git work, a dry run included, with `409` and `CannotPush`. The
+  message names the GitRepository that is pushed with, says which of the
+  three it is, and points to Setup. A write is judged by a check made as
+  Setup makes it, not by what a list carried. `error`, a repository that
+  could not be reached, refuses nothing: the write is tried. `refused`
+  (GIT-19) is no verdict on credentials and is not carried.
 
 ## UI
 
