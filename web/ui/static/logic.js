@@ -520,15 +520,54 @@ export function lockNote(w) {
   return `Locked${by}${why}`;
 }
 
+// PUSH_BLOCKS says what is wrong with a GitRepository's credentials, for the
+// verdicts of Setup's push step that mean a commit would fail (WEB-26).
+const PUSH_BLOCKS = {
+  "no-credentials": "has no credentials",
+  "no-access": "keeps its credentials in a secret flux-retro cannot read",
+  denied: "has a read-only key",
+};
+
+// block says why nothing about a workload can be changed: `text` for the
+// control that is disabled, and `label`, shorter, for a narrow place and to
+// count rows by when a bulk action leaves them out (UI-27). null when it
+// can be changed.
+function block(w) {
+  if (w.blocked) return { label: "Setup is not finished", text: w.blocked };
+  if (!w.source.writable) {
+    const text = SOURCE_REASONS[w.source.reason] || w.source.message || "No writable Git source";
+    return { label: text, text };
+  }
+  if (w.follows) return { label: "Flux follows a range", text: followsNote(w) };
+  if (!w.canWrite) return { label: "Read-only for you", text: `Read-only: you may not patch this ${kindOf(w)}` };
+  // The key cannot push: the commit would fail, so nothing is offered that
+  // ends in one (UI-28).
+  const push = w.source.push;
+  if (push && PUSH_BLOCKS[push.state]) {
+    return {
+      push: true,
+      label: `Cannot push: ${SOURCE_STATES[push.state]}`,
+      text: `Cannot push: GitRepository ${w.source.pushWith || w.source.gitRepository} ${PUSH_BLOCKS[push.state]}, so a commit would fail. Setup says how to put that right.`,
+    };
+  }
+  if (w.pending) return { label: "A change is on its way", text: "A change is waiting for Flux to apply it" };
+  return null;
+}
+
 // writeBlock explains why nothing about a workload can be changed, or
 // returns "" when it can.
 export function writeBlock(w) {
-  if (w.blocked) return w.blocked;
-  if (!w.source.writable) return SOURCE_REASONS[w.source.reason] || w.source.message || "No writable Git source";
-  if (w.follows) return followsNote(w);
-  if (!w.canWrite) return `Read-only: you may not patch this ${kindOf(w)}`;
-  if (w.pending) return "A change is waiting for Flux to apply it";
-  return "";
+  const b = block(w);
+  return b ? b.text : "";
+}
+
+// pushBlock is set for a row that cannot be changed because its repository
+// cannot be pushed to (UI-28): `text` names the GitRepository that is pushed
+// with and what is wrong with its credentials, `label` says it in a few
+// words. null for every other row, one the user may not change included.
+export function pushBlock(w) {
+  const b = block(w);
+  return b && b.push ? { label: b.label, text: b.text } : null;
 }
 
 // controls decides which controls are usable for a workload, and when one is
@@ -607,10 +646,20 @@ export function automateCell(w) {
   };
 }
 
-// canPick says whether a row gets a checkbox: only a workload with an update
-// that can be released by hand can be part of "Update selected" (UI-10).
+// canPick says whether a workload can be part of "Update selected": only
+// one with an update that can be released by hand (UI-10).
 export function canPick(w) {
   return releaseCandidates([w]).length > 0;
+}
+
+// rowPicks are the workloads a row's checkbox stands for (UI-10, UI-27):
+// those of it with an update that can be released by hand, and the one that
+// would be tracked. A row with neither has no checkbox.
+export function rowPicks(r) {
+  const keys = members(r).filter(canPick).map(workloadKey);
+  const offer = trackOffer(r);
+  if (offer && !offer.left && !keys.includes(workloadKey(offer.w))) keys.push(workloadKey(offer.w));
+  return keys;
 }
 
 // beyondCap says a version of Flux is newer than the Flux Operator that runs
@@ -900,7 +949,7 @@ export function confirmation(action, w, me, detail = {}) {
 // releaseConfirmation is the confirmation for "Update all" (UI-2, UI-10).
 // Workloads of different repositories are committed separately, and each
 // repository is named.
-export function releaseConfirmation(items, me) {
+export function releaseConfirmation(items, me, left = []) {
   const who = me && (me.name || me.username) ? ` as ${me.name || me.username}` : "";
   const repos = [...new Set(items.map(({ w }) => `${repoLabel(w.source.url)} (branch ${w.source.branch})`))];
   const n = items.length;
@@ -913,6 +962,8 @@ export function releaseConfirmation(items, me) {
         : "There is one commit per repository. Flux applies them on its next sync.",
     ],
     confirm: n === 1 ? "Release" : `Release ${n} updates`,
+    // The updates that are there and are not released with these (UI-28).
+    leftOut: leftOut(left, ["update", "updates"]),
   };
 }
 
@@ -1086,6 +1137,144 @@ export function releaseRequest(items) {
         name: w.name,
         container: c.name,
         tag,
+      })),
+    },
+  };
+}
+
+// releaseLeftOut lists the updates "Update all" leaves out (UI-28): those
+// that are there to release and that the user cannot release by hand right
+// now, each with why. An update that is not offered at all, because a chart
+// brings the image, is not among them. Under a selection nothing is left
+// out: a row that cannot be released cannot be selected.
+export function releaseLeftOut(workloads, selected = new Set()) {
+  const out = [];
+  if (selected.size) return out;
+  for (const w of workloads) {
+    if (w.follows || chartLed(w)) continue;
+    const ctl = controls(w);
+    for (const c of w.containers) {
+      if (c.status !== "update-available" || !c.latest || c.chartDefault || ctl.update[c.name].enabled) continue;
+      const why = block(w) || (w.locked ? { label: "Locked", text: lockNote(w) } : { label: "Automated", text: ctl.update[c.name].reason });
+      out.push({ w, c, label: why.label, text: why.text });
+    }
+  }
+  return out;
+}
+
+// leftOut sums up what a bulk action leaves out (UI-27, UI-28): how many,
+// counted by reason, and each by name with its reason in full. null when
+// nothing is left out.
+export function leftOut(left, [one, many] = ["workload", "workloads"]) {
+  if (!left || left.length === 0) return null;
+  const counts = new Map();
+  for (const l of left) counts.set(l.label, (counts.get(l.label) || 0) + 1);
+  const n = left.length;
+  return {
+    count: n,
+    title: n === 1 ? `1 ${one} is left out` : `${n} ${many} are left out`,
+    reasons: [...counts].map(([label, count]) => ({ label, count })),
+    each: left.map((l) => ({ id: workloadId(l.row || l.w).text + (l.c ? ` (${l.c.name})` : ""), text: l.text })),
+  };
+}
+
+// ---- track all (UI-27) ----
+
+// MAX_TRACK is how many workloads one request takes (WEB-25).
+export const MAX_TRACK = 200;
+
+// trackOffer says what "Track all" does with a row. null: the row is not
+// one to track, because something follows it already: a policy here, or
+// Flux by a range. Otherwise `w` is the workload that would be tracked, and
+// `left`, when it cannot be tracked from here, says why. A HelmRelease is
+// tracked one way, the way its "Automate" recommends (UI-22): by its chart
+// where it has one, otherwise by the image tag in its values.
+export function trackOffer(r) {
+  const parts = members(r);
+  if (parts.some((m) => m.tracked || m.follows || chartLed(m))) return null;
+  let w = r;
+  let way = "";
+  let nothing = false;
+  if (isRelease(r)) {
+    const named = r.images.find((i) => i.containers.some((c) => !c.chartDefault));
+    w = r.chart || named || r.images[0];
+    way = r.chart ? "by its chart" : "by the image tag in its values";
+    nothing = !r.chart && !named;
+  }
+  const invalid = parts.find((m) => m.invalid);
+  const locked = parts.find((m) => m.locked);
+  let left = block(w);
+  if (!left && nothing) left = { label: "No version in Git to follow", text: CHART_DEFAULT };
+  if (!left && invalid) left = { label: "Invalid annotations", text: "Invalid annotations: " + invalid.invalid };
+  if (!left && locked) left = { label: "Locked", text: lockNote(locked) + ". Track it by itself, from its detail" };
+  return { row: r, w, way, left: left ? { label: left.label, text: left.text } : null };
+}
+
+// trackCandidates is what "Track all" would do among some rows: `items`,
+// the rows it tracks, each with the workload that carries the tracking;
+// `left`, the rows nobody tracks that cannot be tracked from here, each
+// with why; and `more`, how many are over what one request takes. With a
+// selection only the selected count, and nothing is left out: a row that
+// cannot be tracked cannot be selected.
+export function trackCandidates(rowList, selected = new Set()) {
+  const items = [];
+  const left = [];
+  const seen = new Set();
+  for (const r of rowList || []) {
+    const offer = trackOffer(r);
+    if (!offer) continue;
+    if (offer.left) {
+      if (!selected.size) left.push({ row: r, w: offer.w, ...offer.left });
+      continue;
+    }
+    const key = workloadKey(offer.w);
+    // A chart that several releases install is tracked once.
+    if (seen.has(key) || (selected.size && !selected.has(key))) continue;
+    seen.add(key);
+    items.push({ row: r, w: offer.w, way: offer.way });
+  }
+  return { items: items.slice(0, MAX_TRACK), left, more: Math.max(0, items.length - MAX_TRACK) };
+}
+
+// trackLabel is the toolbar's "Track all": what it reads and whether it can
+// be used, as releaseLabel is for "Update all".
+export function trackLabel(rowList, selected = new Set()) {
+  const n = trackCandidates(rowList, selected).items.length;
+  const what = selected.size ? "Track selected" : "Track all";
+  return { label: n ? `${what}… (${n})` : `${what}…`, enabled: n > 0, count: n };
+}
+
+// trackConfirmation is the confirmation for "Track all" (UI-2, UI-27):
+// where it commits, that tracking is all it does, and what it leaves out.
+export function trackConfirmation({ items, left = [], more = 0 }, me) {
+  const who = me && (me.name || me.username) ? ` as ${me.name || me.username}` : "";
+  const repos = [...new Set(items.map(({ w }) => `${repoLabel(w.source.url)} (branch ${w.source.branch})`))];
+  const n = items.length;
+  const lines = [
+    `This commits to ${repos.join(" and ")}${who}.`,
+    (repos.length === 1 ? "One commit adds" : "One commit per repository adds") +
+      ` the annotation that makes Flux scan for new versions${n === 1 ? "" : ", to each of them"}. ` +
+      "Tracking only starts the scanning: nothing is automated, and nothing is released.",
+  ];
+  if (more > 0) lines.push(`One request takes ${MAX_TRACK} workloads. ${more} more can be tracked after this one.`);
+  return {
+    title: n === 1 ? "Track 1 workload?" : `Track ${n} workloads?`,
+    lines,
+    confirm: n === 1 ? "Commit and track" : `Commit and track ${n}`,
+    leftOut: leftOut(left),
+  };
+}
+
+// trackRequest builds the request that tracks several workloads together.
+export function trackRequest(items) {
+  return {
+    method: "POST",
+    path: "/api/v1/tracks",
+    body: {
+      workloads: items.map(({ w }) => ({
+        ...(kindOf(w) === "Deployment" ? {} : { kind: kindOf(w) }),
+        namespace: w.namespace,
+        name: w.name,
       })),
     },
   };

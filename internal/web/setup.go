@@ -118,21 +118,85 @@ func (s *Server) rememberRefusal(ref gitops.RepoRef, refused *gitops.RefusedErro
 type cachedPush struct {
 	at    time.Time
 	check gitops.PushCheck
-	key   string
+}
+
+// pushKey names what a push check is about: a repository and branch, and the
+// secret holding the credentials that are pushed with. Two GitRepositories
+// of one repository with different keys are judged apart (WEB-26).
+type pushKey struct {
+	repo   gitops.RepoRef
+	secret types.NamespacedName // zero when there are no credentials
+}
+
+func keyOf(src flux.Source) pushKey {
+	k := pushKey{repo: src.RepoRef()}
+	if src.SecretName != "" {
+		k.secret = types.NamespacedName{Namespace: src.Pusher().Namespace, Name: src.SecretName}
+	}
+	return k
+}
+
+// The verdicts on a source's credentials (WEB-23). Refused is not among
+// them: it is about a branch, and is kept apart.
+const (
+	PushOK            = "ok"
+	PushNoCredentials = "no-credentials"
+	PushNoAccess      = "no-access"
+	PushDenied        = "denied"
+	PushError         = "error"
+)
+
+// PushVerdict is what the last check of a source's credentials found
+// (WEB-26).
+type PushVerdict struct {
+	State     string    `json:"state"`
+	Message   string    `json:"message,omitempty"`
+	CheckedAt time.Time `json:"checkedAt"`
+}
+
+// pushState puts the outcome of a push check into one word. secretErr is the
+// failure to read the secret, in which case the Git host was never asked.
+func pushState(src flux.Source, check gitops.PushCheck, secretErr error) string {
+	switch {
+	case secretErr != nil:
+		return PushNoAccess
+	case check.OK:
+		return PushOK
+	case check.Denied && src.SecretName == "":
+		return PushNoCredentials
+	case check.Denied:
+		return PushDenied
+	}
+	return PushError
 }
 
 // pushCheck asks whether a source's credentials may push, remembering the
 // answer for a while: long when it is yes, briefly when it is no so that a
-// fix is noticed quickly.
+// fix is noticed quickly. What it finds is kept as the source's verdict.
 func (s *Server) pushCheck(ctx context.Context, src flux.Source) (gitops.PushCheck, gitops.Credentials, error) {
+	key := keyOf(src)
+	// remember keeps the verdict for the list of workloads (WEB-26).
+	remember := func(check gitops.PushCheck, secretErr error, at time.Time) {
+		v := PushVerdict{State: pushState(src, check, secretErr), CheckedAt: at}
+		if v.State != PushOK {
+			v.Message = check.Message
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.verdicts == nil {
+			s.verdicts = map[pushKey]PushVerdict{}
+		}
+		s.verdicts[key] = v
+	}
 	creds, err := flux.LoadCredentials(ctx, s.APIReader, src)
 	if err != nil {
 		// Nothing was asked of the Git host: the secret itself is out of reach.
-		return gitops.PushCheck{Message: err.Error()}, creds, err
+		check := gitops.PushCheck{Message: err.Error()}
+		remember(check, err, s.clock())
+		return check, creds, err
 	}
-	ref := src.RepoRef()
 	s.mu.Lock()
-	c, ok := s.pushes[ref]
+	c, ok := s.pushes[key]
 	s.mu.Unlock()
 	if ok {
 		ttl := pushFailTTL
@@ -140,6 +204,8 @@ func (s *Server) pushCheck(ctx context.Context, src flux.Source) (gitops.PushChe
 			ttl = pushOKTTL
 		}
 		if s.clock().Sub(c.at) < ttl {
+			// The secret can be read again, if it could not be meanwhile.
+			remember(c.check, nil, c.at)
 			return c.check, creds, nil
 		}
 	}
@@ -150,13 +216,60 @@ func (s *Server) pushCheck(ctx context.Context, src flux.Source) (gitops.PushChe
 	cctx, cancel := context.WithTimeout(ctx, pushTimeout)
 	defer cancel()
 	check := probe(cctx, src.URL, creds)
+	now := s.clock()
 	s.mu.Lock()
 	if s.pushes == nil {
-		s.pushes = map[gitops.RepoRef]cachedPush{}
+		s.pushes = map[pushKey]cachedPush{}
 	}
-	s.pushes[ref] = cachedPush{at: s.clock(), check: check}
+	s.pushes[key] = cachedPush{at: now, check: check}
 	s.mu.Unlock()
+	remember(check, nil, now)
 	return check, creds, nil
+}
+
+// pushVerdicts gives every workload with a writable source the verdict of
+// the last check of its credentials (WEB-26). The Git host is asked only
+// about credentials that were never checked.
+func (s *Server) pushVerdicts(ctx context.Context, list []Workload) {
+	for i := range list {
+		src := &list[i].Source
+		if !src.Writable {
+			continue
+		}
+		key := keyOf(src.src)
+		s.mu.Lock()
+		v, ok := s.verdicts[key]
+		s.mu.Unlock()
+		if !ok {
+			s.pushCheck(ctx, src.src)
+			s.mu.Lock()
+			v, ok = s.verdicts[key]
+			s.mu.Unlock()
+		}
+		if ok {
+			src.Push = &v
+		}
+	}
+}
+
+// cannotPush refuses a write whose commit the Git host would not take from
+// these credentials (WEB-26). A check that did not reach the repository
+// refuses nothing: the write itself will tell.
+func cannotPush(src flux.Source, check gitops.PushCheck, secretErr error) *apiError {
+	secret := src.Pusher().Namespace + "/" + src.SecretName
+	var why string
+	switch pushState(src, check, secretErr) {
+	case PushNoCredentials:
+		why = fmt.Sprintf("GitRepository %s has no credentials", src.Pusher())
+	case PushNoAccess:
+		why = fmt.Sprintf("GitRepository %s keeps its credentials in secret %s, which flux-retro could not read", src.Pusher(), secret)
+	case PushDenied:
+		why = fmt.Sprintf("the credentials of GitRepository %s (secret %s) may read the repository and may not push to it", src.Pusher(), secret)
+	default:
+		return nil
+	}
+	return fail(http.StatusConflict, "CannotPush", "A commit to %s (branch %s) cannot be pushed: %s. Setup says how to put that right.",
+		gitops.Redact(src.URL), src.Branch, why)
 }
 
 // setup implements WEB-15.
@@ -441,11 +554,11 @@ func (s *Server) stepGit(ctx context.Context, apis APIs, list []Workload) SetupS
 		st.Detail = why
 		return st
 	}
-	seen := map[gitops.RepoRef]bool{}
+	seen := map[pushKey]bool{}
 	var sources []flux.Source
 	for _, w := range list {
-		if w.Source.Writable && !seen[w.Source.repo] {
-			seen[w.Source.repo] = true
+		if key := keyOf(w.Source.src); w.Source.Writable && !seen[key] {
+			seen[key] = true
 			sources = append(sources, w.Source.src)
 		}
 	}
@@ -473,17 +586,11 @@ func (s *Server) stepGit(ctx context.Context, apis APIs, list []Workload) SetupS
 		switch {
 		case secretErr != nil:
 			bad++
-			sc.State, sc.Message = "no-access", check.Message
+			sc.State, sc.Message = PushNoAccess, check.Message
 			sc.Fixes = secretFixes(src, secretErr)
 		case !check.OK:
 			bad++
-			sc.State, sc.Message = "error", check.Message
-			switch {
-			case check.Denied && src.SecretName == "":
-				sc.State = "no-credentials"
-			case check.Denied:
-				sc.State = "denied"
-			}
+			sc.State, sc.Message = pushState(src, check, nil), check.Message
 			sc.Fixes = pushFixes(src, creds, check)
 		case wasRefused:
 			// Not counted against the step: only a push can tell whether
