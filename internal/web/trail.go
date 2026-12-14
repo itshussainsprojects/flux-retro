@@ -645,7 +645,13 @@ func (s *Server) checkRollout(ctx context.Context, t *trail, st *TrailStep, row 
 		if version == "" && hr.Status.ObservedGeneration != hr.Generation {
 			return
 		}
-		p.end(h.LastDeployed.Time, now)
+		// lastDeployed is when Helm began. The release turns Ready when the
+		// upgrade is over, its wait for the pods included: that is the end.
+		done := readyAt(hr.Status.Conditions)
+		if done.IsZero() {
+			return
+		}
+		p.end(done, now)
 	}
 	switch row.Kind {
 	case flux.KindChart:
@@ -667,13 +673,19 @@ func (s *Server) checkRollout(ctx context.Context, t *trail, st *TrailStep, row 
 			}
 		}
 	case flux.KindDeployment:
+		// A Deployment that was rolled out before the change still says so
+		// until something changes it. It is looked at once it runs what was
+		// asked for, and after the release that renders it has upgraded.
+		ready := t.done(*row) && (!t.wrote || current(row))
 		if ns, name, ok := strings.Cut(row.Source.HelmRelease, "/"); ok {
-			upgraded(types.NamespacedName{Namespace: ns, Name: name}, "")
+			release := types.NamespacedName{Namespace: ns, Name: name}
+			upgraded(release, "")
+			ready = ready && st.Steps[st.part(StepRollout, "HelmRelease "+release.String())].End != nil
 		}
 		key := types.NamespacedName{Namespace: row.Namespace, Name: row.Name}
 		p := &st.Steps[st.part(StepRollout, "Deployment "+key.String())]
 		var d appsv1.Deployment
-		if p.End == nil && t.done(*row) && s.Reader.Get(ctx, key, &d) == nil {
+		if p.End == nil && ready && s.Reader.Get(ctx, key, &d) == nil {
 			if at, ok := rolledOut(&d); ok {
 				p.end(at, now)
 			}

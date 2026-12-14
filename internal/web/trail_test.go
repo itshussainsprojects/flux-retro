@@ -82,6 +82,25 @@ func (e *env) rolled(name string, at time.Time) {
 	}
 }
 
+// upgraded: Helm began to deploy the chart version at began, and the release
+// turned Ready at done. A zero done is a release still upgrading.
+func (e *env) upgraded(key types.NamespacedName, version string, began, done time.Time) {
+	e.t.Helper()
+	var hr helmv2.HelmRelease
+	if err := e.c.Get(context.Background(), key, &hr); err != nil {
+		e.t.Fatal(err)
+	}
+	hr.Status.ObservedGeneration = hr.Generation
+	hr.Status.History = helmv2.Snapshots{{ChartVersion: version, Status: "deployed", LastDeployed: metav1.NewTime(began)}}
+	hr.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionUnknown, Reason: "Progressing", LastTransitionTime: metav1.NewTime(began)}}
+	if !done.IsZero() {
+		hr.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "UpgradeSucceeded", LastTransitionTime: metav1.NewTime(done)}}
+	}
+	if err := e.c.Update(context.Background(), &hr); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
 // trailOf reads a workload's trail at the given time.
 func (e *env) trailOf(name string, at time.Time) *Trail {
 	e.t.Helper()
@@ -370,25 +389,90 @@ func TestTrail(t *testing.T) {
 		}
 		// helm-controller records the chart as <version>+<digest>. A release
 		// of the version before does not count.
-		upgrade := func(version string, at time.Time) {
-			var hr helmv2.HelmRelease
-			key := types.NamespacedName{Namespace: "default", Name: "podinfo-release"}
-			if err := e.c.Get(ctx, key, &hr); err != nil {
-				t.Fatal(err)
-			}
-			hr.Status.History = helmv2.Snapshots{{ChartVersion: version, Status: "deployed", LastDeployed: metav1.NewTime(at)}}
-			if err := e.c.Update(ctx, &hr); err != nil {
-				t.Fatal(err)
-			}
-		}
-		upgrade("6.5.0+0000", sec(base, 4))
+		key := types.NamespacedName{Namespace: "default", Name: "podinfo-release"}
+		e.upgraded(key, "6.5.0+0000", sec(base, 4), sec(base, 4))
 		if got := shape(row(sec(base, 4))); !strings.HasSuffix(got, "rollout[rollout rollout…]…") {
 			t.Fatalf("steps = %s", got)
 		}
-		upgrade("6.6.0+0000", sec(base, 5))
-		tr = row(sec(base, 6))
-		if got := shape(tr); !strings.HasSuffix(got, "rollout[rollout rollout]") || tr.Outcome != TrailLive || !tr.End.Equal(sec(base, 5)) {
+		// Helm records when it began. The release is not done until it says
+		// so, and that is when the part ends.
+		e.upgraded(key, "6.6.0+0000", sec(base, 5), time.Time{})
+		if got := shape(row(sec(base, 6))); !strings.HasSuffix(got, "rollout[rollout rollout…]…") {
+			t.Fatalf("ended while the release was still upgrading: %s", got)
+		}
+		e.upgraded(key, "6.6.0+0000", sec(base, 5), sec(base, 9))
+		tr = row(sec(base, 10))
+		if got := shape(tr); !strings.HasSuffix(got, "rollout[rollout rollout]") || tr.Outcome != TrailLive || !tr.End.Equal(sec(base, 9)) {
 			t.Fatalf("steps = %s, outcome %q, end %v", got, tr.Outcome, tr.End)
+		}
+	})
+
+	t.Run("WEB-24 a Deployment a chart renders is rolled out after its release has upgraded it", func(t *testing.T) {
+		e := newHelmEnv(t)
+		if err := e.c.Create(ctx, policy("chart-app", "podinfo", "6.7.1", ready(metav1.ConditionTrue, "Succeeded", ""))); err != nil {
+			t.Fatal(err)
+		}
+		base := e.now.Add(time.Minute).Truncate(time.Second)
+		e.now = base
+		// The Deployment has run its pods since long before anyone asked.
+		e.rolled("chart", base.Add(-time.Hour))
+		release := types.NamespacedName{Namespace: "releases", Name: "podinfo"}
+		e.upgraded(release, "6.5.0", base.Add(-time.Hour), base.Add(-time.Hour))
+
+		if r := e.do("PUT", auto("chart"), "jane", map[string]any{"automated": true}); r.status != http.StatusAccepted {
+			t.Fatalf("status = %d: %s", r.status, r.body)
+		}
+		first := e.remote.SHA()
+		e.syncChart()
+		e.fetched(first, sec(base, 1))
+		e.applied("apps", first, sec(base, 2))
+		if got := shape(e.trailOf("chart", sec(base, 3))); !strings.HasSuffix(got, "write…") {
+			t.Fatalf("steps = %s", got)
+		}
+
+		// image-automation-controller writes the tag into the values.
+		second := e.remote.Push("flux-retro: update images", map[string]string{
+			chartFile: strings.Replace(e.remote.File(chartFile), "tag: 6.5.0", "tag: 6.7.1", 1),
+		})
+		pushed := metav1.NewTime(sec(base, 5))
+		if err := e.c.Create(ctx, &autov1.ImageUpdateAutomation{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: flux.AutomationName(fluxtest.GitRepositoryKey)},
+			Status:     autov1.ImageUpdateAutomationStatus{LastPushCommit: second, LastPushTime: &pushed},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		e.trailOf("chart", sec(base, 5))
+		e.syncChart()
+		e.fetched(second, sec(base, 6))
+		e.applied("apps", second, sec(base, 7))
+
+		// Applied: the HelmRelease has the tag, and Helm has not begun. The
+		// Deployment is the old one, rolled out an hour ago. Neither part
+		// may end on that.
+		tr := e.trailOf("chart", sec(base, 8))
+		if got := shape(tr); !strings.HasSuffix(got, "apply rollout[rollout… rollout…]…") {
+			t.Fatalf("steps = %s", got)
+		}
+		parts := tr.Steps[len(tr.Steps)-1].Steps
+		if parts[0].Of != "HelmRelease releases/podinfo" || parts[1].Of != "Deployment default/chart" {
+			t.Fatalf("parts = %+v", parts)
+		}
+
+		// Helm begins, changes the Deployment, and waits for its pods.
+		e.upgraded(release, "6.5.0", sec(base, 8), time.Time{})
+		fluxtest.Run(t, e.c, types.NamespacedName{Namespace: "default", Name: "chart"}, "app", "ghcr.io/stefanprodan/podinfo:6.7.1")
+		if got := shape(e.trailOf("chart", sec(base, 9))); !strings.HasSuffix(got, "rollout[rollout… rollout…]…") {
+			t.Fatalf("a part ended before the release said it was done: %s", got)
+		}
+		e.rolled("chart", sec(base, 11))
+		e.upgraded(release, "6.5.0", sec(base, 8), sec(base, 12))
+		tr = e.trailOf("chart", sec(base, 14))
+		rollout := tr.Steps[len(tr.Steps)-1]
+		if got := shape(tr); !strings.HasSuffix(got, "rollout[rollout rollout]") || tr.Outcome != TrailLive {
+			t.Fatalf("steps = %s, outcome %q", got, tr.Outcome)
+		}
+		if !rollout.Steps[0].End.Equal(sec(base, 12)) || !rollout.Steps[1].End.Equal(sec(base, 11)) || !tr.End.Equal(sec(base, 12)) || took(rollout) != 5*time.Second {
+			t.Fatalf("release ended %v, Deployment %v, trail %v, rollout took %v", rollout.Steps[0].End, rollout.Steps[1].End, tr.End, took(rollout))
 		}
 	})
 }

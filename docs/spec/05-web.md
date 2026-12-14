@@ -281,7 +281,11 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   alone; for tracking, `scan` and `select`. The parts of `rollout` are the
   objects that take the version up: a chart's OCIRepository and each
   HelmRelease that installs it, or a Deployment and the HelmRelease that
-  renders it. A step's end is the time the object itself reports where
+  renders it. A HelmRelease's part ends when the release turns Ready
+  after the upgrade, not when Helm began it, and a Deployment's part is not
+  looked at before it runs what was asked for and the release that renders
+  it has upgraded: a Deployment that was rolled out before the change
+  still says so. A step's end is the time the object itself reports where
   that lies within the step, and the time flux-retro saw it otherwise. A
   step that was done before the change was made has the note `before`,
   and a `write` with nothing to write, because Git already has the version
