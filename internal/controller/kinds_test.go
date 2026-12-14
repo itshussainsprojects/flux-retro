@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -508,5 +509,75 @@ func TestSharedLineAcrossKinds(t *testing.T) {
 		if !strings.Contains(e.remote.File(releaseFile), `"default:db-app.statefulset:tag"`) {
 			t.Fatalf("remote file:\n%s", e.remote.File(releaseFile))
 		}
+	})
+}
+
+// Spec: CTL-18 CTL-19 CTL-21 — the automation is woken, and a refused
+// commit held back, for a StatefulSet as for a Deployment; a StatefulSet's
+// refusal is held under its own key, apart from a Deployment of its name.
+func TestWakeAndRefusalByKind(t *testing.T) {
+	const requested = "reconcile.fluxcd.io/requestedAt"
+
+	t.Run("CTL-18 CTL-21 a StatefulSet automated after it was tracked wakes the automation", func(t *testing.T) {
+		const first, store = "apps/first.yaml", "apps/store.yaml"
+		e := newEnv(t, map[string]string{
+			first: manifest("first", podinfoImage, automated),
+			store: kindManifest(flux.KindStatefulSet, "store", podinfoImage, tracked),
+		})
+		e.sync(first, store)
+		e.reconcile() // the Deployment's marker
+		e.sync(first, store)
+		e.reconcile()
+		if autos := e.automations(); len(autos) != 1 || autos[0].Annotations[requested] != "" {
+			t.Fatalf("automations = %+v", autos)
+		}
+		if _, ok := e.policies()["store-app.statefulset"]; !ok {
+			t.Fatalf("policies = %v", keys(e.policies()))
+		}
+
+		// The annotation, pushed by hand: the controller writes the marker.
+		e.push(map[string]string{store: kindManifest(flux.KindStatefulSet, "store", podinfoImage, automated)})
+		e.sync(first, store)
+		e.reconcile()
+		if !strings.Contains(e.remote.File(store), `"default:store-app.statefulset"`) {
+			t.Fatalf("no marker:\n%s", e.remote.File(store))
+		}
+		if at := e.automations()[0].Annotations[requested]; at == "" {
+			t.Fatal("the automation was not asked for a run for the StatefulSet's marker")
+		}
+	})
+
+	t.Run("CTL-19 CTL-21 a refusal is held for the StatefulSet, apart from a Deployment of its name", func(t *testing.T) {
+		const dFile, sFile = "apps/deployment.yaml", "apps/statefulset.yaml"
+		e := newEnv(t, map[string]string{
+			dFile: manifest("web", "ghcr.io/acme/web:1.0.0", automated),
+			sFile: kindManifest(flux.KindStatefulSet, "web", "ghcr.io/acme/store:2.0.0", automated),
+		})
+		e.sync(dFile, sFile)
+		e.remote.Protect("GH013: Repository rule violations found for refs/heads/main.", "- Changes must be made through a pull request.")
+		now := time.Now()
+		e.r.now = func() time.Time { return now }
+		res := e.reconcile()
+		if res.RequeueAfter != refusedRetry {
+			t.Fatalf("RequeueAfter = %v", res.RequeueAfter)
+		}
+		for _, id := range []string{"web", "StatefulSet/web"} {
+			if got := e.reasons(id); !reflect.DeepEqual(got, []string{ReasonPushRefused}) {
+				t.Errorf("%s: reasons = %v", id, got)
+			}
+			if _, ok := e.r.held[types.NamespacedName{Namespace: "default", Name: id}]; !ok {
+				t.Errorf("%s: no commit held; held = %v", id, e.r.held)
+			}
+		}
+		onKind := false
+		for _, ev := range e.events.events {
+			if ev.reason == ReasonPushRefused && reflect.TypeOf(ev.object) == reflect.TypeOf(&appsv1.StatefulSet{}) {
+				onKind = true
+			}
+		}
+		if !onKind {
+			t.Errorf("CTL-10 no refusal recorded on the StatefulSet: %+v", e.events.events)
+		}
+
 	})
 }
