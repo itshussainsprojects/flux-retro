@@ -1,10 +1,12 @@
 package ci
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -203,8 +205,22 @@ type step struct {
 	Env  map[string]string `json:"env"`
 }
 
+// needs is a job's "needs": one name, or a list of them.
+type needs []string
+
+func (n *needs) UnmarshalJSON(b []byte) error {
+	var one string
+	if err := json.Unmarshal(b, &one); err == nil {
+		*n = needs{one}
+		return nil
+	}
+	return json.Unmarshal(b, (*[]string)(n))
+}
+
 type job struct {
-	Needs       string            `json:"needs"`
+	Needs       needs             `json:"needs"`
+	If          string            `json:"if"`
+	Timeout     int               `json:"timeout-minutes"`
 	Permissions map[string]string `json:"permissions"`
 	Env         map[string]string `json:"env"`
 	Services    map[string]struct {
@@ -269,7 +285,7 @@ func TestWorkflowPublishes(t *testing.T) {
 		}
 	}
 	image := jobs["image"]
-	if image.Needs != "check" {
+	if !slices.Contains(image.Needs, "check") {
 		t.Errorf("image job needs %q: nothing may be published before the checks pass", image.Needs)
 	}
 	if image.Permissions["packages"] != "write" || image.Permissions["contents"] != "read" {
@@ -421,6 +437,86 @@ func TestWorkflowBuildsPullRequests(t *testing.T) {
 	}
 }
 
+// Spec: DEP-8 — a tag publishes only after the end-to-end run passes; a pull
+// request and main do not run it and publish as before; a run started by
+// hand publishes nothing.
+func TestWorkflowRunsEndToEndBeforeARelease(t *testing.T) {
+	const (
+		release = "startsWith(github.ref, 'refs/tags/')"
+		byHand  = "github.event_name == 'workflow_dispatch'"
+	)
+	text, jobs := workflow(t)
+	if !strings.Contains(text, "\n  workflow_dispatch:\n") {
+		t.Error("ci.yaml cannot be started by hand")
+	}
+	// Of the runs waiting in one group GitHub keeps only the newest. A run
+	// started by hand on main must not be the one that replaces a commit
+	// waiting to be published, so it waits in a group of its own.
+	if !strings.Contains(text, "\n  group: ci-${{ github.ref }}${{ "+byHand+" && '-by-hand' || '' }}\n") {
+		t.Error("a run started by hand shares the concurrency group of the pushes to its branch")
+	}
+
+	e2e, ok := jobs["e2e"]
+	if !ok {
+		t.Fatal("ci.yaml has no e2e job")
+	}
+	if e2e.If != release+" || "+byHand {
+		t.Errorf("e2e runs if %q: for a tag and by hand, and not for every pull request", e2e.If)
+	}
+	// The run takes about 15 minutes and its longest wait is 7; GitHub's
+	// own limit is 360.
+	if e2e.Timeout < 30 || e2e.Timeout > 90 {
+		t.Errorf("e2e timeout-minutes = %d", e2e.Timeout)
+	}
+	if len(e2e.Permissions) != 0 || len(e2e.Needs) != 0 {
+		t.Errorf("e2e permissions %v, needs %v: it needs neither", e2e.Permissions, e2e.Needs)
+	}
+	run := e2e.Steps[e2e.find(t, "runs hack/e2e/run.sh", func(s step) bool { return s.Run == "hack/e2e/run.sh" })]
+	if run.If != "" || len(run.Env) != 0 {
+		t.Errorf("the run is conditional or configured: if %q, env %v", run.If, run.Env)
+	}
+	// The runner has no flux CLI. Pinned, action and CLI alike.
+	flux := e2e.Steps[e2e.find(t, "installs the flux CLI", uses("fluxcd/flux2/action"))]
+	version := regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+	if at := strings.TrimPrefix(flux.Uses, "fluxcd/flux2/action@v"); !version.MatchString(at) || flux.With["version"] != at {
+		t.Errorf("flux: action %q installs version %q; want one pinned version for both", flux.Uses, flux.With["version"])
+	}
+	e2e.find(t, "prints the versions of its tools", func(s step) bool {
+		for _, tool := range []string{"docker version", "kind version", "kubectl version", "helm version", "flux --version", "jq --version"} {
+			if !strings.Contains(s.Run, tool) {
+				return false
+			}
+		}
+		return true
+	})
+	// It pushes nothing and uploads nothing: the temporary directory holds
+	// the Git server's password.
+	for _, s := range e2e.Steps {
+		for _, a := range []string{"docker/login-action", "docker/build-push-action", "actions/upload-artifact"} {
+			if uses(a)(s) {
+				t.Errorf("the e2e job uses %s", s.Uses)
+			}
+		}
+	}
+
+	// The image waits for it. e2e is skipped for a pull request and on main,
+	// and only there may the image be built without it.
+	image := jobs["image"]
+	if !slices.Equal(image.Needs, needs{"check", "e2e"}) {
+		t.Errorf("image job needs %q", image.Needs)
+	}
+	const when = "${{ !cancelled() && github.event_name != 'workflow_dispatch' && needs.check.result == 'success' && " +
+		"(needs.e2e.result == 'success' || (needs.e2e.result == 'skipped' && !" + release + ")) }}"
+	if image.If != when {
+		t.Errorf("image runs if\n  %s\nwant\n  %s", image.If, when)
+	}
+	// The chart waits for the image, as before; said in full, because a job
+	// skipped further up would otherwise skip it.
+	if chart := jobs["chart"]; chart.If != "${{ !cancelled() && needs.image.result == 'success' }}" {
+		t.Errorf("chart runs if %q", chart.If)
+	}
+}
+
 // Spec: DEP-8, DEP-11 — a script that refuses must stop the job. Inside
 // echo "$(...)" its failure would be lost, and the job would go on.
 func TestWorkflowStopsWhenAScriptRefuses(t *testing.T) {
@@ -441,8 +537,8 @@ func TestWorkflowStopsWhenAScriptRefuses(t *testing.T) {
 			}
 		}
 	}
-	if found != 2 {
-		t.Errorf("%d steps run a script from hack/ci, want 2", found)
+	if found != 3 {
+		t.Errorf("%d steps run a script from hack/ci, want 3", found)
 	}
 }
 
@@ -452,7 +548,7 @@ func TestWorkflowPublishesChart(t *testing.T) {
 	const release = "startsWith(github.ref, 'refs/tags/')"
 	_, jobs := workflow(t)
 	chart := jobs["chart"]
-	if chart.Needs != "image" {
+	if !slices.Equal(chart.Needs, needs{"image"}) {
 		t.Errorf("chart job needs %q: the chart must not be published before its image", chart.Needs)
 	}
 	if chart.Permissions["packages"] != "write" || chart.Permissions["contents"] != "read" {

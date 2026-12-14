@@ -38,7 +38,12 @@
   semantic version is refused. Published tags are never moved: there is no
   `latest`, and a release that is already published is not replaced. One
   workflow does all of it, so what is published is what was
-  tested.
+  tested. A tag publishes only after the end-to-end run
+  (`hack/e2e/run.sh`: real Flux in a kind cluster, flux-retro installed from
+  the chart) passes on that commit as well, so a release or a candidate is
+  never made from a commit that does not install. A pull request and a commit
+  on `main` do not run it. It can be started by hand on any branch, and a run
+  started by hand publishes nothing.
 - **DEP-9** A pull request runs the same checks and builds the same image for
   the same platforms, and pushes nothing: it does not log in to the registry,
   and its image is named `pr-<number>-<sha8>-<unix time>`, which the filter
