@@ -369,8 +369,9 @@ three views: Deploy, History and Setup.
   (WEB-12): the files and lines that will change. The commit button appears
   only for a plan that changes something.
 - **UI-10** A row can be selected when it has an update that can be released
-  by hand; no other row has a checkbox, and when no row can be selected the
-  selection column is absent. "Update all" offers every container with an
+  by hand, or when it can be tracked (UI-27); no other row has a checkbox,
+  and when no row can be selected the selection column is absent. "Update
+  all" offers every container with an
   available update that the user may change, among the workloads the search
   and filter show — or only the selected ones — and releases them together
   with WEB-13.
@@ -483,6 +484,40 @@ three views: Deploy, History and Setup.
   was not seen to finish says so, and which step it was waiting for. A
   length of time is written to the tenth of a second below ten seconds
   and in whole seconds above, and is measured against the server's clock.
+- **UI-27** "Track all…" stands beside "Update all…", and reads "Track
+  selected…" while rows are selected. A row that can be tracked can be
+  selected, like a row with an update (UI-10). It offers every row nobody
+  tracks that the user may change, among the rows the search and filter
+  show, or only the selected ones, and tracks them together with WEB-25. A
+  HelmRelease is one row and is tracked one way, the way its "Automate"
+  recommends (UI-22): by its chart where it takes one from an
+  OCIRepository, otherwise by the image tag in its values. A row that
+  follows a range (UI-19), and a HelmRelease whose chart follows a range
+  or of which a line is tracked already, are not offered: something
+  follows them. The dialog names every workload, says that tracking only
+  starts the scanning and that nothing is automated or released, and shows
+  the plan (UI-9), one commit for each repository and branch, before
+  anything is committed. Rows nobody tracks that cannot be tracked from
+  here are left out: no writable source, read-only for the user, a
+  repository that cannot be pushed to (UI-28), a change on its way,
+  invalid annotations, a lock, and a HelmRelease with neither a chart nor
+  a tag in Git to follow. The dialog says how many are left out, counted
+  by reason, and names each with its reason. What the Git layers
+  leave out is in the plan's notes (WEB-25). One request takes 200
+  workloads; where more can be tracked the dialog says how many are left
+  for the next. There is no "Automate all": automating is decided one
+  workload at a time.
+- **UI-28** A row whose repository cannot be pushed to (WEB-26: no
+  credentials, a secret that cannot be read, a read-only key) offers
+  nothing that would fail at the commit. "Automate", "Update", "Set tag…"
+  and every control of its detail are disabled, and the reason is the
+  verdict: which GitRepository is pushed with, what is wrong with its
+  credentials, and that Setup says how to put it right. The row says so
+  once under its name, with a link to Setup, and so does its detail. It
+  has no checkbox. "Update all" and "Track all" leave such rows out, and
+  their dialogs count them among what is left out (UI-27); "Update all"
+  says the same of an update it leaves out for any other reason. A
+  verdict of `error`, and a row without a verdict, disable nothing.
 - **UI-13** When there is no sign-in the page says so next to the user's name
   on every view, `LAN mode` (AUTH-10) or `auth disabled` (AUTH-9), with what
   that means, and offers no sign-out.

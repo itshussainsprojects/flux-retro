@@ -254,6 +254,14 @@ function renderDeploy(sv) {
   $("release-all").textContent = release.label;
   $("release-all").disabled = !release.enabled;
   $("release-all").title = release.enabled ? "" : "No updates can be released by hand right now";
+  const track = L.trackLabel(shown, state.selected);
+  $("track-all").textContent = track.label;
+  $("track-all").disabled = !track.enabled;
+  $("track-all").title = track.enabled
+    ? "Have Flux scan for new versions of these. Nothing is automated or released."
+    : state.selected.size
+      ? "None of the selected rows can be tracked"
+      : "No row is left that can be tracked from here";
 
   const list = $("list");
   if (!state.workloads.length) {
@@ -281,15 +289,15 @@ function setKind(kind) {
 }
 
 function deployTable(shown) {
-  const pickable = L.flatten(shown).filter(L.canPick).map(L.workloadKey);
+  const pickable = [...new Set(shown.flatMap(L.rowPicks))];
   // With nothing to select there is no column: a gutter of dead checkboxes
   // only raises the question of what they are for (UI-10).
   const picking = pickable.length > 0;
   const allPicked = pickable.length > 0 && pickable.every((k) => state.selected.has(k));
   const pickAll = h("input", {
     type: "checkbox",
-    "aria-label": "Select every workload with an update",
-    title: "Select every workload with an update",
+    "aria-label": "Select every row that can be updated or tracked",
+    title: "Select every row that can be updated or tracked",
     onchange: (e) => {
       for (const k of pickable) e.target.checked ? state.selected.add(k) : state.selected.delete(k);
       render();
@@ -334,6 +342,9 @@ function deployTable(shown) {
 function subLine(w) {
   const change = L.changeLabel(w, serverNow());
   if (change) return h("div", { class: "sub pending" }, change);
+  // The key cannot push: said once here, with the way to Setup (UI-28).
+  const push = L.pushBlock(w);
+  if (push) return h("div", { class: "sub problem", title: push.text }, push.label, " · ", h("a", { href: L.routeTo("setup") }, "Setup"));
   const notes = L.notices(w);
   const worst = notes.find((n) => n.level === "error") || notes[0];
   if (worst) return h("div", { class: "sub" + (worst.level === "error" ? " problem" : ""), title: worst.text }, worst.text);
@@ -355,14 +366,15 @@ function tableRows(r, picking) {
   const lines = L.rowLines(r);
   const span = lines.length || 1;
   // A checkbox only where it does something: a row with nothing to update
-  // by hand has an empty cell.
-  const picks = parts.filter(L.canPick).map(L.workloadKey);
+  // by hand and nothing to track has an empty cell (UI-10, UI-27).
+  const picks = L.rowPicks(r);
   let pick = "";
   if (picks.length > 0) {
+    const offer = L.trackOffer(r);
     pick = h("input", {
       type: "checkbox",
       "aria-label": `Select ${id.text}`,
-      title: "Include in “Update selected”",
+      title: offer && !offer.left ? "Include in “Track selected”" : "Include in “Update selected”",
       onchange: (e) => {
         for (const k of picks) e.target.checked ? state.selected.add(k) : state.selected.delete(k);
         render();
@@ -533,7 +545,7 @@ function renderDrawer() {
     h("div", { class: "actions" }, action(d.actions.automate, "auto"), action(d.actions.lock, "lock"), action(d.actions.policy), action(d.actions.track)),
     changeBox(w),
     d.lock && h("div", { class: "note-box lock" }, icon("lock"), d.lock),
-    src && d.block && !w.pending && h("div", { class: "note-box" }, d.block),
+    src && d.block && !w.pending && h("div", { class: "note-box" }, h("span", {}, d.block, setupLink(w))),
     d.usedBy.length > 0 && h("p", { class: "source" }, `Installed by HelmRelease ${d.usedBy.join(", ")}`),
     noticeList(w),
     fluxNoteList(w),
@@ -610,6 +622,7 @@ function releaseDrawer(drawer, r, close) {
       !quiet && src && h("div", { class: "actions" }, button(v.actions.lock, w, "lock"), button(v.actions.policy, w), button(v.actions.track, w)),
       changeBox(w),
       v.lock && h("div", { class: "note-box lock" }, icon("lock"), v.lock),
+      src && L.pushBlock(w) && h("div", { class: "note-box" }, h("span", {}, v.block, setupLink(w))),
       noticeList(w),
       trailBox(w),
       ...v.containers.map((c) => containerCard(w, c)),
@@ -626,6 +639,12 @@ function releaseDrawer(drawer, r, close) {
     drawerHistory(d.history),
   );
   drawer.scrollTop = scroll;
+}
+
+// setupLink is the way to Setup from a workload whose repository cannot be
+// pushed to (UI-28). Nothing for any other workload.
+function setupLink(w) {
+  return L.pushBlock(w) ? [" ", h("a", { href: L.routeTo("setup") }, "Open Setup")] : "";
 }
 
 // serverNow is the server's time when it last answered: the times of a
@@ -1348,18 +1367,55 @@ function askTag(w, c) {
 // one commit per repository (UI-10).
 function askReleaseAll() {
   // What is hidden by the search or the filter is left alone.
-  const items = L.releaseCandidates(L.filterWorkloads(state.workloads, state.filter), state.selected);
+  const shown = L.filterWorkloads(state.workloads, state.filter);
+  const items = L.releaseCandidates(shown, state.selected);
   if (!items.length) return;
+  const spec = L.releaseConfirmation(items, state.me, L.releaseLeftOut(shown, state.selected));
   ask({
-    ...L.releaseConfirmation(items, state.me),
-    extra: () =>
+    ...spec,
+    extra: () => [
       h(
         "ul",
         { class: "updates" },
         ...items.map(({ w, c, tag }) => h("li", {}, h("span", {}, L.workloadId(w).text), tagChange(c, tag))),
       ),
+      leftOutBox(spec.leftOut),
+    ],
     request: () => L.releaseRequest(items),
   });
+}
+
+// askTrackAll tracks every row nobody tracks, or the selected ones, in one
+// commit per repository (UI-27). It only starts the scanning.
+function askTrackAll() {
+  // What is hidden by the search or the filter is left alone.
+  const found = L.trackCandidates(L.filterWorkloads(state.rows, state.filter), state.selected);
+  if (!found.items.length) return;
+  const spec = L.trackConfirmation(found, state.me);
+  ask({
+    ...spec,
+    extra: () => [
+      h(
+        "ul",
+        { class: "updates" },
+        ...found.items.map(({ row, way }) => h("li", {}, h("span", {}, L.workloadId(row).text), way && h("span", { class: "muted" }, way))),
+      ),
+      leftOutBox(spec.leftOut),
+    ],
+    request: () => L.trackRequest(found.items),
+  });
+}
+
+// leftOutBox says what a bulk action leaves out (UI-27, UI-28): how many,
+// counted by reason, and behind that each one with its reason.
+function leftOutBox(left) {
+  if (!left) return "";
+  return h(
+    "details",
+    { class: "left-out" },
+    h("summary", {}, `${left.title}: `, left.reasons.map((r) => `${r.count} ${r.label}`).join(", ")),
+    h("ul", {}, ...left.each.map((e) => h("li", {}, h("span", { class: "mono" }, e.id), " ", e.text))),
+  );
 }
 
 // ---- wiring ----
@@ -1379,6 +1435,7 @@ $("filter").addEventListener("input", (e) => {
 $("kind").append(...L.KINDS.map(([kind, label]) => h("option", { value: kind }, kind === "all" ? "All workloads" : label)));
 $("kind").addEventListener("change", (e) => setKind(e.target.value));
 $("release-all").addEventListener("click", askReleaseAll);
+$("track-all").addEventListener("click", askTrackAll);
 
 addEventListener("hashchange", () => {
   const had = wantsHistory();
