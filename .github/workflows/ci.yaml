@@ -4,8 +4,10 @@
 #   a pull request    ->  checks; builds the image and starts it; packages the
 #                         chart and installs it from a registry; pushes nothing
 #   a commit on main  ->  the same, then pushes  ghcr.io/<owner>/<repo>:main-<sha8>-<unix time>
-#   a tag vX.Y.Z      ->  the same, then pushes  ghcr.io/<owner>/<repo>:X.Y.Z
+#   a tag vX.Y.Z      ->  the same, and the end-to-end run (hack/e2e/run.sh);
+#                         then pushes            ghcr.io/<owner>/<repo>:X.Y.Z
 #                         and the chart          ghcr.io/<owner>/<repo>/chart:X.Y.Z
+#   started by hand   ->  the checks and the end-to-end run; pushes nothing
 #
 # Tags are never moved: there is no "latest" and no "canary". Flux picks the
 # newest build of main by the timestamp in its tag; see hack/ci/image-tag.sh.
@@ -15,6 +17,7 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,9 +25,11 @@ permissions:
 # A newer push to a pull request cancels the run before it. Runs on main are
 # never cancelled once started and go one at a time, in the order of the
 # pushes, so the newest commit always gets the highest timestamp. If several
-# are waiting, only the newest of them runs.
+# are waiting, only the newest of them runs. A run started by hand waits in a
+# line of its own, so that it never takes the place of a commit on main that
+# is waiting to be published.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && '-by-hand' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -79,8 +84,62 @@ jobs:
             ${{ steps.go-paths.outputs.build }}
           key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
+  # The whole story against real Flux in a kind cluster: what a release must
+  # pass before anything of it is published (DEP-8). About a quarter of an
+  # hour, and it pulls from ghcr.io and Docker Hub, so it runs for a tag and
+  # when started by hand, not for every pull request.
+  #
+  # The script builds its own image and loads it into the cluster; nothing is
+  # pushed. What it prints is the job's log, diagnostics included. Nothing is
+  # uploaded: the Git server's password is in the script's temporary
+  # directory.
+  e2e:
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # The run takes about 15 minutes; its longest single wait is 7.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      # A tag that the image job will refuse is refused here first, in
+      # seconds; it prints the version when the tag is good.
+      - name: Refuse a tag that is not a release
+        if: startsWith(github.ref, 'refs/tags/')
+        run: hack/ci/image-tag.sh
+
+      # The runner has docker, kind, kubectl, helm and jq; it has no flux.
+      # The script installs the controllers of the CLI's own version.
+      - uses: fluxcd/flux2/action@v2.10.0
+        with:
+          version: 2.10.0
+
+      - name: Say which tools run it
+        run: |
+          missing=0
+          for tool in bash docker kind kubectl helm flux git curl jq; do
+            command -v "$tool" >/dev/null || { echo "::error::$tool is not on this runner"; missing=1; }
+          done
+          [ "$missing" = 0 ]
+          bash --version | head -n 1
+          docker version
+          kind version
+          kubectl version --client
+          helm version --short
+          flux --version
+          git --version
+          curl --version | head -n 1
+          jq --version
+
+      - name: Run it
+        run: hack/e2e/run.sh
+
+  # Waits for the checks and, on a tag, for the end-to-end run. That job is
+  # skipped for a pull request and on main, and a job that needs a skipped
+  # one is skipped too unless it says otherwise; so this says, in full, when
+  # it runs. A run started by hand publishes nothing.
   image:
-    needs: check
+    needs: [check, e2e]
+    if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' && needs.check.result == 'success' && (needs.e2e.result == 'success' || (needs.e2e.result == 'skipped' && !startsWith(github.ref, 'refs/tags/'))) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -205,9 +264,11 @@ jobs:
           fi
 
   # After the image, so that a published chart never names an image that is
-  # not there (DEP-11).
+  # not there (DEP-11). The condition is spelled out because a job skipped
+  # further up (e2e, on a pull request or on main) would skip this one.
   chart:
     needs: image
+    if: ${{ !cancelled() && needs.image.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
