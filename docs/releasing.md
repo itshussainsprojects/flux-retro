@@ -24,9 +24,16 @@ Flux, runs Gitea in the cluster as the Git server, builds the image from the
 commit, installs flux-retro from the chart, and walks the whole story through
 the API: the setup guide, automate, the update that Flux's automation pushes,
 a tag picked by hand, lock, release, untrack, an annotation pushed to Git,
-and a HelmRelease whose image tag is automated and which is then moved to its
-chart. It proves that the commit installs and works against real Flux, which
-the checks cannot. It builds its own image and pushes nothing.
+a HelmRelease whose image tag is automated and which is then moved to its
+chart, and a StatefulSet, a DaemonSet and a CronJob tracked together in one
+commit and automated. Each of the three is followed until its change is live
+by its kind's own rule; the CronJob's ends once it holds the version, and no
+run is waited for. It proves that the commit installs and works against real
+Flux, which the checks cannot. It builds its own image and pushes nothing.
+
+Sign-in has an end-to-end run of its own, `make e2e-oidc`
+([oidc.sh](../hack/e2e/oidc.sh)). CI does not run it. Run it by hand before
+a release that changes sign-in.
 
 It takes about a quarter of an hour, and pulls images from ghcr.io and Docker
 Hub, so it does not run for a pull request or on `main`. The job is stopped
