@@ -103,6 +103,32 @@ func TestPolicyNamesByKind(t *testing.T) {
 		}
 	})
 
+	t.Run("FLX-22 a policy's name says its kind, cut or not", func(t *testing.T) {
+		long := strings.Repeat("a", 240)
+		for _, kind := range flux.PodKinds {
+			want := kind
+			if kind == "Deployment" {
+				want = "" // its names end in no word
+			}
+			for _, w := range []*flux.Workload{workload(kind, "web"), workload(kind, long)} {
+				for _, name := range []string{w.PolicyName("app"), w.NewestPolicyName("app")} {
+					if got := flux.PolicyKind(name); got != want {
+						t.Errorf("%s: the kind of %q = %q, want %q", kind, name, got, want)
+					}
+				}
+			}
+		}
+		for _, name := range []string{
+			flux.PolicyNameFor(flux.KindChart, "web", flux.LineChart),
+			flux.PolicyNameFor(flux.KindInstance, "flux", flux.LineFlux),
+			"statefulset", "web-statefulset", "web.statefulset.app",
+		} {
+			if got := flux.PolicyKind(name); got != "" {
+				t.Errorf("the kind of %q = %q, want none", name, got)
+			}
+		}
+	})
+
 	t.Run("FLX-22 FLX-7 the policy is owned by the object of its kind", func(t *testing.T) {
 		for kind, api := range map[string]string{"Deployment": "apps/v1", "StatefulSet": "apps/v1", "DaemonSet": "apps/v1", "CronJob": "batch/v1"} {
 			w := workload(kind, "web")

@@ -176,6 +176,20 @@ func NewestPolicyNameFor(kind, name, line string) string {
 	return clip(base+suffix, suffix)
 }
 
+// PolicyKind is the kind of pod workload a policy of this name is for, where
+// the name says it: a StatefulSet's, DaemonSet's or CronJob's ends in the
+// kind's word, before ".newest" if it has that (FLX-22). It is "" for any
+// other name, a Deployment's among them.
+func PolicyKind(policy string) string {
+	policy = strings.TrimSuffix(policy, newestSuffix)
+	for _, k := range podKinds {
+		if k.Kind != KindDeployment && strings.HasSuffix(policy, "."+k.Word) {
+			return k.Kind
+		}
+	}
+	return ""
+}
+
 // PolicyName is the ImagePolicy for one line of the workload (FLX-5,
 // FLX-18, FLX-22).
 func (w *Workload) PolicyName(line string) string {

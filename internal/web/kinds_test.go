@@ -319,6 +319,30 @@ func TestWritesNameTheKind(t *testing.T) {
 					t.Errorf("pat sees a commit naming %+v", w)
 				}
 			}
+			// The automation's commit names the StatefulSet by its policy
+			// alone, and the policy's name says the kind (FLX-22).
+			for _, c := range entry.Changes {
+				if strings.HasSuffix(c.Setter, ".statefulset") {
+					t.Errorf("pat sees a commit of the StatefulSet's policy: %+v", c)
+				}
+			}
+		}
+		// A policy whose workload is gone still says its kind: who may see
+		// StatefulSets sees the commit, with no name for the workload.
+		e.remote.Push(flux.AutomationSubject+"\n\n- default:gone-app.statefulset: ghcr.io/acme/db:1.0.0 -> ghcr.io/acme/db:1.0.1\n",
+			map[string]string{"apps/note.txt": "nothing\n"})
+		e.now = e.now.Add(logTTL + time.Second)
+		gone := WorkloadRef{Kind: flux.KindStatefulSet, Namespace: "default"}
+		for user, sees := range map[string]bool{"jane": true, "pat": false} {
+			var h struct{ Entries []HistoryEntry }
+			decodeInto(t, e.do("GET", "/api/v1/history", user, nil), &h)
+			found := false
+			for _, entry := range h.Entries {
+				found = found || (len(entry.Workloads) == 1 && entry.Workloads[0] == gone)
+			}
+			if found != sees {
+				t.Errorf("%s sees the commit of a StatefulSet that is gone: %v, want %v", user, found, sees)
+			}
 		}
 	})
 }

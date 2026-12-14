@@ -69,8 +69,10 @@ model of its own.
   namespace, and changed by whoever may `patch` that object. Permission on
   a Deployment of the same name counts for nothing: who may list
   Deployments only sees no row of another kind, a write to one is `404`
-  for them, and the history (WEB-14) leaves out a commit that names one.
-  AUTHZ-5 holds for each of them.
+  for them, and the history (WEB-14) leaves out a commit that names one:
+  in a line of its message, or by the name of its policy (FLX-22), which
+  says the kind also when the workload is gone or not seen. AUTHZ-5 holds
+  for each of them.
 - **AUTHZ-3** Decisions are cached per user for at most 30 seconds.
 - **AUTHZ-4** A failed review (API error) denies.
 

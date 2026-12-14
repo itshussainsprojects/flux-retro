@@ -173,6 +173,11 @@ func parseCommit(c gitops.LogEntry, owner map[string]policyOwner) (HistoryEntry,
 			ch := HistoryChange{Namespace: m[1], Setter: m[1] + ":" + m[2], Old: tagOf(m[3]), New: tagOf(m[4])}
 			if o, ok := owner[ch.Setter]; ok {
 				ch.Kind, ch.Name, ch.Container = refTo(o.kind, "", "").Kind, o.name, o.line
+			} else {
+				// A workload that is gone, or one the user may not see: the
+				// policy's name still says its kind, which is what decides
+				// who sees the commit (AUTHZ-7).
+				ch.Kind = flux.PolicyKind(m[2])
 			}
 			add(ch.Kind, ch.Namespace, ch.Name)
 			e.Changes = append(e.Changes, ch)
