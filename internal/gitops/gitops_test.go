@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
 
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 	"golang.org/x/crypto/ssh"
@@ -445,6 +446,44 @@ func TestReposChange(t *testing.T) {
 		})
 		if err != nil || !res.Changed || r.File("a.txt") != "two\n" {
 			t.Fatalf("res = %+v, err = %v", res, err)
+		}
+	})
+
+	t.Run("GIT-19 control characters are taken out of the host's words", func(t *testing.T) {
+		main := RepoRef{URL: "https://example.com/acme/fleet", Branch: "main"}
+		// What GitHub answers for a ruleset, as go-git hands it over: a NUL
+		// in front of "error:".
+		said := "\x00error: GH013: Repository rule violations found for refs/heads/main.\n" +
+			"Review all repository rules at https://example.com/acme/fleet/rules?ref=refs%2Fheads%2Fmain\n" +
+			"\n" +
+			"- Changes must be made through a pull request.\n" +
+			"\x00\n"
+		got := refusal(main, errors.New("command error on refs/heads/main: push declined due to repository rule violations"), said)
+		if got == nil {
+			t.Fatal("not read as a refusal")
+		}
+		want := "push declined due to repository rule violations (" +
+			"error: GH013: Repository rule violations found for refs/heads/main.; " +
+			"Review all repository rules at https://example.com/acme/fleet/rules?ref=refs%2Fheads%2Fmain; " +
+			"- Changes must be made through a pull request.)"
+		if got.Reason != want {
+			t.Errorf("reason = %q\n   want   %q", got.Reason, want)
+		}
+		for _, text := range []string{got.Reason, got.Error()} {
+			if i := strings.IndexFunc(text, unicode.IsControl); i >= 0 {
+				t.Errorf("control character %q left in %q", text[i], text)
+			}
+		}
+		// Only control characters go: a tab parts words, so it becomes a space.
+		for in, want := range map[string]string{
+			"plain words: kept, as they are.": "plain words: kept, as they are.",
+			"a\x00b\x1b[31mc\x7f\r":           "ab[31mc",
+			"one\ttwo":                        "one two",
+			"naïve — ünïcode":                 "naïve — ünïcode",
+		} {
+			if got := printable(in); got != want {
+				t.Errorf("printable(%q) = %q, want %q", in, got, want)
+			}
 		}
 	})
 

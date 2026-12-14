@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	git "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
@@ -241,10 +242,10 @@ func refusal(ref RepoRef, err error, said string) *RefusedError {
 	if !hit {
 		return nil
 	}
-	reason := status
+	reason := printable(status)
 	var lines []string
 	for _, line := range strings.Split(said, "\n") {
-		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "error:"))
+		line = printable(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "error:")))
 		if line != "" && len(lines) < 6 {
 			lines = append(lines, line)
 		}
@@ -253,6 +254,22 @@ func refusal(ref RepoRef, err error, said string) *RefusedError {
 		reason += " (" + strings.Join(lines, "; ") + ")"
 	}
 	return &RefusedError{Repo: ref, Reason: reason}
+}
+
+// printable takes the control characters out of what a Git host said, such
+// as the NUL that GitHub puts in front of "error:" (GIT-19). A tab becomes a
+// space, so that the words it parted stay apart. Nothing else is changed.
+func printable(s string) string {
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\t':
+			return ' '
+		case unicode.IsControl(r):
+			return -1
+		}
+		return r
+	}, s)
+	return strings.TrimSpace(s)
 }
 
 // heard keeps the first part of what a Git host prints during a push.
