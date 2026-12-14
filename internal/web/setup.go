@@ -295,6 +295,15 @@ func (s *Server) setup(r *http.Request, u auth.User) (int, any, *apiError) {
 		s.stepGit(ctx, apis, list),
 		s.stepWorkload(apis, list),
 	}
+	if len(list) == 0 && s.authMode() == "oidc" {
+		// UI-33: an empty page may be a binding that names a group another
+		// way than the issuer writes it. Say whom Kubernetes was asked about.
+		for i := range out.Steps {
+			if st := &out.Steps[i]; st.ID == "git-write" && st.State != StepDone && len(st.Sources) == 0 {
+				st.Fixes = append(st.Fixes, askedAbout(u))
+			}
+		}
+	}
 	blocked := false
 	out.Ready = true
 	for i := range out.Steps {
@@ -661,6 +670,37 @@ func ruleFix(src flux.Source) Fix {
 		fix.Outro = fmt.Sprintf("On GitLab: https://gitlab.com/%s/-/settings/repository → Protected branches → who is allowed to push.", path)
 	}
 	return fix
+}
+
+// askedAbout names the user and groups that each SubjectAccessReview is for,
+// and gives the command that asks Kubernetes the same question (UI-33).
+func askedAbout(u auth.User) Fix {
+	groups := "in no group"
+	if len(u.Groups) > 0 {
+		groups = "in the groups " + strings.Join(u.Groups, ", ")
+	}
+	cmd := "kubectl auth can-i list deployments.apps --namespace=<namespace> --as=" + shellWord(u.Username)
+	for _, g := range u.Groups {
+		cmd += " --as-group=" + shellWord(g)
+	}
+	return Fix{
+		Label: "Who Kubernetes was asked about",
+		Intro: fmt.Sprintf("You are signed in as %s, %s, as your identity provider sent them. A namespace is shown to you when that user or one of those groups may list Deployments in it, and none may. A RoleBinding has to name a group exactly as it is written here: a provider may write a group's name otherwise than it shows it to people, with underscores for hyphens, say. To ask Kubernetes the same question, with a namespace you expected to see:", u.Username, groups),
+		Kind:  "command",
+		Text:  cmd,
+		Outro: "\"no\" means that no binding names this user or one of these groups. Add one, or change the one that names the group another way; the page follows within 30 seconds.",
+	}
+}
+
+// shellWord quotes s for a POSIX shell when it is not a plain word.
+func shellWord(s string) string {
+	plain := s != "" && strings.IndexFunc(s, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("@%+=:,./_-", r))
+	}) < 0
+	if plain {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // nothingToPush explains why no repository can be checked: there is no

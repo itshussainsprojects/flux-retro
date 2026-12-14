@@ -590,13 +590,21 @@ func TestSetup(t *testing.T) {
 		e.now = e.now.Add(pushFailTTL + time.Second)
 	})
 
-	t.Run("WEB-15 AUTHZ-1 nothing tracked, or nothing visible", func(t *testing.T) {
+	t.Run("WEB-15 AUTHZ-1 UI-33 nothing tracked, or nothing visible", func(t *testing.T) {
 		s, steps := get("nobody")
 		if s.Next != "git-write" || len(steps["git-write"].Sources) != 0 || !strings.Contains(steps["git-write"].Detail, "nothing to check") {
 			t.Fatalf("setup = %s: %+v", states(s), steps["git-write"])
 		}
-		if fixes := steps["git-write"].Fixes; len(fixes) != 1 || !strings.Contains(fixes[0].Intro, "plain manifests") {
-			t.Errorf("fixes = %+v", fixes)
+		fixes := steps["git-write"].Fixes
+		if len(fixes) != 2 || !strings.Contains(fixes[0].Intro, "plain manifests") {
+			t.Fatalf("fixes = %+v", fixes)
+		}
+		// UI-33: nothing is visible, so the step says whom Kubernetes was asked
+		// about, and how to ask it the same.
+		who := fixes[1]
+		if who.Label != "Who Kubernetes was asked about" || !strings.Contains(who.Intro, "nobody@example.com, in no group") ||
+			who.Kind != "command" || who.Text != "kubectl auth can-i list deployments.apps --namespace=<namespace> --as=nobody@example.com" {
+			t.Errorf("who = %+v", who)
 		}
 	})
 
