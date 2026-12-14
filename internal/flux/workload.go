@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kingdonb/flux-retro/internal/gitops"
+	"github.com/kingdonb/flux-retro/internal/imageref"
 	"github.com/kingdonb/flux-retro/internal/locate"
 )
 
@@ -266,6 +267,91 @@ func ForInstance(u *unstructured.Unstructured) *Workload {
 func InstanceRunning(u *unstructured.Unstructured) string {
 	applied, _, _ := unstructured.NestedString(u.Object, "status", "lastAppliedRevision")
 	return revisionVersion(applied)
+}
+
+// Release names the HelmRelease whose chart rendered the workload, by the
+// labels helm-controller puts on what it renders (DSC-2). It is empty for
+// anything that is not such a Deployment.
+func (w *Workload) Release() types.NamespacedName {
+	if w.Kind != KindDeployment {
+		return types.NamespacedName{}
+	}
+	labels := w.Object.GetLabels()
+	key := types.NamespacedName{Namespace: labels[HelmNamespaceLabel], Name: labels[HelmNameLabel]}
+	if key.Name == "" || key.Namespace == "" {
+		return types.NamespacedName{}
+	}
+	return key
+}
+
+// Holder is the line that holds a place in a HelmRelease's values: a
+// container of a Deployment, whose ImagePolicy the marker there names
+// (DSC-17).
+type Holder struct {
+	Deployment string
+	Container  string
+}
+
+func (h Holder) String() string { return h.Deployment + "/" + h.Container }
+
+// PolicyName is the holder's ImagePolicy (FLX-5).
+func (h Holder) PolicyName() string {
+	return PolicyNameFor(KindDeployment, h.Deployment, h.Container)
+}
+
+// NewestPolicyName is the holder's policy that looks past its own (FLX-17).
+func (h Holder) NewestPolicyName() string {
+	return clip(policyBase(KindDeployment, h.Deployment, h.Container)+newestSuffix, newestSuffix)
+}
+
+// SharedLines says which lines share their place in a HelmRelease's values
+// with a line that comes before them (DSC-17). A HelmRelease's values are
+// searched by image, so containers that one release renders into one
+// namespace and that run the same image at the same tag lead to one place.
+// The first holds it, with Deployments taken by name and the lines of one in
+// the order given; the others share it. lines gives, for a workload, the
+// lines that get a policy. The result holds, for each workload that shares,
+// its sharing lines and the holder of each.
+func SharedLines(workloads []*Workload, lines func(*Workload) []string) map[*Workload]map[string]Holder {
+	type place struct {
+		namespace string
+		release   types.NamespacedName
+		image     imageref.Ref
+	}
+	var rendered []*Workload
+	for _, w := range workloads {
+		// Nothing is generated for a Deployment that is being deleted.
+		if w.Release().Name != "" && w.Object.GetDeletionTimestamp() == nil {
+			rendered = append(rendered, w)
+		}
+	}
+	sort.SliceStable(rendered, func(i, j int) bool {
+		if rendered[i].Namespace() != rendered[j].Namespace() {
+			return rendered[i].Namespace() < rendered[j].Namespace()
+		}
+		return rendered[i].Name() < rendered[j].Name()
+	})
+	held := map[place]Holder{}
+	out := map[*Workload]map[string]Holder{}
+	for _, w := range rendered {
+		for _, line := range lines(w) {
+			ref := imageref.Parse(w.Images[line])
+			if ref.Name == "" {
+				continue
+			}
+			at := place{namespace: w.Namespace(), release: w.Release(), image: imageref.Ref{Name: ref.Name, Tag: ref.Tag}}
+			holder, taken := held[at]
+			if !taken {
+				held[at] = Holder{Deployment: w.Name(), Container: line}
+				continue
+			}
+			if out[w] == nil {
+				out[w] = map[string]Holder{}
+			}
+			out[w][line] = holder
+		}
+	}
+	return out
 }
 
 // Intent returns the annotations that say what is wanted for the workload

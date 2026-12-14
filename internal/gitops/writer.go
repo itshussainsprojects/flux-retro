@@ -335,6 +335,15 @@ func (w *Writer) plan(tree *Tree, t Target, e Edit) []Problem {
 			})
 			continue
 		}
+		if site.Over != "" {
+			// DSC-18: the line stands over another one, which would then decide.
+			problems = append(problems, Problem{
+				Container: c, Reason: locate.ReasonUnsupportedPatch,
+				Message: fmt.Sprintf("%s sets the tag of %s over the one in %s; taking its line out would leave that one in force, not the chart's. Take both out by hand",
+					site.File, site.Image, site.Over),
+			})
+			continue
+		}
 		mapping := site.Path[:len(site.Path)-1]
 		edit(c, site.File, func(b []byte) ([]byte, error) {
 			return yamledit.RemoveMapEntry(b, site.Doc, mapping, "tag")

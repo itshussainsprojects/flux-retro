@@ -346,13 +346,17 @@ function deployTable(shown) {
 // subLine is the one line of context under a workload's name: a change on
 // its way, a problem, or why it cannot be changed.
 function subLine(w) {
+  // A release that has failed says so first: the change that is waited
+  // for may be the one that failed (DSC-16).
+  const failed = L.releaseFailure(w);
+  if (failed) return h("div", { class: "sub problem", title: failed }, failed);
   const change = L.changeLabel(w, serverNow());
   if (change) return h("div", { class: "sub pending" }, change);
   // The key cannot push: said once here, with the way to Setup (UI-28).
   const push = L.pushBlock(w);
   if (push) return h("div", { class: "sub problem", title: push.text }, push.label, " · ", h("a", { href: L.routeTo("setup") }, "Setup"));
   const notes = L.notices(w);
-  const worst = notes.find((n) => n.level === "error") || notes[0];
+  const worst = notes.find((n) => n.level === "error") || notes.find((n) => !n.quiet);
   if (worst) return h("div", { class: "sub" + (worst.level === "error" ? " problem" : ""), title: worst.text }, worst.text);
   if (!w.source.writable || !w.canWrite) return h("div", { class: "sub" }, L.writeBlock(w));
   return "";
@@ -390,8 +394,10 @@ function tableRows(r, picking) {
   }
 
   // One line of context under the name: the first of its lines that has
-  // something to say.
-  let sub = "";
+  // something to say. A release that has failed says so whichever line was
+  // changed (DSC-16).
+  const failed = parts.find((m) => L.releaseFailure(m));
+  let sub = failed ? subLine(failed) : "";
   for (const m of parts) if (!sub) sub = subLine(m);
   const locked = parts.find((m) => m.locked);
 
@@ -545,7 +551,7 @@ function renderDrawer() {
           ` · Kustomization ${src.kustomization}`,
           src.helmRelease && ` · values of HelmRelease ${src.helmRelease}`,
           src.pushWith && ` · pushed with GitRepository ${src.pushWith}`,
-          src.inSync ? " · in sync" : " · not in sync yet",
+          ` · ${L.syncWord(w)}`,
         )
       : h("p", { class: "source" }, d.block),
     h("div", { class: "actions" }, action(d.actions.automate, "auto"), action(d.actions.lock, "lock"), action(d.actions.policy), action(d.actions.track)),
@@ -622,7 +628,7 @@ function releaseDrawer(drawer, r, close) {
             h("span", { class: "mono" }, src.repository),
             ` · branch ${src.branch}`,
             src.helmRelease ? " · in the values of the HelmRelease" : ` · Kustomization ${src.kustomization}`,
-            src.inSync ? " · in sync" : " · not in sync yet",
+            ` · ${L.syncWord(w)}`,
           )
         : h("p", { class: "source" }, v.block),
       !quiet && src && h("div", { class: "actions" }, button(v.actions.lock, w, "lock"), button(v.actions.policy, w), button(v.actions.track, w)),
@@ -759,8 +765,8 @@ function containerCard(w, c) {
   const meta = w.follows
     ? `Flux follows ${w.follows}`
     : c.led
-      ? [c.policy && `Policy ${c.policy}`, c.led].filter(Boolean).join(" · ")
-    : [c.policy && `Policy ${c.policy}`, c.lastScan && `scanned ${L.ago(c.lastScan)}`, !c.policy && !w.tracked && "Not tracked: Flux is not scanning this image"]
+      ? [c.policy && `Policy ${c.policy}`, c.shared, c.led].filter(Boolean).join(" · ")
+    : [c.policy && `Policy ${c.policy}`, c.shared, c.lastScan && `scanned ${L.ago(c.lastScan)}`, !c.policy && !w.tracked && "Not tracked: Flux is not scanning this image"]
         .filter(Boolean)
         .join(" · ");
 

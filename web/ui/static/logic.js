@@ -190,7 +190,9 @@ export function newerNote(w, c) {
 export function workloadKinds(w) {
   if (isRelease(w)) return releaseKinds(w);
   const kinds = new Set();
-  const problems = (w.reasons || []).some((r) => !r.waiting);
+  // A reason that only says how things are is no problem (FLX-21); a
+  // release that has failed is one (DSC-16).
+  const problems = (w.reasons || []).some((r) => !r.waiting && !r.info) || !!releaseFailure(w);
   if (w.invalid || problems || w.containers.some((c) => c.status === "error")) kinds.add("problems");
   // Following a range is automation too, done by Flux alone (UI-19).
   if (w.automated || w.follows) kinds.add("automated");
@@ -320,7 +322,11 @@ export function rowLines(r) {
   const several = r.images.reduce((n, w) => n + w.containers.length, 0) > 1;
   return [
     ...(r.chart ? r.chart.containers.map((c) => ({ w: r.chart, c, label: "chart" })) : []),
-    ...r.images.flatMap((w) => w.containers.map((c) => ({ w, c, label: several ? `image · ${w.name}/${c.name}` : "image" }))),
+    ...r.images.flatMap((w) =>
+      // A line that shares its place in the values names the line it is
+      // updated with (FLX-21).
+      w.containers.map((c) => ({ w, c, label: (several ? `image · ${w.name}/${c.name}` : "image") + (c.sharedWith ? ` · updated with ${c.sharedWith}` : "") })),
+    ),
   ];
 }
 
@@ -550,8 +556,23 @@ function block(w) {
       text: `Cannot push: GitRepository ${w.source.pushWith || w.source.gitRepository} ${PUSH_BLOCKS[push.state]}, so a commit would fail. Setup says how to put that right.`,
     };
   }
-  if (w.pending) return { label: "A change is on its way", text: "A change is waiting for Flux to apply it" };
+  // A change to a release that has failed may be waited for in vain, and
+  // the next change is what repairs it (DSC-16).
+  if (w.pending && !releaseFailure(w)) return { label: "A change is on its way", text: "A change is waiting for Flux to apply it" };
   return null;
+}
+
+// releaseFailure says that the HelmRelease that renders a workload has
+// failed, with helm-controller's message, or "" (DSC-16).
+export function releaseFailure(w) {
+  const src = (w && w.source) || {};
+  return src.releaseFailed ? `HelmRelease ${src.helmRelease} failed: ${src.releaseFailed}` : "";
+}
+
+// syncWord says whether what runs is what Git says. A release that has
+// failed is not on its way there (DSC-16).
+export function syncWord(w) {
+  return w.inSync ? "in sync" : releaseFailure(w) ? "the release failed" : "not in sync yet";
 }
 
 // writeBlock explains why nothing about a workload can be changed, or
@@ -717,6 +738,8 @@ export function detailView(w, history = []) {
       tag: c.tag,
       tagState: tagState(c),
       policy: c.policy || "",
+      // The line this one shares its place in the values with (FLX-21).
+      shared: c.sharedWith ? `Updated together with ${c.sharedWith}, by its policy` : "",
       status: c.status,
       message: c.message || "",
       lastScan: c.lastScan || null,
@@ -1283,13 +1306,21 @@ export function trackRequest(items) {
 // ---- notices ----
 
 // notices are the messages shown for a workload: what the controller found,
-// and why the workload cannot be changed.
+// and why the workload cannot be changed. A notice that is `quiet` says how
+// things are and asks for nothing: the detail shows it, the row does not.
 export function notices(w) {
   const out = [];
   if (w.invalid) out.push({ level: "error", text: "Invalid annotations: " + w.invalid });
+  // What the list saw of the release is newer than what the controller
+  // last reported, so the controller's own word for it is left out.
+  const failed = releaseFailure(w);
+  if (failed) out.push({ level: "error", text: failed });
   for (const r of w.reasons || []) {
+    if (failed && r.reason === "ReleaseFailed") continue;
     const who = r.container ? ` (${r.container})` : "";
-    out.push({ level: r.waiting ? "info" : "error", text: `${r.reason}${who}: ${r.message}` });
+    const text = `${r.reason}${who}: ${r.message}`;
+    if (r.info) out.push({ level: "info", text, quiet: true });
+    else out.push({ level: r.waiting ? "info" : "error", text });
   }
   for (const c of w.containers) {
     if (c.needsCredentials) out.push({ level: "error", text: `${c.name}: ${credentialsNote(c)}`, link: FLUX_IMAGE_GUIDE });

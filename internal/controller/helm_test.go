@@ -8,10 +8,17 @@ import (
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	"github.com/fluxcd/pkg/apis/meta"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/kingdonb/flux-retro/internal/annotations"
+	"github.com/kingdonb/flux-retro/internal/flux"
 	"github.com/kingdonb/flux-retro/internal/fluxtest"
+	"github.com/kingdonb/flux-retro/internal/gitops"
+	"github.com/kingdonb/flux-retro/internal/yamledit"
 )
 
 const releaseFile = "apps/release.yaml"
@@ -227,4 +234,294 @@ func (e *env) policiesIn(namespace string) []string {
 		out = append(out, p.Name)
 	}
 	return out
+}
+
+// Messages as helm-controller writes them.
+const (
+	upgradeFailed = "Helm upgrade failed for release default/podinfo with chart podinfo@6.5.4: context deadline exceeded"
+	rolledBack    = "Helm rollback to previous release default/podinfo.v3 with chart podinfo@6.5.4 succeeded"
+)
+
+// releaseConditions plays helm-controller: it sets what the HelmRelease
+// reports about its one generation.
+func (e *env) releaseConditions(conditions ...metav1.Condition) {
+	e.t.Helper()
+	ctx := context.Background()
+	var hr helmv2.HelmRelease
+	if err := e.c.Get(ctx, types.NamespacedName{Namespace: "releases", Name: "podinfo"}, &hr); err != nil {
+		e.t.Fatal(err)
+	}
+	for i := range conditions {
+		conditions[i].ObservedGeneration = hr.Generation
+	}
+	hr.Status.Conditions = conditions
+	if err := e.c.Update(ctx, &hr); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// failRelease is an upgrade that failed and that Helm rolled back.
+func (e *env) failRelease() {
+	e.releaseConditions(
+		metav1.Condition{Type: helmv2.ReleasedCondition, Status: metav1.ConditionFalse, Reason: helmv2.UpgradeFailedReason, Message: upgradeFailed},
+		metav1.Condition{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: helmv2.RollbackSucceededReason, Message: rolledBack},
+	)
+}
+
+// Spec: CTL-17 DSC-16 — a release whose upgrade failed is told from one that
+// is still upgrading: it is reported, not waited for, and written to once.
+func TestFailedReleaseIsNotWaitedFor(t *testing.T) {
+	// Git asks for 6.6.0. That upgrade failed and Helm rolled it back, so
+	// the cluster still runs 6.5.0. The annotation asks for a marker.
+	ahead := strings.Replace(podinfoValues, "6.5.0", "6.6.0", 1)
+	wantMarked := helmRelease(strings.Replace(ahead, "tag: 6.6.0",
+		`tag: 6.6.0 # {"$imagepolicy": "default:podinfo-app:tag"}`, 1), automated)
+
+	t.Run("CTL-17 the marker is written although Git is ahead of what runs", func(t *testing.T) {
+		e := newHelmEnv(t, helmRelease(ahead, automated))
+		e.failRelease()
+		res := e.reconcile()
+
+		if got := e.remote.File(releaseFile); got != wantMarked {
+			t.Fatalf("remote file:\n%s", got)
+		}
+		st := e.status("podinfo")
+		if len(st.Reasons) != 1 || st.Reasons[0].Reason != ReasonReleaseFailed || st.Reasons[0].Waiting {
+			t.Fatalf("reasons = %+v", st.Reasons)
+		}
+		for _, part := range []string{"HelmRelease releases/podinfo failed", upgradeFailed, rolledBack} {
+			if !strings.Contains(st.Reasons[0].Message, part) {
+				t.Fatalf("message %q does not say %q", st.Reasons[0].Message, part)
+			}
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("comes back on a timer: %v", res.RequeueAfter)
+		}
+		warned := false
+		for _, ev := range e.events.events {
+			warned = warned || (ev.reason == ReasonReleaseFailed && ev.warning)
+		}
+		if !warned {
+			t.Fatalf("no Warning event: %+v", e.events.events)
+		}
+
+		// Its own commit is waited for like any other (CTL-5), and nothing
+		// more is written, before Flux applies it or after.
+		commits := e.remote.Commits()
+		if res := e.reconcile(); res.RequeueAfter == 0 || e.remote.Commits() != commits {
+			t.Fatalf("after the commit: requeue %v, commits %d -> %d", res.RequeueAfter, commits, e.remote.Commits())
+		}
+		e.syncRelease()
+		for i := 0; i < 3; i++ {
+			res := e.reconcile()
+			if e.remote.Commits() != commits || res.RequeueAfter != 0 {
+				t.Fatalf("reconcile %d: commits %d -> %d, requeue %v", i, commits, e.remote.Commits(), res.RequeueAfter)
+			}
+			if got := e.reasons("podinfo"); len(got) != 1 || got[0] != ReasonReleaseFailed {
+				t.Fatalf("reconcile %d: reasons = %v", i, got)
+			}
+		}
+		// The automation is there, so that Flux can write the tag that repairs it.
+		if autos := e.automations(); len(autos) != 1 {
+			t.Fatalf("automations = %d", len(autos))
+		}
+		// A reconcile that changes nothing writes nothing to the cluster either.
+		e.reconcile()
+		if e.writes != 0 {
+			t.Fatalf("%d writes to the cluster in a reconcile with nothing to do", e.writes)
+		}
+	})
+
+	t.Run("CTL-17 a marker that is there is found, and no commit is made", func(t *testing.T) {
+		e := newHelmEnv(t, wantMarked)
+		e.failRelease()
+		res := e.reconcile()
+		if e.remote.Commits() != 1 || res.RequeueAfter != 0 {
+			t.Fatalf("commits = %d, requeue %v", e.remote.Commits(), res.RequeueAfter)
+		}
+		if got := e.reasons("podinfo"); len(got) != 1 || got[0] != ReasonReleaseFailed {
+			t.Fatalf("reasons = %v", got)
+		}
+		if autos := e.automations(); len(autos) != 1 {
+			t.Fatalf("automations = %d", len(autos))
+		}
+	})
+
+	t.Run("CTL-17 once the release is upgraded the report is gone", func(t *testing.T) {
+		e := newHelmEnv(t, wantMarked)
+		e.failRelease()
+		e.reconcile()
+		e.releaseConditions(metav1.Condition{Type: meta.ReadyCondition, Status: metav1.ConditionTrue, Reason: helmv2.UpgradeSucceededReason})
+		fluxtest.Run(t, e.c, types.NamespacedName{Namespace: "default", Name: "podinfo"}, "app", "ghcr.io/stefanprodan/podinfo:6.6.0")
+		e.reconcile()
+		if got := e.reasons("podinfo"); len(got) != 0 {
+			t.Fatalf("reasons = %v", got)
+		}
+	})
+
+	t.Run("CTL-17 DSC-16 an upgrade under way is still waited for", func(t *testing.T) {
+		e := newHelmEnv(t, helmRelease(ahead, automated))
+		e.releaseConditions(metav1.Condition{Type: meta.ReadyCondition, Status: metav1.ConditionUnknown, Reason: meta.ProgressingReason, Message: "Running 'upgrade' action with timeout of 5m0s"})
+		res := e.reconcile()
+		st := e.status("podinfo")
+		if e.remote.Commits() != 1 || res.RequeueAfter == 0 || len(st.Reasons) != 1 ||
+			st.Reasons[0].Reason != ReasonWaitingForSync || !st.Reasons[0].Waiting {
+			t.Fatalf("commits = %d, requeue %v, reasons = %+v", e.remote.Commits(), res.RequeueAfter, st.Reasons)
+		}
+	})
+
+	t.Run("CTL-17 a failed release the Kustomization has not caught up with is waited for", func(t *testing.T) {
+		e := newHelmEnv(t, helmRelease(ahead, automated))
+		e.failRelease()
+		e.push(map[string]string{releaseFile: helmRelease(ahead, automated) + "# a later commit\n"})
+		// source-controller has fetched it; kustomize-controller has not applied it.
+		var gr sourcev1.GitRepository
+		if err := e.c.Get(context.Background(), fluxtest.GitRepositoryKey, &gr); err != nil {
+			t.Fatal(err)
+		}
+		gr.Status.Artifact.Revision = fluxtest.Revision(e.remote.SHA())
+		if err := e.c.Update(context.Background(), &gr); err != nil {
+			t.Fatal(err)
+		}
+		n := e.remote.Commits()
+		res := e.reconcile()
+		if got := e.reasons("podinfo"); e.remote.Commits() != n || res.RequeueAfter == 0 || len(got) != 1 || got[0] != ReasonWaitingForSync {
+			t.Fatalf("commits %d -> %d, requeue %v, reasons = %v", n, e.remote.Commits(), res.RequeueAfter, got)
+		}
+	})
+
+	t.Run("CTL-4 a release that has not failed is still compared tag for tag", func(t *testing.T) {
+		e := newHelmEnv(t, helmRelease(ahead, automated))
+		e.reconcile()
+		if got := e.reasons("podinfo"); e.remote.Commits() != 1 || len(got) != 1 || got[0] != gitops.ReasonImageMismatch {
+			t.Fatalf("commits = %d, reasons = %v", e.remote.Commits(), got)
+		}
+	})
+}
+
+// Spec: DSC-17 FLX-21 — two Deployments of one release that run the same
+// image have one line of values, one policy and one marker between them.
+func TestTwoDeploymentsOnOneValuesLine(t *testing.T) {
+	release := helmRelease(podinfoValues, automated, P+`policy: "semver:^6.0.0"`)
+	setup := func(t *testing.T) *env {
+		hr := fluxtest.HelmRelease(t, release)
+		web := fluxtest.Rendered(t, hr, manifest("podinfo", podinfoImage))
+		worker := fluxtest.Rendered(t, hr, manifest("podinfo-worker", podinfoImage))
+		// What 0.1.0 made for the second Deployment, and never marked.
+		leftover := (flux.Builder{}).Policy(flux.ForDeployment(worker), "app", "leftover", annotations.Policy{SemVer: "^6.0.0"})
+		return newEnv(t, map[string]string{releaseFile: release}, hr, web, worker, leftover)
+	}
+
+	e := setup(t)
+	e.reconcile()
+
+	t.Run("FLX-21 one policy and one marker, the first Deployment's", func(t *testing.T) {
+		pols := e.policies()
+		if _, ok := pols["podinfo-app"]; !ok || len(pols) != 2 {
+			t.Fatalf("policies = %v", pols)
+		}
+		if _, ok := pols["podinfo-app.newest"]; !ok {
+			t.Fatalf("policies = %v", pols)
+		}
+		want := helmRelease(strings.Replace(podinfoValues, "tag: 6.5.0",
+			`tag: 6.5.0 # {"$imagepolicy": "default:podinfo-app:tag"}`, 1), automated, P+`policy: "semver:^6.0.0"`)
+		if got := e.remote.File(releaseFile); got != want {
+			t.Fatalf("remote file:\n%s", got)
+		}
+		if e.remote.Commits() != 2 {
+			t.Fatalf("commits = %d", e.remote.Commits())
+		}
+	})
+
+	t.Run("FLX-21 FLX-14 a policy made for the second one earlier is pruned", func(t *testing.T) {
+		if _, ok := e.policies()["podinfo-worker-app"]; ok {
+			t.Fatal("the second Deployment still has a policy of its own")
+		}
+	})
+
+	t.Run("FLX-21 the second is reported as sharing, by which policy, and not as someone else's marker", func(t *testing.T) {
+		e.syncRelease()
+		n := e.remote.Commits()
+		e.reconcile()
+		if e.remote.Commits() != n {
+			t.Fatal("a second commit was made")
+		}
+		if got := e.reasons("podinfo"); len(got) != 0 {
+			t.Fatalf("the holder's reasons = %v", got)
+		}
+		st := e.status("podinfo-worker")
+		if len(st.Reasons) != 1 {
+			t.Fatalf("reasons = %+v", st.Reasons)
+		}
+		r := st.Reasons[0]
+		if r.Reason != ReasonSharedLine || r.Container != "app" || !r.Info || r.Waiting {
+			t.Fatalf("reason = %+v", r)
+		}
+		for _, part := range []string{
+			"updated together with container app of Deployment default/podinfo",
+			podinfoImage, "HelmRelease releases/podinfo", "ImagePolicy default/podinfo-app (semver:^6.0.0)",
+		} {
+			if !strings.Contains(r.Message, part) {
+				t.Fatalf("message %q does not say %q", r.Message, part)
+			}
+		}
+		if autos := e.automations(); len(autos) != 1 {
+			t.Fatalf("automations = %d", len(autos))
+		}
+	})
+
+	t.Run("FLX-21 sharing is a Normal event, and no ForeignMarker is reported", func(t *testing.T) {
+		e := setup(t)
+		e.reconcile()
+		seen := false
+		for _, ev := range e.events.events {
+			if ev.reason == yamledit.ReasonForeignMarker {
+				t.Fatalf("event %+v", ev)
+			}
+			if ev.reason == ReasonSharedLine {
+				seen = true
+				if ev.warning || ev.workload != "podinfo-worker" {
+					t.Fatalf("event %+v", ev)
+				}
+			}
+		}
+		if !seen {
+			t.Fatalf("events = %+v", e.events.events)
+		}
+	})
+
+	t.Run("DSC-17 CTL-4 a Deployment at another tag does not share, and is told what is wrong", func(t *testing.T) {
+		e := setup(t)
+		fluxtest.Run(t, e.c, types.NamespacedName{Namespace: "default", Name: "podinfo-worker"}, "app", "ghcr.io/stefanprodan/podinfo:6.4.0")
+		e.reconcile()
+		e.syncRelease()
+		e.reconcile()
+		if _, ok := e.policies()["podinfo-worker-app"]; !ok {
+			t.Fatalf("policies = %v", e.policies())
+		}
+		if got := e.reasons("podinfo-worker"); len(got) != 1 || got[0] != gitops.ReasonImageMismatch {
+			t.Fatalf("reasons = %v", got)
+		}
+		if got := e.reasons("podinfo"); len(got) != 0 {
+			t.Fatalf("the first Deployment's reasons = %v", got)
+		}
+	})
+
+	t.Run("FLX-21 FLX-13 with every image scanned, an untracked release still gets one policy for the line", func(t *testing.T) {
+		plain := helmRelease(podinfoValues)
+		hr := fluxtest.HelmRelease(t, plain)
+		e := newEnv(t, map[string]string{releaseFile: plain}, hr,
+			fluxtest.Rendered(t, hr, manifest("podinfo", podinfoImage)),
+			fluxtest.Rendered(t, hr, manifest("podinfo-worker", podinfoImage)))
+		e.r.Config.ScanAll = true
+		e.reconcile()
+		pols := e.policies()
+		if _, ok := pols["podinfo-app"]; !ok || len(pols) != 1 {
+			t.Fatalf("policies = %v", pols)
+		}
+		// Nothing is tracked, so there is nothing to say about it.
+		if got := e.reasons("podinfo-worker"); len(got) != 0 {
+			t.Fatalf("reasons = %v", got)
+		}
+	})
 }
