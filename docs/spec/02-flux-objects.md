@@ -85,9 +85,12 @@ How a Deployment is traced back to the Git repository that declares it.
   document's `spec.values` with the `spec.values` of every strategic-merge
   patch on the way out that is addressed to the HelmRelease laid over them,
   the innermost kustomization first, and within one `patchesStrategicMerge`
-  before `patches`. A mapping in a patch is merged into the mapping under
-  it, key by key; any other value replaces what is under it; a `null` takes
-  it away. Each value keeps the file, document and line it was written in,
+  before `patches`. A patch that names a namespace the HelmRelease has not
+  had on the way out, in its own `metadata` or in its target, is for
+  another HelmRelease of the same name and is left out. A mapping in a
+  patch is merged into the mapping under it, key by key; any other value
+  replaces what is under it; a `null` takes it away. Each value keeps the
+  file, document and line it was written in,
   so the site is the line that decides: where a patch file sets the tag, the
   marker and a tag change go into the patch file, as LOC-7 has it for a
   Deployment, and the base is not touched. A `repository` in the base and

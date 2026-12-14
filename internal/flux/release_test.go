@@ -88,6 +88,8 @@ func TestReleaseThatHasFailed(t *testing.T) {
 			"a failure of an earlier generation": with(3,
 				cond(helmv2.ReleasedCondition, metav1.ConditionFalse, helmv2.UpgradeFailedReason, upgradeFailed, 2),
 				cond(meta.ReadyCondition, metav1.ConditionFalse, helmv2.UpgradeFailedReason, upgradeFailed, 2)),
+			"an attempt announced": with(2,
+				cond(meta.ReadyCondition, metav1.ConditionFalse, meta.ProgressingWithRetryReason, "retrying", 2)),
 			"a wait for a dependency": with(2,
 				cond(meta.ReadyCondition, metav1.ConditionFalse, meta.DependencyNotReadyReason, "dependency 'default/redis' is not ready", 2)),
 			"a wait for the chart": with(2,

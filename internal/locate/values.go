@@ -337,6 +337,13 @@ func (w *walker) layers(c candidate) (*layers, *Error) {
 	}
 
 	names := map[string]bool{c.name: true}
+	// spaces are the namespaces the HelmRelease has had on the way out. A
+	// patch that names another one is for another HelmRelease of the same
+	// name. To kustomize no namespace and "default" are one.
+	spaces := map[string]bool{c.namespace: true}
+	elsewhere := func(ns string) bool {
+		return ns != "" && !spaces[ns] && !(ns == "default" && spaces[""])
+	}
 	cur := c.name
 	for _, f := range c.chain {
 		for _, pt := range f.patches() {
@@ -347,7 +354,7 @@ func (w *walker) layers(c candidate) (*layers, *Error) {
 					continue
 				}
 				if root.Kind == yaml.SequenceNode { // JSON6902 operations
-					if !targetMatches(pt.target, KindHelmRelease, names, false) {
+					if !targetMatches(pt.target, KindHelmRelease, names, false) || elsewhere(pt.target.Namespace) {
 						continue
 					}
 					for _, op := range root.Content {
@@ -363,10 +370,11 @@ func (w *walker) layers(c candidate) (*layers, *Error) {
 					continue
 				}
 				if pt.target != nil {
-					if !targetMatches(pt.target, KindHelmRelease, names, true) {
+					if !targetMatches(pt.target, KindHelmRelease, names, true) || elsewhere(pt.target.Namespace) {
 						continue
 					}
-				} else if scalar(root, "kind") != KindHelmRelease || !names[scalar(yamledit.MapGet(root, "metadata"), "name")] {
+				} else if meta := yamledit.MapGet(root, "metadata"); scalar(root, "kind") != KindHelmRelease ||
+					!names[scalar(meta, "name")] || elsewhere(scalar(meta, "namespace")) {
 					continue
 				}
 				values := yamledit.MapGet(yamledit.MapGet(root, "spec"), "values")
@@ -391,6 +399,9 @@ func (w *walker) layers(c candidate) (*layers, *Error) {
 		}
 		cur = f.k.NamePrefix + cur + f.k.NameSuffix
 		names[cur] = true
+		if f.k.Namespace != "" {
+			spaces[f.k.Namespace] = true
+		}
 	}
 	return l, nil
 }

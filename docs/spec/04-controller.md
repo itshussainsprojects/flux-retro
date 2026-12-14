@@ -49,8 +49,9 @@ with annotations.
   as for a workload in sync, with one difference: the tag is left out of
   the comparison of CTL-4, because after a failed upgrade Git is ahead of
   what runs, or what runs is what Helm rolled back to. The image's name is
-  still the one the values name (LOC-13). A marker set through the API for
-  such a workload (GIT-10, GIT-15) is compared the same way. Nothing is
+  still the one the values name (LOC-13). A marker set through the API
+  (GIT-10, GIT-15) for a workload whose release has failed is compared the
+  same way, whether or not the Kustomization has caught up. Nothing is
   written in a loop while the release stays failed. The controller writes
   markers and never a tag. A marker that is in Git is not written again
   (YML-2), so a reconcile that finds it makes no commit (GIT-2). A commit is

@@ -416,6 +416,58 @@ func TestValuesPatches(t *testing.T) {
 		}
 	})
 
+	t.Run("DSC-18 a patch that names another namespace is for another HelmRelease of that name", func(t *testing.T) {
+		values := func(tag string) string {
+			return "  values:\n    image:\n      repository: ghcr.io/stefanprodan/podinfo\n      tag: " + tag + "\n"
+		}
+		in := func(namespace, tag string) string {
+			return "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: podinfo\n  namespace: " + namespace +
+				"\nspec:\n  values:\n    image:\n      tag: " + tag + "\n"
+		}
+		at := func(namespace, tag string) Workload {
+			w := running(tag)
+			w.Namespace = namespace
+			return w
+		}
+		files := map[string]string{
+			"base/kustomization.yaml": "resources:\n  - staging.yaml\n  - prod.yaml\n",
+			"base/staging.yaml":       release("podinfo", "staging", values("6.5.0")),
+			"base/prod.yaml":          release("podinfo", "prod", values("6.5.0")),
+			"apps/staging.yaml":       in("staging", "6.6.0"),
+			"apps/prod.yaml":          in("prod", "6.5.1"),
+		}
+		for name, kustomization := range map[string]string{
+			"by the patch's own namespace": "patches:\n  - path: staging.yaml\n  - path: prod.yaml\n",
+			"by the target's namespace": "patches:\n  - path: staging.yaml\n    target:\n      kind: HelmRelease\n      name: podinfo\n      namespace: staging\n" +
+				"  - path: prod.yaml\n    target:\n      kind: HelmRelease\n      name: podinfo\n      namespace: prod\n",
+		} {
+			files["apps/kustomization.yaml"] = "resources:\n  - ../base\n" + kustomization
+			if s := siteOf(t, files, at("staging", "6.6.0")); s.File != "apps/staging.yaml" {
+				t.Fatalf("%s: staging: site = %+v", name, s)
+			}
+			if s := siteOf(t, files, at("prod", "6.5.1")); s.File != "apps/prod.yaml" {
+				t.Fatalf("%s: prod: site = %+v", name, s)
+			}
+		}
+
+		// A JSON patch on the other one's values is no obstacle either.
+		files["apps/kustomization.yaml"] = "resources:\n  - ../base\npatches:\n  - path: staging.yaml\n" +
+			"  - target:\n      kind: HelmRelease\n      name: podinfo\n      namespace: prod\n    patch: |\n      - op: replace\n        path: /spec/values/image/tag\n        value: 6.5.1\n"
+		if s := siteOf(t, files, at("staging", "6.6.0")); s.File != "apps/staging.yaml" {
+			t.Fatalf("staging beside a JSON patch for prod: site = %+v", s)
+		}
+		wantReason(t, valuesErr(t, files, at("prod", "6.5.0"), "podinfod"), ReasonUnsupportedPatch)
+
+		// The namespace an inner kustomization gave it is one it has had.
+		moved := overlay("patches:\n  - path: values.yaml\n", map[string]string{
+			"base/kustomization.yaml": "namespace: staging\nresources:\n  - release.yaml\n",
+			"apps/values.yaml":        in("staging", "6.6.0"),
+		})
+		if s := siteOf(t, moved, running("6.6.0")); s.File != "apps/values.yaml" {
+			t.Fatalf("after a namespace transformer: site = %+v", s)
+		}
+	})
+
 	t.Run("DSC-18 a patch addressed by its target, in a file of several documents", func(t *testing.T) {
 		// With a target the patch's own name plays no part.
 		anyName := strings.Replace(tagPatch, "name: podinfo", "name: whatever", 1)

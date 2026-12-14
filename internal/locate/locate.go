@@ -257,6 +257,7 @@ type kpatch struct {
 type ktarget struct {
 	Kind               string `yaml:"kind"`
 	Name               string `yaml:"name"`
+	Namespace          string `yaml:"namespace"`
 	LabelSelector      string `yaml:"labelSelector"`
 	AnnotationSelector string `yaml:"annotationSelector"`
 }
