@@ -521,6 +521,14 @@ Pocket ID's names are used as they are. To keep them apart from other names
 in your RBAC, set `oidc.usernamePrefix` and `oidc.groupsPrefix`, for example
 to `pocketid:`, and bind roles to `pocketid:developers`.
 
+Bind roles to groups, not to user names. Only an administrator puts people
+in a Pocket ID group, but a person may change their own user name and
+address in Pocket ID, to any that is free, unless its administrator has
+turned off the editing of one's own account (the application setting
+`allowOwnAccountEdit`). A RoleBinding for `--user jane` then belongs to
+whoever is named `jane` today. The name and address on the commits a person
+makes come from Pocket ID too. Turn that setting off if either matters.
+
 ### 7. A private certificate authority
 
 On a home network the certificate of `id.example.com` often comes from a CA
