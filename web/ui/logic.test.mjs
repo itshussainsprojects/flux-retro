@@ -1845,3 +1845,20 @@ test("UI-30 values in a shape that is not read are not said to come with the cha
   const mixed = rendered({ containers: [{ ...unread, name: "side", valuesHint: undefined, chartDefault: true }, unread] });
   assert.equal(controls(mixed).automate.reason, hint);
 });
+
+test("UI-27 UI-30 an image the values name in a shape that is not read is no tag to follow, and no update left out", () => {
+  const hint = "The values of the HelmRelease name this image at spec.values.image.tag, in a shape flux-retro does not read.";
+  const unread = { name: "app", image: "ghcr.io/stefanprodan/podinfo", tag: "6.5.0", latest: "6.7.1", selected: false, status: "update-available", valuesHint: hint };
+  const w = rendered({ tracked: false, containers: [unread] });
+
+  // A release with no chart and no tag that can be followed is left out of
+  // "Track all", with the hint as the reason.
+  const rel = rows([w])[0];
+  const offer = trackOffer(rel);
+  assert.ok(offer.left, "offered although nothing in Git can be followed");
+  assert.equal(offer.left.text, hint);
+  assert.deepEqual(trackCandidates([rel]).items, []);
+
+  // An update that is not offered at all is not among those "Update all" leaves out.
+  assert.deepEqual(releaseLeftOut([w]), []);
+});

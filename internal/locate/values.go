@@ -62,7 +62,7 @@ func (w *walker) valuesSite(c candidate, container, running string) (Site, *Erro
 	switch len(search.found) {
 	case 0:
 		hint := valuesHint(live)
-		if where := unread(yamledit.MapGet(spec, "values"), live, "spec.values", 0); where != "" {
+		if where := unread(l.root, live, "spec.values", 0); where != "" {
 			// Named, in a shape that is not read: the chart's defaults do
 			// not decide it, and saying so would be untrue (WEB-27).
 			return Site{}, errf(ReasonValuesImageNotFound,

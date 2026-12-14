@@ -370,6 +370,18 @@ func TestValuesPatches(t *testing.T) {
 		}
 	})
 
+	t.Run("WEB-27 DSC-18 a tag alone that a patch sets is named in a shape that is not read, and the refusal says so", func(t *testing.T) {
+		files := overlay("patches:\n  - path: values.yaml\n", map[string]string{
+			"base/release.yaml": release("podinfo", "", "  values:\n    replicaCount: 2\n"),
+			"apps/values.yaml":  patch("    image:\n      tag: 6.5.0\n"),
+		})
+		res := find(t, files, Source{Path: "apps"}, running("6.5.0"))
+		err := res.Errors["podinfod"]
+		if err == nil || !strings.Contains(err.Error(), "spec.values.image.tag") || strings.Contains(err.Error(), "chart's defaults") {
+			t.Fatalf("refusal = %v", err)
+		}
+	})
+
 	t.Run("DSC-18 a repository in the base and its tag in a patch are one place", func(t *testing.T) {
 		files := overlay("patchesStrategicMerge:\n  - values.yaml\n", map[string]string{
 			"base/release.yaml": release("podinfo", "", "  values:\n    image:\n      repository: ghcr.io/stefanprodan/podinfo\n"),

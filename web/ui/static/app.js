@@ -348,13 +348,14 @@ function deployTable(shown) {
 function subLine(w) {
   // A release that has failed says so first: the change that is waited
   // for may be the one that failed (DSC-16).
+  // The key cannot push: said first, with the way to Setup, since it is why
+  // every control on the row is off (UI-28).
+  const push = L.pushBlock(w);
+  if (push) return h("div", { class: "sub problem", title: push.text }, push.label, " · ", h("a", { href: L.routeTo("setup") }, "Setup"));
   const failed = L.releaseFailure(w);
   if (failed) return h("div", { class: "sub problem", title: failed }, failed);
   const change = L.changeLabel(w, serverNow());
   if (change) return h("div", { class: "sub pending" }, change);
-  // The key cannot push: said once here, with the way to Setup (UI-28).
-  const push = L.pushBlock(w);
-  if (push) return h("div", { class: "sub problem", title: push.text }, push.label, " · ", h("a", { href: L.routeTo("setup") }, "Setup"));
   const notes = L.notices(w);
   const worst = notes.find((n) => n.level === "error") || notes.find((n) => !n.quiet);
   if (worst) return h("div", { class: "sub" + (worst.level === "error" ? " problem" : ""), title: worst.text }, worst.text);
@@ -557,7 +558,7 @@ function renderDrawer() {
     h("div", { class: "actions" }, action(d.actions.automate, "auto"), action(d.actions.lock, "lock"), action(d.actions.policy), action(d.actions.track)),
     changeBox(w),
     d.lock && h("div", { class: "note-box lock" }, icon("lock"), d.lock),
-    src && d.block && !w.pending && h("div", { class: "note-box" }, h("span", {}, d.block, setupLink(w))),
+    src && d.block && (!w.pending || L.pushBlock(w)) && h("div", { class: "note-box" }, h("span", {}, d.block, setupLink(w))),
     d.usedBy.length > 0 && h("p", { class: "source" }, `Installed by HelmRelease ${d.usedBy.join(", ")}`),
     noticeList(w),
     fluxNoteList(w),
@@ -1379,7 +1380,7 @@ function askTag(w, c) {
 // one commit per repository (UI-10).
 function askReleaseAll() {
   // What is hidden by the search or the filter is left alone.
-  const shown = L.filterWorkloads(state.workloads, state.filter);
+  const shown = L.flatten(L.filterWorkloads(state.rows, state.filter));
   const items = L.releaseCandidates(shown, state.selected);
   if (!items.length) return;
   const spec = L.releaseConfirmation(items, state.me, L.releaseLeftOut(shown, state.selected));

@@ -472,7 +472,7 @@ export function releaseAutomateCell(r) {
     label: "Automate",
     action: "automate",
     enabled,
-    title: enabled ? "Choose how Flux upgrades this release: by its chart, or by an image tag" : byChart.reason || byImage.reason,
+    title: enabled ? "Choose how Flux upgrades this release: by its chart, or by an image tag" : (r.chart ? byChart.reason : "") || byImage.reason || byChart.reason,
   };
 }
 
@@ -1196,7 +1196,7 @@ export function releaseLeftOut(workloads, selected = new Set()) {
     if (w.follows || chartLed(w)) continue;
     const ctl = controls(w);
     for (const c of w.containers) {
-      if (c.status !== "update-available" || !c.latest || c.chartDefault || ctl.update[c.name].enabled) continue;
+      if (c.status !== "update-available" || !c.latest || notByTag(c) || ctl.update[c.name].enabled) continue;
       const why = block(w) || (w.locked ? { label: "Locked", text: lockNote(w) } : { label: "Automated", text: ctl.update[c.name].reason });
       out.push({ w, c, label: why.label, text: why.text });
     }
@@ -1238,7 +1238,7 @@ export function trackOffer(r) {
   let way = "";
   let nothing = false;
   if (isRelease(r)) {
-    const named = r.images.find((i) => i.containers.some((c) => !c.chartDefault));
+    const named = r.images.find((i) => i.containers.some((c) => !notByTag(c)));
     w = r.chart || named || r.images[0];
     way = r.chart ? "by its chart" : "by the image tag in its values";
     nothing = !r.chart && !named;
@@ -1246,7 +1246,7 @@ export function trackOffer(r) {
   const invalid = parts.find((m) => m.invalid);
   const locked = parts.find((m) => m.locked);
   let left = block(w);
-  if (!left && nothing) left = { label: "No version in Git to follow", text: CHART_DEFAULT };
+  if (!left && nothing) left = { label: "No version in Git to follow", text: allNotByTag(r.images.flatMap((i) => i.containers)) || CHART_DEFAULT };
   if (!left && invalid) left = { label: "Invalid annotations", text: "Invalid annotations: " + invalid.invalid };
   if (!left && locked) left = { label: "Locked", text: lockNote(locked) + ". Track it by itself, from its detail" };
   return { row: r, w, way, left: left ? { label: left.label, text: left.text } : null };
