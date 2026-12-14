@@ -613,6 +613,22 @@ test("UI-7 UI-11 UI-12 views and the open workload live in the address", () => {
   assert.deepEqual(parseRoute(routeTo("deploy", "a b/c")), { view: "deploy", workload: "a b/c" });
 });
 
+// An import of its own, so that the list at the top is not a place where
+// every new test meets.
+import { afterSignOut } from "./static/logic.js";
+
+test("AUTH-12 after sign-out the page goes where the server says, and to itself otherwise", () => {
+  const issuer = "https://id.example.com/api/oidc/end-session?client_id=flux-retro&id_token_hint=a.b.c";
+  assert.equal(afterSignOut({ redirect: issuer }), issuer);
+  // No end_session_endpoint: the server answers 204, which api() turns into {}.
+  assert.equal(afterSignOut({}), "/");
+  assert.equal(afterSignOut(undefined), "/");
+  // Only a web address is followed.
+  for (const bad of ["javascript:alert(1)", "data:text/html,x", "//id.example.com/x", "/auth/login", "", 7, null, {}]) {
+    assert.equal(afterSignOut({ redirect: bad }), "/", String(bad));
+  }
+});
+
 test("UI-13 with no sign-in the page says which mode it is in", () => {
   assert.equal(authBadge({ authMode: "oidc", authDisabled: false }), null);
   assert.equal(authBadge({ authDisabled: false }), null);

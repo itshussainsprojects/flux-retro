@@ -65,3 +65,18 @@
   `lanMode.hosts`. The OIDC client secret is not passed. Rendering fails when
   there is no host name to answer for, together with `insecureNoAuth` or an
   OIDC issuer, and together with `ingress.tls`.
+- **DEP-14** Sign-in is offered over HTTPS only, because the session cookie
+  is only sent over HTTPS. With OIDC, rendering fails unless
+  `oidc.redirectURL` starts with `https://`, and the message says where TLS
+  comes from: an HTTPS listener of the Gateway, chosen with `sectionName` in
+  `httpRoute.parentRefs`, or an ingress with TLS. The chart has no setting
+  that lets cookies travel over plain HTTP; `insecureCookies`, which was one,
+  is refused by name. TLS ends before flux-retro, which keeps listening on
+  plain HTTP behind the Service.
+- **DEP-15** `oidc.caBundle` names a ConfigMap or a Secret in the release's
+  namespace, and the key in it (`ca.crt` unless set), that holds the
+  certificates of a private CA. The chart mounts that key read-only and
+  passes the file as `--oidc-ca-file` (AUTH-13), so the certificates are
+  trusted for the issuer and for nothing else. Rendering fails when both a
+  ConfigMap and a Secret are named, or the key is empty. Nothing is mounted
+  by default, in LAN mode or with `insecureNoAuth`.

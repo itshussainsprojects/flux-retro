@@ -29,24 +29,26 @@ The Gateway must admit routes from namespace {{ .Release.Namespace }}:
 Sign in through {{ .Values.oidc.issuerURL }}.
 {{- if .Values.ingress.enabled }}
 {{- range .Values.ingress.hosts }}
-  UI: http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}
+  UI: https://{{ .host }}
 {{- end }}
 {{- else if .Values.httpRoute.enabled }}
 {{- range .Values.httpRoute.hostnames }}
-  UI: {{ if hasPrefix "http://" $.Values.oidc.redirectURL }}http{{ else }}https{{ end }}://{{ . }}  (through {{ range $i, $p := $.Values.httpRoute.parentRefs }}{{ if $i }}, {{ end }}Gateway {{ with $p.namespace }}{{ . }}/{{ end }}{{ $p.name }}{{ end }})
+  UI: https://{{ . }}  (through {{ range $i, $p := $.Values.httpRoute.parentRefs }}{{ if $i }}, {{ end }}Gateway {{ with $p.namespace }}{{ . }}/{{ end }}{{ $p.name }}{{ with $p.sectionName }}, listener {{ . }}{{ end }}{{ end }})
 {{- end }}
-The Gateway must admit routes from namespace {{ .Release.Namespace }}:
+The listener must be an HTTPS one, and the Gateway must admit routes from namespace {{ .Release.Namespace }}:
   kubectl -n {{ .Release.Namespace }} get httproute {{ include "flux-retro.fullname" . }} -o jsonpath='{.status.parents[*].conditions[?(@.type=="Accepted")].status}'
-The OIDC redirect URL is {{ .Values.oidc.redirectURL }} and must match how you reach the UI.
-{{- if and (hasPrefix "http://" .Values.oidc.redirectURL) (not .Values.insecureCookies) }}
-That is a plain-HTTP address: sign-in will not work unless insecureCookies=true.
-{{- end }}
 {{- else }}
-No Ingress or HTTPRoute is enabled. To reach the UI:
-
-  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "flux-retro.fullname" . }} 9080:{{ .Values.service.port }}
-
-The OIDC redirect URL is {{ .Values.oidc.redirectURL }} and must match how you reach the UI.
+No Ingress or HTTPRoute is enabled. Sign-in needs HTTPS, so a port-forward is
+not enough: put Service {{ include "flux-retro.fullname" . }}, port {{ .Values.service.port }}, behind something that serves
+{{ (urlParse .Values.oidc.redirectURL).host }} over TLS.
+{{- end }}
+{{- $own := urlParse .Values.oidc.redirectURL }}
+Register with the issuer, exactly:
+  redirect (callback) URL:          {{ .Values.oidc.redirectURL }}
+  where to return after sign-out:   {{ $own.scheme }}://{{ $own.host }}/
+{{- if include "flux-retro.oidcCA" . }}
+The issuer's certificate is checked against {{ if .Values.oidc.caBundle.secret }}Secret{{ else }}ConfigMap{{ end }} {{ include "flux-retro.oidcCA" . }} (key {{ .Values.oidc.caBundle.key }}) as well
+as the public CAs.
 {{- end }}
 
 Who may see and change workloads is decided by Kubernetes RBAC for the signed-in
@@ -55,6 +57,8 @@ identity ({{ .Values.oidc.usernameClaim }} / {{ .Values.oidc.groupsClaim }} clai
   change: patch the deployments.apps object
 For example:
   kubectl create rolebinding retro-edit -n <namespace> --clusterrole=edit --user=<{{ .Values.oidc.usernamePrefix }}{{ .Values.oidc.usernameClaim }}>
+or, for everyone in a group:
+  kubectl create rolebinding retro-edit -n <namespace> --clusterrole=edit --group=<{{ .Values.oidc.groupsPrefix }}group>
 {{- end }}
 
 Git credentials are read from Secrets in: {{ join ", " .Values.gitSecretNamespaces | default "(none — write-back will fail)" }}

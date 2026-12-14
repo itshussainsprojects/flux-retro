@@ -42,6 +42,36 @@
   HTTPS, as TLS on the listener or `X-Forwarded-Proto: https` says, because
   an HTTPS address is one people reach from farther away, and that calls for
   sign-in. A change still needs the CSRF token (AUTH-7).
+- **AUTH-11** Signing out ends the session, not only the browser's copy of
+  it. Every session has an ID, and `POST /auth/logout` remembers the ID of
+  the session it was sent, so that the same cookie, sent again by anyone, is
+  no session. A session without an ID is no session. The IDs are kept in
+  memory until their sessions would have expired, so a restart forgets them.
+- **AUTH-12** Where the issuer's discovery document names an
+  `end_session_endpoint`, signing out ends the session at the issuer too.
+  `POST /auth/logout` then answers `200` with the address the browser must
+  go to next: that endpoint, with `client_id`, with flux-retro's own page as
+  `post_logout_redirect_uri` (the redirect URL with the path `/`), and with
+  the ID token as `id_token_hint`. The ID token is kept from sign-in for
+  this alone, sealed like the session, in a cookie of its own that the
+  browser sends only to `/auth/logout`; the access and refresh tokens are
+  never kept. When that cookie is missing the address goes without the hint,
+  and it is for the issuer to ask the person. For an issuer without the
+  endpoint no ID token is kept and sign-out answers `204`. The page goes to
+  the address it is given, and to itself otherwise.
+- **AUTH-13** `--oidc-ca-file` names a file of PEM certificates that are
+  trusted, besides the system's, for every request flux-retro makes to the
+  issuer: discovery, signing keys and the code exchange. It is for an issuer
+  whose certificate comes from a private CA. flux-retro does not start when
+  the file cannot be read or holds no certificate.
+- **AUTH-14** When the user name is the `email` claim, a token whose
+  `email_verified` is present and not `true` is rejected, as kube-apiserver
+  rejects it, and the refusal names both ways on: verify the address at the
+  issuer, or take the user name from another claim. A token as Pocket ID
+  issues it signs in with `--oidc-username-claim=preferred_username`: the
+  audience is a list, the user name is in `preferred_username`, the groups
+  are in `groups` by name, and `email_verified` is `false` until the address
+  is verified there.
 
 ## Authorization
 

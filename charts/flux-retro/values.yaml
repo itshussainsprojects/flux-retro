@@ -51,13 +51,16 @@ git:
   authorEmail: flux-retro@users.noreply.github.com
 
 oidc:
-  # -- OIDC issuer URL. Required unless insecureNoAuth is true.
+  # -- OIDC issuer URL. Required unless lanMode.enabled or insecureNoAuth is
+  # set. The pod must reach it under this URL, the one the browser uses.
   issuerURL: ""
   clientID: ""
   # -- Client secret. Stored in the chart's Secret and passed to the process
   # as the OIDC_CLIENT_SECRET environment variable, never as an argument.
   clientSecret: ""
   # -- Redirect URL registered with the provider: https://<host>/auth/callback
+  # It must be https: sign-in over plain HTTP is not offered, because the
+  # session cookie is only sent over HTTPS.
   redirectURL: ""
   scopes:
     - openid
@@ -74,6 +77,15 @@ oidc:
   # hold the key `oidc-client-secret` and may hold `session-key` (base64 of 32
   # random bytes). When set, the chart creates no Secret.
   existingSecret: ""
+  # -- For an issuer whose certificate comes from a private CA: a ConfigMap
+  # or a Secret, in the release's namespace, that holds the CA's certificates
+  # in PEM under `key`. They are trusted for requests to the issuer only, and
+  # besides the public CAs, not instead of them. Name one of the two. The
+  # file is read at start: restart the pod after changing it.
+  caBundle:
+    configMap: ""
+    secret: ""
+    key: ca.crt
 
 session:
   # -- Session encryption key: base64 of 32 random bytes
@@ -82,9 +94,6 @@ session:
   key: ""
   # -- Session lifetime.
   ttl: 8h
-
-# -- Drop the Secure attribute from cookies. Only for plain-HTTP test setups.
-insecureCookies: false
 
 # -- Disable login entirely: every request acts as `devUser` with full access.
 # For local development only. The web listener is then bound to 127.0.0.1
@@ -130,11 +139,13 @@ ingress:
 # -- Gateway API: an HTTPRoute that attaches the Service to a Gateway you
 # already have. Use it instead of `ingress`, not with it. The chart creates no
 # Gateway; yours must admit routes from the namespace flux-retro is in. TLS is
-# the Gateway listener's business: behind a plain-HTTP listener, sign-in needs
-# insecureCookies as well.
+# the Gateway listener's business: with sign-in, attach to an HTTPS listener;
+# with lanMode, to a plain-HTTP one.
 httpRoute:
   enabled: false
-  # -- The Gateway, and the listener on it, to attach to. Required when enabled.
+  # -- The Gateway, and the listener on it, to attach to. Required when
+  # enabled. sectionName picks one listener; without it the route attaches to
+  # every listener that admits it, the plain-HTTP ones included.
   parentRefs: []
   #  - name: my-gateway
   #    namespace: gateway-system

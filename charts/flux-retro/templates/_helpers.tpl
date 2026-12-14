@@ -43,6 +43,15 @@ route and of the ingress, when enabled, and lanMode.hosts.
 {{- join "," (uniq (compact $hosts)) }}
 {{- end }}
 
+{{/*
+DEP-15: non-empty when sign-in is on and a CA bundle for the issuer is named.
+*/}}
+{{- define "flux-retro.oidcCA" -}}
+{{- if not (or .Values.insecureNoAuth .Values.lanMode.enabled) }}
+{{- default .Values.oidc.caBundle.configMap .Values.oidc.caBundle.secret }}
+{{- end }}
+{{- end }}
+
 {{/* Name of the Secret holding oidc-client-secret and session-key (DEP-4). */}}
 {{- define "flux-retro.secretName" -}}
 {{- default (include "flux-retro.fullname" .) .Values.oidc.existingSecret }}
@@ -76,6 +85,20 @@ unless OIDC is configured or insecureNoAuth is set explicitly.
 {{- end }}
 {{- if not .Values.oidc.redirectURL }}
 {{- fail "flux-retro: oidc.redirectURL is required when oidc.issuerURL is set (https://<host>/auth/callback)." }}
+{{- end }}
+{{- /* DEP-14: sign-in is HTTPS only. */ -}}
+{{- if not (hasPrefix "https://" .Values.oidc.redirectURL) }}
+{{- fail (printf "flux-retro: oidc.redirectURL must start with https://, got %q. Sign-in over plain HTTP is not offered: the session cookie is only sent over HTTPS. Serve flux-retro through an HTTPS listener of your Gateway (httpRoute.parentRefs with its sectionName) or an ingress with TLS. For a network you trust, lanMode.enabled=true needs no sign-in and no TLS." .Values.oidc.redirectURL) }}
+{{- end }}
+{{- if .Values.insecureCookies }}
+{{- fail "flux-retro: insecureCookies is no longer a setting. Sign-in over plain HTTP is not offered; remove it and serve flux-retro over HTTPS." }}
+{{- end }}
+{{- /* DEP-15: one source for the issuer's CA, or none. */ -}}
+{{- if and .Values.oidc.caBundle.configMap .Values.oidc.caBundle.secret }}
+{{- fail "flux-retro: oidc.caBundle.configMap and oidc.caBundle.secret cannot both be set. Name the one that holds the CA certificates." }}
+{{- end }}
+{{- if and (or .Values.oidc.caBundle.configMap .Values.oidc.caBundle.secret) (not .Values.oidc.caBundle.key) }}
+{{- fail "flux-retro: oidc.caBundle.key is required with oidc.caBundle: the key that holds the PEM certificates (ca.crt unless you changed it)." }}
 {{- end }}
 {{- end }}
 {{- /* DEP-12: a route that could not work, or would answer for every host, is refused. */ -}}
