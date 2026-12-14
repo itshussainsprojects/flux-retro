@@ -429,7 +429,8 @@ spec:
 ```
 
 `ref.semver` decides which releases Flux moves to by itself: `"0.x"` follows
-every `0` release, `"0.3.0"` stays on one. Keep a `Namespace` named
+every `0` release, `"0.x-0"` takes the candidates (`-rc.N`) as well, and
+`"0.3.0"` stays on one. Neither range moves to 1.0.0. Keep a `Namespace` named
 `flux-retro` in Git next to these, and create the Secret from step 2 in it.
 
 ### 5. Check it
