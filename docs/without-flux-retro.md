@@ -237,9 +237,9 @@ To remove flux-retro and keep the automation:
    your repository. Flux goes on as before.
 
 3. **Put the objects in Git.** They are in the cluster and nowhere else, and
-   each `ImagePolicy` is still owned by its workload. When the Deployment or
-   the `OCIRepository` is deleted, or deleted and made again, Kubernetes
-   deletes the policy with it. flux-retro used to make it again. Now nothing
+   each `ImagePolicy` is still owned by its workload. When the Deployment,
+   the `OCIRepository` or the `FluxInstance` is deleted, or deleted and made
+   again, Kubernetes deletes the policy with it. flux-retro used to make it again. Now nothing
    does: the marker stays, nothing reports an error, and the line is no
    longer updated. So export them from each namespace that has any, and
    commit the files where a Flux `Kustomization` applies them:
@@ -260,7 +260,9 @@ To remove flux-retro and keep the automation:
    ```
 
 flux-retro's label, annotations and selector stay on the objects and do no
-harm. Deleting a line from an exported file may not take it off the object,
+harm. The policies whose names end in `.newest` served the dashboard alone:
+no line is marked for them, and they can be deleted or left out of the
+export. Deleting a line from an exported file may not take it off the object,
 since Flux did not put it there: check with `kubectl get -o yaml`, and
 remove what remains with `kubectl`. Two things first:
 
