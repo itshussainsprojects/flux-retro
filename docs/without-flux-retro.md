@@ -122,6 +122,10 @@ and review first.
 
 The objects do not depend on the kind of file. The line does.
 
+**A StatefulSet, a DaemonSet or a CronJob.** Nothing changes: the same two
+objects, and the marker on the `image:` line of the container. A CronJob's
+containers are further in, under `spec.jobTemplate.spec.template`.
+
 **An image tag in the values of a HelmRelease.** The same two objects. The
 line holds a tag and not a whole image, so the marker ends in `:tag`:
 
@@ -238,8 +242,8 @@ To remove flux-retro and keep the automation:
 
 3. **Put the objects in Git.** They are in the cluster and nowhere else, and
    each `ImagePolicy` is still owned by its workload. When the Deployment,
-   the `OCIRepository` or the `FluxInstance` is deleted, or deleted and made
-   again, Kubernetes deletes the policy with it. flux-retro used to make it again. Now nothing
+   StatefulSet, DaemonSet or CronJob, the `OCIRepository` or the
+   `FluxInstance` is deleted, or deleted and made again, Kubernetes deletes the policy with it. flux-retro used to make it again. Now nothing
    does: the marker stays, nothing reports an error, and the line is no
    longer updated. So export them from each namespace that has any, and
    commit the files where a Flux `Kustomization` applies them:
