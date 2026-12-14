@@ -573,6 +573,153 @@ func TestChart(t *testing.T) {
 		})
 	})
 
+	t.Run("DEP-14 sign-in is HTTPS only", func(t *testing.T) {
+		with := func(redirect string, more ...string) []string {
+			return append([]string{
+				"--set", "oidc.issuerURL=https://idp.example.com", "--set", "oidc.clientID=flux-retro",
+				"--set", "oidc.redirectURL=" + redirect,
+			}, more...)
+		}
+		for name, c := range map[string]struct {
+			args []string
+			want []string
+		}{
+			"plain HTTP":                       {with("http://retro.example.com/auth/callback"), []string{"must start with https://", `"http://retro.example.com/auth/callback"`, "lanMode.enabled"}},
+			"plain HTTP, loopback":             {with("http://localhost:9080/auth/callback"), []string{"must start with https://"}},
+			"no scheme":                        {with("retro.example.com/auth/callback"), []string{"must start with https://"}},
+			"the old way around it":            {with("https://retro.example.com/auth/callback", "--set", "insecureCookies=true"), []string{"insecureCookies is no longer a setting"}},
+			"the old way around it, over HTTP": {with("http://retro.example.com/auth/callback", "--set", "insecureCookies=true"), []string{"must start with https://"}},
+		} {
+			_, stderr, err := helmTemplate(t, c.args...)
+			if err == nil {
+				t.Errorf("%s: the chart rendered", name)
+				continue
+			}
+			for _, want := range c.want {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("%s: the failure does not say %q: %s", name, want, stderr)
+				}
+			}
+		}
+
+		// Over HTTPS it renders, behind a route on the Gateway's HTTPS listener,
+		// and nothing lets cookies travel in the clear.
+		https := render(t, append(append([]string{}, oidc...),
+			"--set", "httpRoute.enabled=true",
+			"--set", "httpRoute.parentRefs[0].name=shared-gateway",
+			"--set", "httpRoute.parentRefs[0].namespace=gateway-system",
+			"--set", "httpRoute.parentRefs[0].sectionName=websecure",
+			"--set", "httpRoute.hostnames[0]=retro.example.com")...)
+		parents := list(one(t, https, "HTTPRoute"), "spec", "parentRefs")
+		if len(parents) != 1 || str(parents[0], "sectionName") != "websecure" {
+			t.Errorf("parentRefs = %v: the listener to attach to is lost", parents)
+		}
+		_, c := container(t, https)
+		if args := strs(c, "args"); hasArgPrefix(args, "--insecure-cookies") || hasArgPrefix(args, "--lan-") {
+			t.Errorf("args = %v", args)
+		}
+		// Without sign-in there is no redirect URL to judge.
+		render(t, "--set", "insecureNoAuth=true")
+		render(t, "--set", "lanMode.enabled=true", "--set", "lanMode.hosts[0]=retro.lan")
+	})
+
+	t.Run("DEP-16 host aliases for the pod", func(t *testing.T) {
+		pod, _ := container(t, render(t, "--set", "insecureNoAuth=true"))
+		if dig(pod, "hostAliases") != nil {
+			t.Errorf("hostAliases set by default: %v", dig(pod, "hostAliases"))
+		}
+		pod, _ = container(t, render(t, "--set", "insecureNoAuth=true",
+			"--set", "hostAliases[0].ip=192.0.2.10", "--set", "hostAliases[0].hostnames[0]=id.example.com"))
+		a := list(pod, "hostAliases")
+		if len(a) != 1 || str(a[0], "ip") != "192.0.2.10" || len(list(a[0], "hostnames")) != 1 || list(a[0], "hostnames")[0] != "id.example.com" {
+			t.Errorf("hostAliases = %v", a)
+		}
+	})
+
+	t.Run("DEP-15 a private CA for the issuer", func(t *testing.T) {
+		const arg = "--oidc-ca-file=/etc/flux-retro/oidc-ca/ca.crt"
+		// caVolume finds the CA volume and checks that it is mounted read-only
+		// where the flag points.
+		caVolume := func(t *testing.T, objs []object) any {
+			t.Helper()
+			pod, c := container(t, objs)
+			if !hasArg(strs(c, "args"), arg) {
+				t.Errorf("missing argument %s in %v", arg, strs(c, "args"))
+			}
+			var mounted bool
+			for _, m := range list(c, "volumeMounts") {
+				if str(m, "name") == "oidc-ca" {
+					mounted = str(m, "mountPath") == "/etc/flux-retro/oidc-ca" && dig(m, "readOnly") == true
+				}
+			}
+			if !mounted {
+				t.Errorf("the CA is not mounted read-only at /etc/flux-retro/oidc-ca: %v", list(c, "volumeMounts"))
+			}
+			var found any
+			for _, v := range list(pod, "volumes") {
+				if str(v, "name") == "oidc-ca" {
+					found = v
+				} else if _, ok := dig(v, "emptyDir").(map[string]any); !ok {
+					t.Errorf("DEP-1 volume %v is neither the CA nor an emptyDir", v)
+				}
+			}
+			if found == nil {
+				t.Fatalf("no CA volume in %v", list(pod, "volumes"))
+			}
+			return found
+		}
+
+		v := caVolume(t, render(t, append(append([]string{}, oidc...), "--set", "oidc.caBundle.configMap=home-ca")...))
+		if str(v, "configMap", "name") != "home-ca" || dig(v, "secret") != nil {
+			t.Errorf("volume = %v", v)
+		}
+		if items := list(v, "configMap", "items"); len(items) != 1 || str(items[0], "key") != "ca.crt" || str(items[0], "path") != "ca.crt" {
+			t.Errorf("items = %v", items)
+		}
+
+		v = caVolume(t, render(t, append(append([]string{}, oidc...),
+			"--set", "oidc.caBundle.secret=home-ca-tls", "--set", "oidc.caBundle.key=root.pem")...))
+		if str(v, "secret", "secretName") != "home-ca-tls" || dig(v, "configMap") != nil {
+			t.Errorf("volume = %v", v)
+		}
+		// Whatever the key is called, the file the flag names is the same.
+		if items := list(v, "secret", "items"); len(items) != 1 || str(items[0], "key") != "root.pem" || str(items[0], "path") != "ca.crt" {
+			t.Errorf("items = %v", items)
+		}
+
+		t.Run("nothing is mounted unless asked, or where there is no issuer", func(t *testing.T) {
+			for name, args := range map[string][]string{
+				"default":  oidc,
+				"LAN mode": {"--set", "lanMode.enabled=true", "--set", "lanMode.hosts[0]=retro.lan", "--set", "oidc.caBundle.configMap=home-ca"},
+				"no login": {"--set", "insecureNoAuth=true", "--set", "oidc.caBundle.secret=home-ca"},
+			} {
+				pod, c := container(t, render(t, args...))
+				if hasArgPrefix(strs(c, "args"), "--oidc-ca-file") {
+					t.Errorf("%s: --oidc-ca-file is passed", name)
+				}
+				if n := len(list(pod, "volumes")); n != 2 {
+					t.Errorf("%s: %d volumes, want the two emptyDirs", name, n)
+				}
+			}
+		})
+		t.Run("one source, with a key", func(t *testing.T) {
+			for name, c := range map[string]struct {
+				args []string
+				want string
+			}{
+				"both":   {[]string{"--set", "oidc.caBundle.configMap=home-ca", "--set", "oidc.caBundle.secret=home-ca"}, "cannot both be set"},
+				"no key": {[]string{"--set", "oidc.caBundle.configMap=home-ca", "--set", "oidc.caBundle.key="}, "oidc.caBundle.key is required"},
+			} {
+				_, stderr, err := helmTemplate(t, append(append([]string{}, oidc...), c.args...)...)
+				if err == nil {
+					t.Errorf("%s: the chart rendered", name)
+				} else if !strings.Contains(stderr, c.want) {
+					t.Errorf("%s: failure does not explain itself: %s", name, stderr)
+				}
+			}
+		})
+	})
+
 	t.Run("DEP-6 single replica, recreated", func(t *testing.T) {
 		d := one(t, objs, "Deployment")
 		if n, _ := dig(d, "spec", "replicas").(float64); n != 1 {
@@ -647,7 +794,7 @@ func TestChart(t *testing.T) {
 func TestChartFlags(t *testing.T) {
 	_, c := container(t, render(t, oidc...))
 	defaults := strs(c, "args")
-	for _, absent := range []string{"--legacy-annotations", "--insecure-cookies", "--watch-namespaces", "--oidc-username-prefix", "--oidc-groups-prefix"} {
+	for _, absent := range []string{"--legacy-annotations", "--insecure-cookies", "--watch-namespaces", "--oidc-username-prefix", "--oidc-groups-prefix", "--oidc-ca-file"} {
 		if hasArgPrefix(defaults, absent) {
 			t.Errorf("default render passes %s", absent)
 		}
@@ -663,7 +810,7 @@ func TestChartFlags(t *testing.T) {
 	}
 
 	_, c = container(t, render(t, append(oidc,
-		"--set", "legacyAnnotations=true", "--set", "insecureCookies=true", "--set", "scanMode=all",
+		"--set", "legacyAnnotations=true", "--set", "scanMode=all",
 		"--set", "scanInterval=1m", "--set", "automationInterval=2m", "--set", "annotationPrefix=retro.example.com",
 		"--set", "watchNamespaces={apps,web}", "--set", "excludeNamespaces={kube-system}",
 		"--set", "git.authorName=Retro Bot", "--set", "git.authorEmail=bot@example.com",
@@ -672,7 +819,7 @@ func TestChartFlags(t *testing.T) {
 		"--set", "extraArgs={--zap-log-level=debug}")...))
 	args := strs(c, "args")
 	for _, want := range []string{
-		"--legacy-annotations", "--insecure-cookies", "--scan-mode=all", "--scan-interval=1m", "--automation-interval=2m",
+		"--legacy-annotations", "--scan-mode=all", "--scan-interval=1m", "--automation-interval=2m",
 		"--annotation-prefix=retro.example.com", "--watch-namespaces=apps,web", "--exclude-namespaces=kube-system",
 		"--git-author-name=Retro Bot", "--git-author-email=bot@example.com", "--oidc-username-prefix=oidc:",
 		"--oidc-groups-prefix=oidc:", "--oidc-username-claim=sub", "--oidc-groups-claim=roles",

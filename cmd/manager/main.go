@@ -91,6 +91,7 @@ func main() {
 	flag.StringVar(&o.oidc.GroupsClaim, "oidc-groups-claim", "groups", "ID token claim used as the Kubernetes groups.")
 	flag.StringVar(&o.oidc.UsernamePrefix, "oidc-username-prefix", "", "Prefix added to usernames, as configured on the API server.")
 	flag.StringVar(&o.oidc.GroupsPrefix, "oidc-groups-prefix", "", "Prefix added to groups, as configured on the API server.")
+	flag.StringVar(&o.oidc.CAFile, "oidc-ca-file", "", "File of PEM certificates to trust, besides the system's, when talking to the OIDC issuer. For an issuer with a certificate from a private CA.")
 	flag.DurationVar(&o.oidc.SessionTTL, "session-ttl", 8*time.Hour, "Session lifetime.")
 	flag.BoolVar(&o.oidc.InsecureCookies, "insecure-cookies", false, "Allow cookies over plain HTTP (local development).")
 	flag.BoolVar(&o.insecureNoAuth, "insecure-no-auth", false, "Disable login. Requires a loopback --web-bind-address.")
@@ -325,6 +326,7 @@ func newOIDC(ctx context.Context, o options) (*auth.OIDC, error) {
 	cfg := o.oidc
 	cfg.Scopes = splitList(o.oidcScopes)
 	cfg.ClientSecret = os.Getenv("OIDC_CLIENT_SECRET") // DEP-4: never a flag
+	cfg.Log = ctrl.Log.WithName("auth")
 
 	key := auth.RandomKey()
 	if raw := os.Getenv("SESSION_KEY"); raw != "" {

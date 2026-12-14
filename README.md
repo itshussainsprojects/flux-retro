@@ -1,5 +1,20 @@
 # flux-retro
 
+> **Vibe coded. A theatrical prop. Training wheels.** flux-retro is not
+> offered as a product to depend on. You may use it, and you will get
+> best-effort help. Do not plan around it being maintained.
+
+Image update automation already ships inside Flux. It is three objects
+(`ImageRepository`, `ImagePolicy`, `ImageUpdateAutomation`), a marker on one
+line of YAML, and a deploy key that may write. That is like riding a bike,
+and flux-retro is the training wheels: its dashboard lets you see that the
+automation is useful before you know how it works. No dashboard at all is
+better. This project exists to get you to open the box you already have and
+read [Flux's documentation](https://fluxcd.io/flux/), where there is a good
+deal more than image automation.
+**[Doing it without flux-retro](docs/without-flux-retro.md)** shows the
+objects and the line, and how to remove flux-retro and keep the automation.
+
 **Flux v1-style image automation for Flux v2.** Annotate a Deployment, or tick a
 checkbox in a web UI, and the things Flux v2 makes you write by hand are
 produced for you: the `ImageRepository`, the `ImagePolicy`, the
@@ -135,8 +150,13 @@ helm install flux-retro oci://ghcr.io/kingdonb/flux-retro/chart \
   --set oidc.clientSecret="$CLIENT_SECRET" \
   --set oidc.redirectURL=https://flux-retro.example.com/auth/callback \
   --set ingress.enabled=true \
-  --set 'ingress.hosts[0].host=flux-retro.example.com'
+  --set 'ingress.hosts[0].host=flux-retro.example.com' \
+  --set 'ingress.tls[0].secretName=flux-retro-tls' \
+  --set 'ingress.tls[0].hosts[0]=flux-retro.example.com'
 ```
+
+Sign-in is offered over HTTPS only, so the Ingress needs a certificate: here
+the Secret `flux-retro-tls`, from cert-manager or made by hand.
 
 With the Gateway API, set `httpRoute` instead of `ingress`: the chart attaches
 an `HTTPRoute` to a Gateway you already have.
@@ -281,11 +301,14 @@ next step.
 ## Who may do what
 
 Login is OpenID Connect (authorization code with PKCE). The session lives in an
-encrypted, HTTP-only cookie; nothing is stored server-side.
+encrypted, HTTP-only cookie. The one thing kept server-side is the list of
+sessions that signed out, in memory, so a restart forgets it.
 
 flux-retro has no permission model of its own. It asks Kubernetes: you see a
 namespace's workloads if you may `list deployments` there, and you may change a
-workload if you may `patch` that Deployment. The OIDC claims become the
+workload if you may `patch` the object the change is written to: the
+Deployment, the HelmRelease that renders it, the chart's OCIRepository or the
+FluxInstance. The OIDC claims become the
 Kubernetes username and groups, using the same flag names as kube-apiserver
 (`oidc.usernameClaim`, `oidc.groupsClaim`, and the prefixes), so the RBAC you
 already have applies.
@@ -333,8 +356,7 @@ that would alter anything but the intended scalar is abandoned.
 ## Limitations
 
 The [roadmap](Roadmap.md) says which of these are planned, and for which
-release: sign-in with Pocket ID in 0.2.0; the other kinds of workload in
-0.3.0.
+release: the other kinds of workload in 0.3.0.
 
 - `apps/v1` Deployments only. StatefulSets, DaemonSets and CronJobs are not
   handled yet.
@@ -391,12 +413,13 @@ release: sign-in with Pocket ID in 0.2.0; the other kinds of workload in
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 213 numbered requirements, each cited by at least one test.
+of truth: 225 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests
 make demo         # the UI against a pretend cluster
 make e2e          # real Flux in a throwaway kind cluster
+make e2e-oidc     # sign-in through a real Pocket ID, over HTTPS, in another one
 ```
 
 CI ([ci.yaml](.github/workflows/ci.yaml)) runs `make check` on every pull

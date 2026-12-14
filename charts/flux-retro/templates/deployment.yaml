@@ -87,12 +87,13 @@ spec:
             {{- with .Values.oidc.groupsPrefix }}
             - {{ printf "--oidc-groups-prefix=%v" (.) | quote }}
             {{- end }}
+            {{- if include "flux-retro.oidcCA" . }}
+            # DEP-15: the issuer's private CA, trusted for the issuer only.
+            - --oidc-ca-file=/etc/flux-retro/oidc-ca/ca.crt
+            {{- end }}
             {{- end }}
             {{- with .Values.session.ttl }}
             - {{ printf "--session-ttl=%v" (.) | quote }}
-            {{- end }}
-            {{- if .Values.insecureCookies }}
-            - --insecure-cookies
             {{- end }}
             - --work-dir=/work
             {{- with .Values.annotationPrefix }}
@@ -175,12 +176,37 @@ spec:
               mountPath: /work
             - name: tmp
               mountPath: /tmp
+            {{- if include "flux-retro.oidcCA" . }}
+            - name: oidc-ca
+              mountPath: /etc/flux-retro/oidc-ca
+              readOnly: true
+            {{- end }}
       volumes:
         # DEP-1: the only writable paths.
         - name: work
           emptyDir: {}
         - name: tmp
           emptyDir: {}
+        {{- if include "flux-retro.oidcCA" . }}
+        - name: oidc-ca
+          {{- if .Values.oidc.caBundle.secret }}
+          secret:
+            secretName: {{ .Values.oidc.caBundle.secret | quote }}
+            items:
+              - key: {{ .Values.oidc.caBundle.key | quote }}
+                path: ca.crt
+          {{- else }}
+          configMap:
+            name: {{ .Values.oidc.caBundle.configMap | quote }}
+            items:
+              - key: {{ .Values.oidc.caBundle.key | quote }}
+                path: ca.crt
+          {{- end }}
+        {{- end }}
+      {{- with .Values.hostAliases }}
+      hostAliases:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

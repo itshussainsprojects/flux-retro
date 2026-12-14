@@ -24,7 +24,9 @@
 - **AUTH-6** Unauthenticated API requests get `401` with a JSON body;
   unauthenticated page requests are redirected to `/auth/login`. After login
   the user returns to the local path they asked for; absolute or
-  scheme-relative return targets are ignored.
+  scheme-relative return targets are ignored, and so is a target with a
+  control character in it, which a browser would drop to read another
+  host.
 - **AUTH-7** State-changing requests must carry the session's CSRF token in
   `X-CSRF-Token`; otherwise `403`. The token is issued via `GET /api/v1/me`.
 - **AUTH-8** `POST /auth/logout` clears the session cookie.
@@ -42,6 +44,49 @@
   HTTPS, as TLS on the listener or `X-Forwarded-Proto: https` says, because
   an HTTPS address is one people reach from farther away, and that calls for
   sign-in. A change still needs the CSRF token (AUTH-7).
+- **AUTH-11** Signing out ends the session, not only the browser's copy of
+  it. Every session has an ID, and `POST /auth/logout` remembers the ID of
+  the session it was sent, so that the same cookie, sent again by anyone, is
+  no session. A session without an ID is no session. The IDs are kept in
+  memory until their sessions would have expired, so a restart forgets them.
+- **AUTH-12** Where the issuer's discovery document names an
+  `end_session_endpoint`, signing out ends the session at the issuer too.
+  `POST /auth/logout` then answers `200` with the address the browser must
+  go to next: that endpoint, with `client_id`, with flux-retro's own page as
+  `post_logout_redirect_uri` (the redirect URL with the path `/`), and with
+  the ID token as `id_token_hint`. The ID token is kept from sign-in for
+  this alone, sealed like the session, in a cookie of its own that the
+  browser sends only to `/auth/logout`; the access and refresh tokens are
+  never kept. When that cookie is missing the address goes without the hint,
+  and it is for the issuer to ask the person. For an issuer without the
+  endpoint no ID token is kept and sign-out answers `204`. The page goes to
+  the address it is given, and to itself otherwise.
+- **AUTH-13** `--oidc-ca-file` names a file of PEM certificates that are
+  trusted, besides the system's, for every request flux-retro makes to the
+  issuer: discovery, signing keys and the code exchange. It is for an issuer
+  whose certificate comes from a private CA. flux-retro does not start when
+  the file cannot be read or holds no certificate.
+- **AUTH-14** When the user name is the `email` claim, a token whose
+  `email_verified` is present and not `true` is rejected, as kube-apiserver
+  rejects it, and the refusal names both ways on: verify the address at the
+  issuer, or take the user name from another claim. A token as Pocket ID
+  issues it signs in with `--oidc-username-claim=preferred_username`: the
+  audience is a list, the user name is in `preferred_username`, the groups
+  are in `groups` by name, and `email_verified` is `false` until the address
+  is verified there.
+- **AUTH-15** The name and the address from the issuer become the author of
+  commits (GIT-4), so they are made fit for it first: control characters
+  and line breaks become spaces, `<` and `>` are dropped, and runs of
+  spaces are one. An address is used only when it is a single plain
+  address and `email_verified`, where the token has it, is `true`;
+  otherwise the user name stands in for it, as it does for a name that is
+  left empty. A person who may edit their own name at the issuer cannot
+  add a line to a commit, nor sign one with an address nobody verified.
+- **AUTH-16** Each sign-in is logged, at info, with the user name and the
+  groups as Kubernetes will be asked about them, prefixes included, and
+  nothing else of the token: not the address, not the token itself. A
+  refused sign-in is not logged as one. Whoever runs flux-retro can then
+  see a group that arrives spelled otherwise than a binding names it.
 
 ## Authorization
 
@@ -362,6 +407,18 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
 A single embedded page with no build step and no third-party requests. It has
 three views: Deploy, History and Setup.
 
+- **UI-29** Every view says what flux-retro is. With its name in the top
+  bar stands the label `vibe coded`, beside the name or, where the bar is
+  short of room, under it. The label carries what it means: flux-retro is a
+  theatrical prop, training wheels for the image automation that ships
+  inside Flux; it is not offered as a product to depend on; help with it is
+  best effort; nobody should plan around it being maintained. The label is a
+  link to the guide *Doing it without flux-retro*
+  (`docs/without-flux-retro.md`), where the same automation is written by
+  hand and flux-retro is removed with the automation kept. It is shown in
+  every sign-in mode, needs nothing from the API, and takes no room from the
+  views. The objects and the marker lines in that guide are the ones
+  flux-retro generates for the guide's own example.
 - **UI-1** Deploy lists workloads in one table, one row per container,
   identified as `namespace:deployment/name`, with image, current tag, latest
   tag, policy, a lock indicator, an Automate control (UI-14) and an update
@@ -496,6 +553,21 @@ three views: Deploy, History and Setup.
   choice and in the detail, and such an image is not counted as an update.
   Where the release's chart is automated or follows a range, that is said
   instead, as for any other image of the release (UI-23).
+- **UI-32** A change the API refuses for its CSRF token (`403`, `CSRF`) is
+  sent once more, with the token `GET /api/v1/me` gives now. In LAN mode
+  the token lives in the process, so a restart of flux-retro (an upgrade, a
+  rollback, a pod moved) left every open page refusing each change until it
+  was loaded again. A second refusal is shown as the first was.
+- **UI-33** Under sign-in, when a user may see no workload at all, the
+  page says whom Kubernetes was asked about: the user name and the groups
+  as they came from the identity provider, or that there were none. The
+  Deploy view's empty list says it in a sentence; Setup's push step adds it
+  as a fix, with the `kubectl auth can-i` command that asks Kubernetes the
+  same question, each word quoted where a shell would split it. A binding
+  that names a group otherwise than the provider writes it (with hyphens
+  where the provider sends underscores, say) leaves the page empty with no
+  other sign. In LAN mode and with login off there is one user, and nothing
+  is said.
 - **UI-25** Setup shows each entry of the push step (WEB-23) with its
   state in words ("can push", "no credentials", "secret not readable",
   "read-only key", "last commit refused", "check failed") and one sentence saying whose

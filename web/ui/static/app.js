@@ -48,6 +48,12 @@ function icon(name, { label = "", cls = "" } = {}) {
   return svg;
 }
 
+// What flux-retro is, beside its name on every view (UI-29). It is filled in
+// here, before anything is asked of the API, so it is there whatever follows.
+$("about").textContent = L.ABOUT.label;
+$("about").title = L.ABOUT.title;
+$("about").href = L.ABOUT.link;
+
 const state = {
   me: null,
   workloads: [],
@@ -113,7 +119,19 @@ async function api(method, path, body) {
   return data;
 }
 
-const send = (req) => api(req.method, req.path, req.body);
+// A change is sent with the page's CSRF token. If flux-retro restarted since
+// the page loaded and refuses that token, the page takes the current one and
+// sends the change again, once (UI-32).
+async function change(method, path, body) {
+  return L.withFreshToken(
+    () => api(method, path, body),
+    async () => {
+      state.me = await api("GET", "/api/v1/me");
+    },
+  );
+}
+
+const send = (req) => (req.method === "GET" ? api : change)(req.method, req.path, req.body);
 
 // ---- loading ----
 
@@ -277,7 +295,7 @@ function renderDeploy(sv) {
         { class: "empty" },
         sv.cta
           ? "Nothing to deploy yet. The setup guide says what is missing."
-          : "No Deployments to show. Either none exist in the watched namespaces, or you may not list Deployments in any of them.",
+          : ["No Deployments to show. Either none exist in the watched namespaces, or you may not list Deployments in any of them.", L.askedAbout(state.me)].filter(Boolean).join(" "),
       ),
     );
     return;
@@ -1464,10 +1482,11 @@ document.addEventListener("visibilitychange", () => {
 });
 
 $("logout").addEventListener("click", async () => {
+  let next = "/";
   try {
-    await api("POST", "/auth/logout");
+    next = L.afterSignOut(await api("POST", "/auth/logout"));
   } finally {
-    location.assign("/");
+    location.assign(next);
   }
 });
 

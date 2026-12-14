@@ -25,6 +25,8 @@ type User struct {
 // Session is what the session cookie holds: identity and expiry, never the
 // provider's tokens (AUTH-3).
 type Session struct {
+	// ID names the session, so that signing out can end it (AUTH-11).
+	ID      string    `json:"id,omitempty"`
 	User    User      `json:"user"`
 	CSRF    string    `json:"csrf"`
 	Expires time.Time `json:"expires"`

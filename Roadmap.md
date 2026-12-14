@@ -10,7 +10,7 @@ cluster; each section says what that check is.
 | [0.0.2](#002) | Reachable on a home network: Gateway API, LAN mode | Released |
 | [0.1.0](#010) | Automate HelmReleases | Released; [how it was checked](#before-it-is-released) |
 | [0.1.1](#011) | Track all, and the rough edges 0.1.0 leaves | Released |
-| [0.2.0](#020) | Sign-in with Pocket ID, over TLS; what this project is | Planned |
+| [0.2.0](#020) | Sign-in with Pocket ID, over TLS; what this project is | In candidates |
 | [0.3.0](#030) | StatefulSets, DaemonSets and CronJobs | Planned |
 | [0.4.0](#040) | From `flux bootstrap` to the Flux Operator; push to a review branch | Planned |
 
@@ -800,6 +800,35 @@ and not a release before it, is where the project states its purpose plainly.
 - **Leaving.** The guide ends with how to remove flux-retro and keep the
   automation: the objects and markers it made are plain Flux and go on
   working without it.
+
+**Where it stands.** Written, each part by itself, and merged onto 0.1.1.
+Reading it where the parts meet found two old faults that sign-in makes
+matter: a return address with a tab in it led a browser to another host
+after sign-in, and a name or an address a person typed at the issuer went
+into commits as it came, line breaks and all. Both are mended (AUTH-6,
+AUTH-15); an address the issuer has not verified no longer signs commits.
+The chart can also give the pod host aliases (DEP-16), for an issuer whose
+name resolves inside a cluster to an address it cannot reach. `make
+e2e-oidc` passes against Pocket ID 3.0.0, and so does `make e2e`.
+
+**The check on the cluster.** The test cluster now serves flux-retro over
+HTTPS only, on a Gateway listener its router does not forward, with a
+Let's Encrypt certificate; plain HTTP has no route to it. The owner made
+the Pocket ID application and signed in with a passkey, from the address
+browsers use, the pod reaching Pocket ID under the same name through the
+chart's host aliases. The first sign-in showed nothing, and nothing said
+why: Pocket ID sent the group as `flux_retro_admins`, the Name it had
+filled in from the friendly name, and the binding named
+`flux-retro-admins`. With the binding mended the owner saw every row. So
+0.2.0 also says whom Kubernetes was asked about where a person may see
+nothing (UI-33), logs each sign-in with the user name and groups (AUTH-16),
+and the guide gives Pocket ID's rule for the Name.
+
+There is one person on that cluster. That two people in different groups
+see different namespaces, that a write without permission is refused, and
+that signing out ends both sessions rest on `make e2e-oidc`, which signs
+two people in through Pocket ID 3.0.0; signing out was not tried on the
+cluster.
 
 ## 0.3.0
 

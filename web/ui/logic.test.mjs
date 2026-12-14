@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  withFreshToken,
+  askedAbout,
   ago,
   authBadge,
   automationRequest,
@@ -889,6 +891,22 @@ test("UI-7 UI-11 UI-12 views and the open workload live in the address", () => {
   assert.equal(routeTo("deploy", "shop/pod info"), "#/deploy/shop/pod%20info");
   assert.equal(routeTo("history"), "#/history");
   assert.deepEqual(parseRoute(routeTo("deploy", "a b/c")), { view: "deploy", workload: "a b/c" });
+});
+
+// An import of its own, so that the list at the top is not a place where
+// every new test meets.
+import { afterSignOut } from "./static/logic.js";
+
+test("AUTH-12 after sign-out the page goes where the server says, and to itself otherwise", () => {
+  const issuer = "https://id.example.com/api/oidc/end-session?client_id=flux-retro&id_token_hint=a.b.c";
+  assert.equal(afterSignOut({ redirect: issuer }), issuer);
+  // No end_session_endpoint: the server answers 204, which api() turns into {}.
+  assert.equal(afterSignOut({}), "/");
+  assert.equal(afterSignOut(undefined), "/");
+  // Only a web address is followed.
+  for (const bad of ["javascript:alert(1)", "data:text/html,x", "//id.example.com/x", "/auth/login", "", 7, null, {}]) {
+    assert.equal(afterSignOut({ redirect: bad }), "/", String(bad));
+  }
 });
 
 test("UI-13 with no sign-in the page says which mode it is in", () => {
@@ -1861,4 +1879,58 @@ test("UI-27 UI-30 an image the values name in a shape that is not read is no tag
 
   // An update that is not offered at all is not among those "Update all" leaves out.
   assert.deepEqual(releaseLeftOut([w]), []);
+});
+
+// ---- UI-29: what this is ----
+
+import { ABOUT } from "./static/logic.js";
+
+test("UI-29 the page says what flux-retro is, and links to doing it without", () => {
+  assert.equal(ABOUT.label, "vibe coded");
+  // What the label means is on it: a prop, not a product, for what Flux has.
+  for (const said of [/theatrical prop/, /training wheels/, /ships inside Flux/, /not offered as a product/, /best effort/, /maintained/]) {
+    assert.match(ABOUT.title, said);
+  }
+  assert.equal(ABOUT.link, "https://github.com/kingdonb/flux-retro/blob/main/docs/without-flux-retro.md");
+  // It is the same whoever is signed in, and before anyone is: it takes nothing.
+  assert.ok(Object.isFrozen(ABOUT));
+});
+
+test("UI-32 a change refused for its CSRF token is sent again once, with the current token", async () => {
+  const refused = Object.assign(new Error("missing or wrong X-CSRF-Token"), { status: 403, code: "CSRF" });
+  let token = "old";
+  const calls = [];
+  const call = async () => {
+    calls.push(token);
+    if (token === "old") throw refused;
+    return { ok: true };
+  };
+  assert.deepEqual(await withFreshToken(call, async () => { token = "new"; }), { ok: true });
+  assert.deepEqual(calls, ["old", "new"]);
+
+  // Refused again: shown, not tried a third time.
+  let tries = 0;
+  await assert.rejects(withFreshToken(async () => { tries++; throw refused; }, async () => {}), /X-CSRF-Token/);
+  assert.equal(tries, 2);
+
+  // Any other refusal is not retried, and the token is not fetched.
+  let refreshed = false;
+  for (const err of [{ status: 403, code: "Forbidden" }, { status: 409, code: "CSRF" }, { status: 500, code: "Error" }]) {
+    tries = 0;
+    await assert.rejects(withFreshToken(async () => { tries++; throw Object.assign(new Error("no"), err); }, async () => { refreshed = true; }));
+    assert.equal(tries, 1);
+  }
+  assert.equal(refreshed, false);
+});
+
+test("UI-33 an empty list under sign-in names whom Kubernetes was asked about", () => {
+  assert.equal(
+    askedAbout({ authMode: "oidc", username: "kim", groups: ["flux_retro_admins", "ops"] }),
+    "You are signed in as kim, in the groups flux_retro_admins, ops. Setup shows how to check what Kubernetes lets them see.",
+  );
+  assert.match(askedAbout({ authMode: "oidc", username: "kim", groups: null }), /signed in as kim, in no group\./);
+  // One user in LAN mode and with login off: nothing to say.
+  assert.equal(askedAbout({ authMode: "lan", username: "lan@localhost", groups: [] }), "");
+  assert.equal(askedAbout({ authMode: "none", username: "admin" }), "");
+  assert.equal(askedAbout(null), "");
 });

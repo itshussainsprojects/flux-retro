@@ -2,6 +2,19 @@
 // listed, which controls are usable and why, what a confirmation says, what a
 // request looks like — lives here so it can be tested with `node --test`.
 
+// ABOUT is what every view says about flux-retro itself, beside its name
+// (UI-29): a label, what the label means, and where the same automation is
+// written by hand. It is the same for everyone and takes nothing from the
+// API.
+export const ABOUT = Object.freeze({
+  label: "vibe coded",
+  title:
+    "flux-retro is vibe coded: a theatrical prop, training wheels for the image automation that ships inside Flux. " +
+    "It is not offered as a product to depend on. Help with it is best effort, and nobody should plan around it being maintained. " +
+    "This link shows how to do the same without flux-retro.",
+  link: "https://github.com/kingdonb/flux-retro/blob/main/docs/without-flux-retro.md",
+});
+
 export const DEFAULT_POLICY = "semver:*";
 
 export const STATUS_LABELS = {
@@ -1570,6 +1583,15 @@ export function authBadge(me) {
   return null;
 }
 
+// afterSignOut is where the page goes once it has signed out (AUTH-12): the
+// address the server names, which is the issuer's, so that the session ends
+// there too, and its own page otherwise. Only an http or https address is
+// followed.
+export function afterSignOut(answer) {
+  const next = answer && answer.redirect;
+  return typeof next === "string" && /^https?:\/\//i.test(next) ? next : "/";
+}
+
 // ---- routing ----
 
 // parseRoute reads the location hash. An empty hash is the landing view,
@@ -1585,4 +1607,30 @@ export function parseRoute(hash, setup) {
 export function routeTo(view, workload) {
   if (view === "deploy" && workload) return `#/deploy/${workload.split("/").map(encodeURIComponent).join("/")}`;
   return `#/${view}`;
+}
+
+// withFreshToken makes a change, and when flux-retro refuses it for its CSRF
+// token asks for the current one and makes it once more (UI-32). A restart
+// of flux-retro (an upgrade, a rollback, a pod moved) makes the token an
+// open page holds out of date in LAN mode, where it lives in the process.
+// The token is read from flux-retro's own address, which another site cannot
+// do, so a second try is no weaker than the first.
+export async function withFreshToken(call, refresh) {
+  try {
+    return await call();
+  } catch (err) {
+    if (!err || err.status !== 403 || err.code !== "CSRF") throw err;
+    await refresh();
+    return call();
+  }
+}
+
+// askedAbout says, under an empty list, whom Kubernetes was asked about
+// (UI-33): a binding that writes a group's name otherwise than the identity
+// provider does shows nothing, and gives no other sign. Only for sign-in:
+// in LAN mode and with login off there is one user, flux-retro's own.
+export function askedAbout(me) {
+  if (!me || me.authMode !== "oidc" || !me.username) return "";
+  const groups = me.groups && me.groups.length ? `in the groups ${me.groups.join(", ")}` : "in no group";
+  return `You are signed in as ${me.username}, ${groups}. Setup shows how to check what Kubernetes lets them see.`;
 }

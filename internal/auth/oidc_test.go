@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-logr/logr/funcr"
 )
 
 // idp is a minimal OpenID Connect provider: discovery, JWKS and a token
@@ -30,6 +32,11 @@ type idp struct {
 	// knobs
 	omitIDToken bool
 	signWith    *rsa.PrivateKey
+	// endSession makes the discovery document name an end_session_endpoint.
+	// Discovery is read once, so set it before newApp.
+	endSession bool
+	// lastIDToken is the ID token most recently issued.
+	lastIDToken string
 }
 
 type issued struct {
@@ -37,7 +44,11 @@ type issued struct {
 	claims    map[string]any
 }
 
-func newIDP(t *testing.T) *idp {
+func newIDP(t *testing.T) *idp { return startIDP(t, httptest.NewServer) }
+
+// startIDP serves the provider with start: httptest.NewServer, or
+// httptest.NewTLSServer for one whose certificate no system trusts.
+func startIDP(t *testing.T, start func(http.Handler) *httptest.Server) *idp {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -45,13 +56,17 @@ func newIDP(t *testing.T) *idp {
 	p := &idp{t: t, key: key, codes: map[string]issued{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		doc := map[string]any{
 			"issuer":                                p.srv.URL,
 			"authorization_endpoint":                p.srv.URL + "/authorize",
 			"token_endpoint":                        p.srv.URL + "/token",
 			"jwks_uri":                              p.srv.URL + "/keys",
 			"id_token_signing_alg_values_supported": []string{"RS256"},
-		})
+		}
+		if p.endSession {
+			doc["end_session_endpoint"] = p.srv.URL + "/end-session"
+		}
+		_ = json.NewEncoder(w).Encode(doc)
 	})
 	mux.HandleFunc("/keys", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{
@@ -77,12 +92,13 @@ func newIDP(t *testing.T) *idp {
 		p.tokens++
 		resp := map[string]any{"access_token": "at", "token_type": "Bearer", "expires_in": 3600}
 		if !p.omitIDToken {
-			resp["id_token"] = p.sign(code.claims)
+			p.lastIDToken = p.sign(code.claims)
+			resp["id_token"] = p.lastIDToken
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
 	})
-	p.srv = httptest.NewServer(mux)
+	p.srv = start(mux)
 	t.Cleanup(p.srv.Close)
 	return p
 }
@@ -117,6 +133,17 @@ type app struct {
 
 func newApp(t *testing.T, p *idp, mutate func(*Config)) *app {
 	t.Helper()
+	a, err := startApp(t, p, mutate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// startApp is newApp for the tests that expect the authenticator to refuse
+// its configuration.
+func startApp(t *testing.T, p *idp, mutate func(*Config)) (*app, error) {
+	t.Helper()
 	a := &app{t: t, idp: p}
 	mux := http.NewServeMux()
 	a.srv = httptest.NewServer(mux)
@@ -132,7 +159,7 @@ func newApp(t *testing.T, p *idp, mutate func(*Config)) *app {
 	sealer, _ := NewSealer(RandomKey())
 	o, err := NewOIDC(context.Background(), cfg, sealer)
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	a.oidc = o
 	o.Register(mux)
@@ -147,7 +174,7 @@ func newApp(t *testing.T, p *idp, mutate func(*Config)) *app {
 
 	jar, _ := cookiejar.New(nil)
 	a.client = &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return a
+	return a, nil
 }
 
 func (a *app) get(path string) *http.Response {
@@ -296,7 +323,7 @@ func TestLoginFlow(t *testing.T) {
 		if got := resp.Header.Get("Location"); got != "/?filter=prod" {
 			t.Fatalf("Location = %q", got)
 		}
-		for _, evil := range []string{"https://evil.example", "//evil.example", "/\\evil.example", "javascript:alert(1)", "", "/auth/login"} {
+		for _, evil := range []string{"https://evil.example", "//evil.example", "/\\evil.example", "javascript:alert(1)", "", "/auth/login", "/\t/evil.example", "/\n/evil.example", "/\x7f/evil.example"} {
 			if got := SafeReturnTo(evil); got != "/" {
 				t.Errorf("SafeReturnTo(%q) = %q", evil, got)
 			}
@@ -416,7 +443,8 @@ func TestClaimMapping(t *testing.T) {
 		if status != http.StatusOK {
 			t.Fatalf("whoami = %d", status)
 		}
-		if s.User.Username != "oidc:jane" || strings.Join(s.User.Groups, ",") != "oidc:admin" || s.User.Email != "jane@example.com" {
+		if s.User.Username != "oidc:jane" || strings.Join(s.User.Groups, ",") != "oidc:admin" || s.User.Email != "" {
+			// The address is not verified, so it is not used (AUTH-15).
 			t.Fatalf("user = %+v", s.User)
 		}
 	})
@@ -430,6 +458,31 @@ func TestClaimMapping(t *testing.T) {
 		a.login(map[string]any{"groups": nil, "name": nil})
 		if s, _ := a.whoami(); len(s.User.Groups) != 0 || s.User.Name != "jane@example.com" {
 			t.Fatalf("user = %+v", s.User)
+		}
+	})
+	t.Run("AUTH-16 a sign-in is logged with the user name and groups, and nothing else", func(t *testing.T) {
+		var lines []string
+		log := funcr.New(func(prefix, args string) { lines = append(lines, args) }, funcr.Options{})
+		a := newApp(t, p, func(c *Config) {
+			c.UsernameClaim, c.GroupsPrefix, c.Log = "preferred_username", "oidc:", log
+		})
+		a.login(map[string]any{"preferred_username": "kim", "groups": []string{"flux_retro_admins"}, "email": "kim@example.com"})
+		if len(lines) != 1 {
+			t.Fatalf("lines = %q", lines)
+		}
+		for _, want := range []string{`"signed in"`, `"username"="kim"`, `"groups"=["oidc:flux_retro_admins"]`} {
+			if !strings.Contains(lines[0], want) {
+				t.Errorf("line lacks %s: %s", want, lines[0])
+			}
+		}
+		if strings.Contains(lines[0], "kim@example.com") || strings.Contains(lines[0], "s3cret") {
+			t.Errorf("line says more than who: %s", lines[0])
+		}
+		// A refused sign-in is not one.
+		lines = nil
+		a = newApp(t, p, func(c *Config) { c.UsernameClaim, c.Log = "preferred_username", log })
+		if resp := a.login(map[string]any{"preferred_username": ""}); resp.StatusCode != http.StatusForbidden || len(lines) != 0 {
+			t.Fatalf("status = %d, lines = %q", resp.StatusCode, lines)
 		}
 	})
 	t.Run("AUTH-3 a session too large for a cookie is refused, not silently dropped", func(t *testing.T) {
