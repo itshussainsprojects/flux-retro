@@ -84,8 +84,9 @@ func (w *Workload) Namespace() string { return w.Object.GetNamespace() }
 func (w *Workload) Name() string      { return w.Object.GetName() }
 
 // ID names the workload within its namespace: a Deployment by its name, as
-// ever, and other kinds with their kind in front, since a chart and the
-// Deployment it renders often share a name.
+// ever, and other kinds with their kind in front ("StatefulSet/web"), since
+// a chart and the Deployment it renders often share a name, and a
+// StatefulSet and a Deployment may.
 func (w *Workload) ID() string { return WorkloadID(w.Kind, w.Name()) }
 
 // WorkloadID is the ID of a workload of the given kind and name.
@@ -102,7 +103,8 @@ func (w *Workload) String() string {
 }
 
 // Label names the workload in a sentence such as a commit's subject. A
-// Deployment goes by its name alone, as it always has.
+// Deployment goes by its name alone, as it always has; the other pod kinds
+// by their word and name, such as "statefulset shop/db" (CTL-21).
 func (w *Workload) Label() string {
 	name := w.Namespace() + "/" + w.Name()
 	switch w.Kind {
@@ -110,6 +112,11 @@ func (w *Workload) Label() string {
 		return "chart " + name
 	case KindInstance:
 		return "Flux " + name
+	case KindDeployment:
+		return name
+	}
+	if k, ok := PodKindOf(w.Kind); ok {
+		return k.Word + " " + name
 	}
 	return name
 }
@@ -134,32 +141,55 @@ func (w *Workload) Pinned() bool { return w.Follows == "" && w.Reason == "" }
 // FLX-18).
 func (w *Workload) RegistryAuth() RegistryAuth { return w.auth }
 
-// policyBase starts the name of a line's policies. For a chart or a
-// FluxInstance it is "<object>.<line>": a container's name cannot hold a
-// dot, so that is not a name ImagePolicyName produces for a Deployment.
-func policyBase(kind, name, line string) string {
-	if kind == "" || kind == KindDeployment {
-		return name + "-" + line
+// policyBase starts the name of a line's policies, and suffix ends it. No
+// two kinds can have a policy of one name:
+//
+//   - a Deployment's is "<name>-<container>", as it has always been. A
+//     container's name cannot hold a dot, so the name ends in none of the
+//     suffixes below;
+//   - a StatefulSet's, DaemonSet's or CronJob's is that with ".statefulset",
+//     ".daemonset" or ".cronjob" after it (FLX-22);
+//   - a chart's or a FluxInstance's is "<object>.<line>", which ends in
+//     ".chart" or ".flux" (FLX-18).
+func policyBase(kind, name, line string) (base, suffix string) {
+	switch {
+	case kind == "" || kind == KindDeployment:
+		return name + "-" + line, ""
+	case IsPodKind(kind):
+		k, _ := PodKindOf(kind)
+		return name + "-" + line, "." + k.Word
 	}
-	return name + "." + line
+	return name + "." + line, ""
 }
 
 // PolicyNameFor is the ImagePolicy for one line of a workload of the given
-// kind and name (FLX-5, FLX-18).
+// kind and name (FLX-5, FLX-18, FLX-22).
 func PolicyNameFor(kind, name, line string) string {
-	return clip(policyBase(kind, name, line), "")
+	base, suffix := policyBase(kind, name, line)
+	return clip(base+suffix, suffix)
 }
 
-// PolicyName is the ImagePolicy for one line of the workload (FLX-5, FLX-18).
+// NewestPolicyNameFor is the policy that looks past the line's own (FLX-17).
+func NewestPolicyNameFor(kind, name, line string) string {
+	base, suffix := policyBase(kind, name, line)
+	suffix += newestSuffix
+	return clip(base+suffix, suffix)
+}
+
+// PolicyName is the ImagePolicy for one line of the workload (FLX-5,
+// FLX-18, FLX-22).
 func (w *Workload) PolicyName(line string) string {
 	return PolicyNameFor(w.Kind, w.Name(), line)
 }
 
 // NewestPolicyName is the policy that looks past the line's own (FLX-17).
 func (w *Workload) NewestPolicyName(line string) string {
-	return clip(policyBase(w.Kind, w.Name(), line)+newestSuffix, newestSuffix)
+	return NewestPolicyNameFor(w.Kind, w.Name(), line)
 }
 
+// clip keeps a name within what Kubernetes allows. A name that is too long
+// is cut and given a hash of the whole; its suffix, which says what kind of
+// policy it is, is kept.
 func clip(name, suffix string) string {
 	if len(name) <= 253 {
 		return name
@@ -168,11 +198,11 @@ func clip(name, suffix string) string {
 }
 
 func (w *Workload) owner() metav1.OwnerReference {
+	// An object read through a typed client carries no kind of its own.
 	gvk := w.Object.GetObjectKind().GroupVersionKind()
-	switch w.Kind {
-	case KindDeployment:
-		gvk = appsv1.SchemeGroupVersion.WithKind(KindDeployment)
-	case KindChart:
+	if k, ok := PodKindOf(w.Kind); ok {
+		gvk = k.GVK
+	} else if w.Kind == KindChart {
 		gvk = sourcev1.GroupVersion.WithKind(sourcev1.OCIRepositoryKind)
 	}
 	return metav1.OwnerReference{
@@ -264,9 +294,9 @@ func InstanceRunning(u *unstructured.Unstructured) string {
 
 // Release names the HelmRelease whose chart rendered the workload, by the
 // labels helm-controller puts on what it renders (DSC-2). It is empty for
-// anything that is not such a Deployment.
+// anything that is not such a pod workload.
 func (w *Workload) Release() types.NamespacedName {
-	if w.Kind != KindDeployment {
+	if !IsPodKind(w.Kind) {
 		return types.NamespacedName{}
 	}
 	labels := w.Object.GetLabels()
@@ -278,31 +308,41 @@ func (w *Workload) Release() types.NamespacedName {
 }
 
 // Holder is the line that holds a place in a HelmRelease's values: a
-// container of a Deployment, whose ImagePolicy the marker there names
+// container of a pod workload, whose ImagePolicy the marker there names
 // (DSC-17).
 type Holder struct {
-	Deployment string
-	Container  string
+	// Kind is the pod workload's kind; "" is a Deployment.
+	Kind      string
+	Name      string
+	Container string
 }
 
-func (h Holder) String() string { return h.Deployment + "/" + h.Container }
+// String names the holder as FLX-21 has it: "<deployment>/<container>", and
+// for another kind with its word in front, "statefulset <name>/<container>".
+func (h Holder) String() string {
+	if k, ok := PodKindOf(h.Kind); ok && h.Kind != KindDeployment {
+		return k.Word + " " + h.Name + "/" + h.Container
+	}
+	return h.Name + "/" + h.Container
+}
 
-// PolicyName is the holder's ImagePolicy (FLX-5).
+// PolicyName is the holder's ImagePolicy (FLX-5, FLX-22).
 func (h Holder) PolicyName() string {
-	return PolicyNameFor(KindDeployment, h.Deployment, h.Container)
+	return PolicyNameFor(h.Kind, h.Name, h.Container)
 }
 
 // NewestPolicyName is the holder's policy that looks past its own (FLX-17).
 func (h Holder) NewestPolicyName() string {
-	return clip(policyBase(KindDeployment, h.Deployment, h.Container)+newestSuffix, newestSuffix)
+	return NewestPolicyNameFor(h.Kind, h.Name, h.Container)
 }
 
 // SharedLines says which lines share their place in a HelmRelease's values
 // with a line that comes before them (DSC-17). A HelmRelease's values are
 // searched by image, so containers that one release renders into one
 // namespace and that run the same image at the same tag lead to one place.
-// The first holds it, with Deployments taken by name and the lines of one in
-// the order given; the others share it. lines gives, for a workload, the
+// The first holds it, with workloads taken by name, those of one name by
+// kind (as ListPods has them) and the lines of one in the order given; the
+// others share it. lines gives, for a workload, the
 // lines that get a policy. The result holds, for each workload that shares,
 // its sharing lines and the holder of each.
 func SharedLines(workloads []*Workload, lines func(*Workload) []string) map[*Workload]map[string]Holder {
@@ -313,17 +353,12 @@ func SharedLines(workloads []*Workload, lines func(*Workload) []string) map[*Wor
 	}
 	var rendered []*Workload
 	for _, w := range workloads {
-		// Nothing is generated for a Deployment that is being deleted.
+		// Nothing is generated for a workload that is being deleted.
 		if w.Release().Name != "" && w.Object.GetDeletionTimestamp() == nil {
 			rendered = append(rendered, w)
 		}
 	}
-	sort.SliceStable(rendered, func(i, j int) bool {
-		if rendered[i].Namespace() != rendered[j].Namespace() {
-			return rendered[i].Namespace() < rendered[j].Namespace()
-		}
-		return rendered[i].Name() < rendered[j].Name()
-	})
+	sort.SliceStable(rendered, func(i, j int) bool { return podsBefore(rendered[i], rendered[j]) })
 	held := map[place]Holder{}
 	out := map[*Workload]map[string]Holder{}
 	for _, w := range rendered {
@@ -335,7 +370,7 @@ func SharedLines(workloads []*Workload, lines func(*Workload) []string) map[*Wor
 			at := place{namespace: w.Namespace(), release: w.Release(), image: imageref.Ref{Name: ref.Name, Tag: ref.Tag}}
 			holder, taken := held[at]
 			if !taken {
-				held[at] = Holder{Deployment: w.Name(), Container: line}
+				held[at] = Holder{Kind: w.Kind, Name: w.Name(), Container: line}
 				continue
 			}
 			if out[w] == nil {
@@ -350,8 +385,8 @@ func SharedLines(workloads []*Workload, lines func(*Workload) []string) map[*Wor
 // Intent returns the annotations that say what is wanted for the workload
 // (ANN-18, ANN-19).
 func (w *Workload) Intent(ctx context.Context, c client.Reader) (map[string]string, error) {
-	if d, ok := w.Object.(*appsv1.Deployment); ok {
-		return Intent(ctx, c, d)
+	if IsPodKind(w.Kind) {
+		return Intent(ctx, c, w.Object)
 	}
 	return w.Object.GetAnnotations(), nil
 }
@@ -378,21 +413,32 @@ func (w *Workload) settled() bool {
 }
 
 // Discover traces the workload to its Kustomization and GitRepository
-// (DSC-1, DSC-2, DSC-10).
+// (DSC-1, DSC-2, DSC-10, DSC-20).
 func (w *Workload) Discover(ctx context.Context, c client.Reader) (Source, error) {
-	if d, ok := w.Object.(*appsv1.Deployment); ok {
-		return Discover(ctx, c, d)
+	if IsPodKind(w.Kind) {
+		return Discover(ctx, c, w.Object)
 	}
 	return trace(ctx, c, Source{}, w.Object.GetLabels(), w.settled())
 }
 
 // TargetFor is what the Git writer needs to find the workload's lines in
-// this source.
+// this source: the workload's own document, or for a pod workload that a
+// chart renders the HelmRelease, together with the images its containers
+// run (LOC-12, LOC-13).
 func (s Source) TargetFor(creds gitops.Credentials, w *Workload) gitops.Target {
-	if d, ok := w.Object.(*appsv1.Deployment); ok {
-		return s.Target(creds, d)
+	t := gitops.Target{Repo: s.RepoRef(), Creds: creds, Source: s.Locate, Namespace: w.Namespace(), Name: w.Name()}
+	if w.Kind != KindDeployment {
+		// A Deployment is what the locator looks for when no kind is named.
+		t.Kind = w.Kind
 	}
-	return gitops.Target{Repo: s.RepoRef(), Creds: creds, Source: s.Locate, Kind: w.Kind, Namespace: w.Namespace(), Name: w.Name()}
+	if IsPodKind(w.Kind) && s.HelmRelease.Name != "" {
+		rel := &gitops.Release{Namespace: s.HelmRelease.Namespace, Name: s.HelmRelease.Name, Images: map[string]string{}}
+		for line, image := range w.Images {
+			rel.Images[line] = image
+		}
+		t.Release = rel
+	}
+	return t
 }
 
 // IsChart reports whether an OCIRepository holds a Helm chart: a HelmRelease

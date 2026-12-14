@@ -328,8 +328,8 @@ func (r *Reconciler) generate(ctx context.Context, p *pass, w *workload, shares 
 			if intent.Tracked {
 				expr, _ := intent.PolicyExpr(holder.Container)
 				w.report.Note(c, ReasonSharedLine, fmt.Sprintf(
-					"updated together with container %s of Deployment %s/%s: both run %s and are rendered by HelmRelease %s, whose values hold one line for that image. The line follows ImagePolicy %s/%s (%s); no second policy or marker is made",
-					holder.Container, p.ns, holder.Deployment, wl.Images[c], wl.Release(), p.ns, holder.PolicyName(), expr))
+					"updated together with container %s of %s %s/%s: both run %s and are rendered by HelmRelease %s, whose values hold one line for that image. The line follows ImagePolicy %s/%s (%s); no second policy or marker is made",
+					holder.Container, holder.Kind, p.ns, holder.Name, wl.Images[c], wl.Release(), p.ns, holder.PolicyName(), expr))
 			}
 			continue
 		}

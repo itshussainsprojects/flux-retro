@@ -162,8 +162,8 @@ func TestSharedLines(t *testing.T) {
 		got := flux.SharedLines([]*flux.Workload{worker, web}, regular)
 		want(t, got, web, nil)
 		want(t, got, worker, map[string]flux.Holder{
-			"app":   {Deployment: "web", Container: "app"},
-			"cache": {Deployment: "web", Container: "cache"},
+			"app":   {Kind: "Deployment", Name: "web", Container: "app"},
+			"cache": {Kind: "Deployment", Name: "web", Container: "cache"},
 		})
 		if h := got[worker]["app"]; h.PolicyName() != "web-app" || h.String() != "web/app" {
 			t.Fatalf("holder = %+v, policy %s", h, h.PolicyName())
@@ -173,14 +173,14 @@ func TestSharedLines(t *testing.T) {
 	t.Run("DSC-17 two containers of one Deployment share too, in the order they are selected", func(t *testing.T) {
 		web := rendered("web")
 		got := flux.SharedLines([]*flux.Workload{web}, all)
-		want(t, got, web, map[string]flux.Holder{"migrate": {Deployment: "web", Container: "app"}})
+		want(t, got, web, map[string]flux.Holder{"migrate": {Kind: "Deployment", Name: "web", Container: "app"}})
 	})
 
 	t.Run("DSC-17 only containers that get a policy hold or share", func(t *testing.T) {
 		web, worker := rendered("web"), rendered("worker")
 		// The annotations select the cache alone.
 		got := flux.SharedLines([]*flux.Workload{web, worker}, func(w *flux.Workload) []string { return []string{"cache"} })
-		want(t, got, worker, map[string]flux.Holder{"cache": {Deployment: "web", Container: "cache"}})
+		want(t, got, worker, map[string]flux.Holder{"cache": {Kind: "Deployment", Name: "web", Container: "cache"}})
 		// Nothing of web is selected: worker holds its own.
 		got = flux.SharedLines([]*flux.Workload{web, worker}, func(w *flux.Workload) []string {
 			if w.Name() == "web" {
@@ -197,7 +197,7 @@ func TestSharedLines(t *testing.T) {
 			return strings.Replace(m, "- name: app\n          image: ghcr.io/stefanprodan/podinfo:6.5.0", "- name: app\n          image: ghcr.io/stefanprodan/podinfo:6.4.0", 1)
 		})
 		got := flux.SharedLines([]*flux.Workload{web, older}, regular)
-		want(t, got, older, map[string]flux.Holder{"cache": {Deployment: "web", Container: "cache"}})
+		want(t, got, older, map[string]flux.Holder{"cache": {Kind: "Deployment", Name: "web", Container: "cache"}})
 
 		other := rendered("worker")
 		other.Object.GetLabels()[flux.HelmNameLabel] = "another"
