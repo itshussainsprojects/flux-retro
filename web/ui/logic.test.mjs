@@ -74,6 +74,9 @@ import {
   releaseChoice,
   releaseDetail,
   oneWayNote,
+  releaseFailure,
+  syncWord,
+  writeBlock,
 } from "./static/logic.js";
 
 function workload(over = {}) {
@@ -1440,4 +1443,60 @@ test("UI-25 Setup says whose credentials were checked, not which branch", () => 
   const d = detailView(workload({ source: { ...workload().source, pushWith: "flux-system/fleet-push" } }));
   assert.equal(d.source.pushWith, "flux-system/fleet-push");
   assert.equal(detailView(workload()).source.pushWith, "");
+});
+
+// ---- DSC-16, FLX-21 ----
+
+test("DSC-16 a release that has failed says so, and a pending change does not disable its controls", () => {
+  const source = { ...workload().source, helmRelease: "releases/podinfo" };
+  const failed = (over = {}) =>
+    workload({ inSync: false, source: { ...source, releaseFailed: "Helm upgrade failed for release default/podinfo: context deadline exceeded" }, ...over });
+  const w = failed({
+    pending: { action: "update", commit: "abc" },
+    reasons: [{ reason: "ReleaseFailed", message: "HelmRelease releases/podinfo failed: what the controller saw before" }],
+  });
+  assert.equal(releaseFailure(w), "HelmRelease releases/podinfo failed: Helm upgrade failed for release default/podinfo: context deadline exceeded");
+  // Said once, as the list saw it.
+  assert.deepEqual(notices(w), [{ level: "error", text: releaseFailure(w) }]);
+  assert.ok(workloadKinds(failed()).has("problems"));
+  // The change that is waited for may be the one that failed.
+  assert.equal(writeBlock(w), "");
+  const ctl = controls(w);
+  assert.ok(ctl.update.app.enabled && ctl.automate.enabled && ctl.lock.enabled);
+  assert.equal(updateCell(w, w.containers[0]).enabled, true);
+
+  // A release that is still being upgraded waits as before, and is no problem.
+  const busy = workload({ inSync: false, source, pending: { action: "update", commit: "abc" } });
+  assert.equal(releaseFailure(busy), "");
+  assert.deepEqual([syncWord(w), syncWord(busy), syncWord(workload({ source }))], ["the release failed", "not in sync yet", "in sync"]);
+  assert.match(writeBlock(busy), /waiting for Flux/);
+  assert.equal(updateCell(busy, busy.containers[0]).enabled, false);
+  assert.ok(!workloadKinds(busy).has("problems"));
+  assert.equal(releaseFailure(workload()), "");
+});
+
+test("FLX-21 a line that shares its place in the values names the line it is updated with, and is no problem", () => {
+  const source = { ...workload().source, helmRelease: "releases/podinfo" };
+  const message = "updated together with container app of Deployment default/podinfo: both run ghcr.io/stefanprodan/podinfo:6.5.0";
+  const holder = workload({ source });
+  const sharer = workload({
+    name: "podinfo-worker",
+    source,
+    reasons: [{ reason: "SharedLine", container: "app", message, info: true }],
+    containers: [{ ...workload().containers[0], sharedWith: "podinfo/app" }],
+  });
+  // The detail shows the reason; it is not an error, and the row keeps quiet about it.
+  assert.deepEqual(notices(sharer), [{ level: "info", text: `SharedLine (app): ${message}`, quiet: true }]);
+  assert.ok(!workloadKinds(sharer).has("problems"));
+  const [row] = rows([holder, sharer]);
+  assert.ok(!workloadKinds(row).has("problems"));
+  assert.deepEqual(
+    rowLines(row).map((l) => l.label),
+    ["image · podinfo/app", "image · podinfo-worker/app · updated with podinfo/app"],
+  );
+  assert.equal(detailView(sharer).containers[0].shared, "Updated together with podinfo/app, by its policy");
+  assert.equal(detailView(holder).containers[0].shared, "");
+  // What waits still shows on the row; what is refused is still a problem.
+  assert.equal(notices(workload({ reasons: [{ reason: "WaitingForSync", message: "not applied yet", waiting: true }] }))[0].quiet, undefined);
+  assert.ok(workloadKinds(workload({ reasons: [{ reason: "ForeignMarker", container: "app", message: "already marked" }] })).has("problems"));
 });

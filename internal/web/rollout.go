@@ -84,8 +84,14 @@ func (s *Server) rollout(ctx context.Context, ch change) []Rollout {
 				intent = &in
 			}
 			r := entry(m.Container, ByAutomation)
-			r.Policy, _ = intent.PolicyExpr(m.Container)
-			if p, err := intent.PolicyFor(m.Container); err == nil {
+			// A line that shares its place in the values is written by its
+			// holder's policy (FLX-21).
+			line := m.Container
+			if holder, ok := sub.shares[line]; ok {
+				line = holder.Container
+			}
+			r.Policy, _ = intent.PolicyExpr(line)
+			if p, err := intent.PolicyFor(line); err == nil {
 				r.To = s.selects(ctx, sub, m.Container, p)
 			}
 			r.Older = older(r.To, r.From)
@@ -102,7 +108,11 @@ func (s *Server) rollout(ctx context.Context, ch change) []Rollout {
 // evaluated since it last changed says nothing.
 func (s *Server) selects(ctx context.Context, sub *subject, container string, p annotations.Policy) string {
 	builder := flux.Builder{Annotations: s.Annotations}
-	for _, name := range []string{sub.w.PolicyName(container), sub.w.NewestPolicyName(container)} {
+	names := []string{sub.w.PolicyName(container), sub.w.NewestPolicyName(container)}
+	if holder, ok := sub.shares[container]; ok {
+		names = []string{holder.PolicyName(), holder.NewestPolicyName()}
+	}
+	for _, name := range names {
 		var have imagev1.ImagePolicy
 		if err := s.Reader.Get(ctx, types.NamespacedName{Namespace: sub.w.Namespace(), Name: name}, &have); err != nil {
 			continue

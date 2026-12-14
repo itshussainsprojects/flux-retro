@@ -19,6 +19,9 @@ type Reason struct {
 	Message   string `json:"message"`
 	// Waiting marks a transient state rather than a refusal.
 	Waiting bool `json:"waiting,omitempty"`
+	// Info marks a finding that is neither: how things are, with nothing
+	// refused and nothing to wait for (FLX-21).
+	Info bool `json:"info,omitempty"`
 }
 
 // Workload is what the controller last found for a workload.
@@ -36,6 +39,12 @@ func (w *Workload) Add(container, reason, message string) {
 // Wait records a transient state.
 func (w *Workload) Wait(reason, message string) {
 	w.Reasons = append(w.Reasons, Reason{Reason: reason, Message: message, Waiting: true})
+}
+
+// Note records how things are for a line: no refusal, and nothing to wait
+// for.
+func (w *Workload) Note(container, reason, message string) {
+	w.Reasons = append(w.Reasons, Reason{Container: container, Reason: reason, Message: message, Info: true})
 }
 
 // Signature identifies the set of findings, for change detection.

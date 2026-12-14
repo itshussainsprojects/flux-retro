@@ -47,6 +47,38 @@ How a Deployment is traced back to the Git repository that declares it.
   HelmRelease's `status.observedGeneration` equals its `metadata.generation`
   and its `Ready` condition is `True`. Until then the running image may still
   be the one from before the commit.
+- **DSC-16** *A release that has failed.* A HelmRelease that is not in sync
+  (DSC-9) is either still being upgraded or has *failed*, and helm-controller
+  says which, in the conditions it set for the HelmRelease as it now stands:
+  those whose `observedGeneration` equals `metadata.generation`. It has
+  failed when such a `Ready` condition is `False` for a reason that is
+  neither progress (`Progressing`) nor a wait for a dependency or for the
+  chart (a reason ending in `NotReady`). An attempt that failed and will be
+  repeated and one that was given up (`Stalled`) are both failed, rolled
+  back or not. While an attempt runs `Ready` is `Unknown`, and conditions
+  of an earlier generation say nothing, since helm-controller has not
+  looked yet: both are still upgrading. The failure's message is that of
+  the `Released` condition when it is `False`, followed by that of `Ready`
+  when it says something else, as it does after a rollback; otherwise that
+  of `Ready`. A failed release is not in sync, since what runs may be what
+  ran before the commit, and it is not waited for either (CTL-17). The
+  resolved source carries the message; a workload's `source` in WEB-2
+  reports it as `releaseFailed`; and the plan of a change to such a workload
+  (WEB-12) says in its `notes` that the release failed, with the message.
+  The row says that the release failed, with the message, ahead of a change
+  that is on its way, which may be the one that failed. The workload counts
+  among those with problems, and a change that is still pending (WEB-9) does
+  not disable its controls.
+- **DSC-17** *Lines that share a place in the values.* A HelmRelease's
+  values are searched by image (LOC-13), so containers that one HelmRelease
+  renders into one namespace and that run the same image at the same tag
+  lead to the same place there, whichever Deployments they are in. One of
+  them *holds* the place: the first, taking Deployments by name and the
+  containers of one in the order its annotations select them. The others
+  *share* it. Only containers that get a policy count (ANN-4, ANN-5,
+  FLX-13); a Deployment the annotations are invalid for (ANN-6) holds and
+  shares nothing. A container that runs the same image at another tag does
+  not share: something else decides its tag, and CTL-4 says so.
 - **DSC-18** *Values that an overlay patches.* A repository may keep a
   HelmRelease in a base and set values for each cluster in a kustomize
   overlay. The values LOC-13 searches are the ones kustomize leaves: the
@@ -231,6 +263,23 @@ All generated objects live in the workload's namespace, carry the label
   values (LOC-13) and names that policy, in the Deployment's namespace, in
   the form the site calls for (FLX-12). A marker Flux has already acted on,
   so that Git is ahead of what the chart has rolled out, is left as it is.
+- **FLX-21** A container that shares its place in the values (DSC-17) gets
+  no `ImagePolicy` of its own, neither that of FLX-5 nor that of FLX-17,
+  and no marker. The marker on the line names the holder's policy, and the
+  one commit Flux's automation makes there upgrades every Deployment that
+  shares the line. Such a container is not reported as `ForeignMarker`: the
+  controller reports `SharedLine` for it, which is not a refusal and is
+  emitted as a `Normal` Event. The message names the holder, the image, the
+  HelmRelease and the holder's policy with its expression. Among the
+  workload's reasons in WEB-2 it carries `info`: the UI shows it in the
+  detail and does not count it as a problem. In WEB-2 the container carries
+  `sharedWith`, the holder as `<deployment>/<container>`, and its policy,
+  latest tag, candidates and status are the holder's; an untracked
+  container carries it only where the holder has a policy (FLX-13). The row
+  names the holder on the container's line. A change made through a
+  Deployment that shares (WEB-4, WEB-5, WEB-11) sets and removes the
+  holder's marker, never one of its own. An `ImagePolicy` made for such a
+  container earlier is pruned (FLX-14).
 
 ### Charts and FluxInstances
 

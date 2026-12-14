@@ -31,13 +31,35 @@ with annotations.
 - **CTL-4** *Live equals Git.* Before setting a marker the controller requires
   that the image name and tag Git produces at the located site (LOC-10) equal
   the live container's image. Otherwise something the locator does not model
-  decides the image; it writes nothing and reports `ImageMismatch`.
+  decides the image; it writes nothing and reports `ImageMismatch`. For a
+  release that has failed, see CTL-17.
 - **CTL-5** *Sync guard.* The controller writes to Git for a workload only
   while its source is in sync (DSC-8) and the local clone's head is the synced
   revision. Otherwise the live annotations may not reflect Git yet; it waits
-  and reports `WaitingForSync`. The guard also holds at commit time: the
+  and reports `WaitingForSync`, except for a release that has failed
+  (CTL-17). The guard also holds at commit time: the
   commit is made only as a child of the synced revision, so if the branch
   moved after the check nothing is pushed and the controller waits again.
+- **CTL-17** *A release that has failed is not waited for.* Where the
+  Kustomization has applied the GitRepository's revision and the HelmRelease
+  has failed (DSC-16), the controller does not report `WaitingForSync` and
+  does not come back on a timer: the wait would not end, and what is held
+  back may be the marker that lets the release recover. It reports
+  `ReleaseFailed` with helm-controller's message and converges the markers
+  as for a workload in sync, with one difference: the tag is left out of
+  the comparison of CTL-4, because after a failed upgrade Git is ahead of
+  what runs, or what runs is what Helm rolled back to. The image's name is
+  still the one the values name (LOC-13). A marker set through the API for
+  such a workload (GIT-10, GIT-15) is compared the same way. Nothing is
+  written in a loop while the release stays failed. The controller writes
+  markers and never a tag. A marker that is in Git is not written again
+  (YML-2), so a reconcile that finds it makes no commit (GIT-2). A commit is
+  made only on the revision the Kustomization has applied (CTL-5), so after
+  its one commit the controller waits for that commit to be applied,
+  whatever the release does. The tag that repairs the release is written
+  once for each version the policy selects, by Flux's automation at the
+  marker, or by a person (WEB-6). The controller asks no HelmRelease to
+  reconcile.
 - **CTL-6** When a marker is confirmed present in Git for a container, the
   controller records that on the `ImagePolicy` with the annotation
   `P/marked: "true"`. The record is cleared once the marker is confirmed

@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -69,7 +70,14 @@ type Source struct {
 	InSync   bool // DSC-8
 	// AppliedSHA is the commit the Kustomization last applied.
 	AppliedSHA string
+	// ReleaseFailed is helm-controller's message when the HelmRelease has
+	// failed: it is then not in sync, and not on its way there (DSC-16).
+	ReleaseFailed string
 }
+
+// Applied reports whether the Kustomization has applied the revision the
+// GitRepository holds, whatever came of it afterwards.
+func (s Source) Applied() bool { return s.SHA != "" && s.AppliedSHA == s.SHA }
 
 // Writable reports whether the workload can be written back to Git.
 func (s Source) Writable() bool { return s.Reason == "" }
@@ -148,6 +156,40 @@ func released(hr *helmv2.HelmRelease) bool {
 		apimeta.IsStatusConditionTrue(hr.Status.Conditions, meta.ReadyCondition)
 }
 
+// ReleaseFailure returns helm-controller's message when a HelmRelease has
+// failed, and "" when it is in sync or still being upgraded (DSC-16). Only
+// what helm-controller said about the HelmRelease as it now stands counts:
+// a condition of an earlier generation is from before it looked.
+func ReleaseFailure(hr *helmv2.HelmRelease) string {
+	now := func(kind string) *metav1.Condition {
+		c := apimeta.FindStatusCondition(hr.Status.Conditions, kind)
+		if c == nil || c.ObservedGeneration != hr.Generation {
+			return nil
+		}
+		return c
+	}
+	ready := now(meta.ReadyCondition)
+	if ready == nil || ready.Status != metav1.ConditionFalse {
+		return ""
+	}
+	// An attempt under way, or a wait for a dependency or for the chart.
+	if strings.Contains(ready.Reason, "Progress") || strings.HasSuffix(ready.Reason, "NotReady") {
+		return ""
+	}
+	msg := ready.Message
+	if rel := now(helmv2.ReleasedCondition); rel != nil && rel.Status == metav1.ConditionFalse && rel.Message != "" {
+		// Why the upgrade failed, then what became of it (a rollback).
+		msg = rel.Message
+		if ready.Message != "" && ready.Message != rel.Message {
+			msg = strings.TrimRight(msg, ". ") + ". " + ready.Message
+		}
+	}
+	if msg == "" {
+		msg = ready.Reason
+	}
+	return msg
+}
+
 // Discover traces a Deployment to its Kustomization and GitRepository, by way
 // of its HelmRelease when a chart renders it. The returned error is for API
 // failures only; "cannot be written back" is a Source with a Reason.
@@ -166,7 +208,11 @@ func Discover(ctx context.Context, c client.Reader, d *appsv1.Deployment) (Sourc
 		s.HelmRelease = client.ObjectKeyFromObject(hr)
 		labels = hr.Labels
 	}
-	return trace(ctx, c, s, labels, hr == nil || released(hr))
+	s, err := trace(ctx, c, s, labels, hr == nil || released(hr))
+	if err == nil && hr != nil && !s.InSync {
+		s.ReleaseFailed = ReleaseFailure(hr)
+	}
+	return s, err
 }
 
 // trace follows the labels of an object Flux applied to its Kustomization
