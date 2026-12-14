@@ -57,7 +57,12 @@ with annotations.
 - **CTL-10** Per-workload results (state, reasons, last commit) are kept in an
   in-memory status store read by the web layer, and each change of reason is
   emitted as a Kubernetes Event on the Deployment (`Warning` for refusals,
-  `Normal` for commits).
+  `Normal` for commits). Each distinct message is an Event of its own,
+  also where the reason is the same as before, so that the newest message
+  is in `kubectl get events`. The same message again is not a new Event:
+  it is counted on the one that carries it. They are core `v1` Events: the
+  recorder for `events.k8s.io` folds a changed message into the first Event
+  of its reason, which keeps the old message.
 - **CTL-11** After pushing a commit the controller requests a reconcile of the
   GitRepository by setting `reconcile.fluxcd.io/requestedAt`, so the change is
   picked up without waiting for the source interval.
