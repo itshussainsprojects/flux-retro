@@ -20,7 +20,8 @@ annotationPrefix: image-automation.fluxcd.io
 legacyAnnotations: false
 
 # -- "annotated" scans only workloads carrying P/automated. "all" also creates
-# an ImageRepository and default ImagePolicy for every other Deployment, so the
+# an ImageRepository and default ImagePolicy for every other Deployment,
+# StatefulSet, DaemonSet and CronJob, so the
 # UI can show available updates for everything (mind registry rate limits).
 scanMode: annotated
 

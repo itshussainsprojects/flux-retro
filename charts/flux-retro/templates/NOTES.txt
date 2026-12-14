@@ -53,6 +53,8 @@ Who may see and change workloads is decided by Kubernetes RBAC for the signed-in
 identity ({{ .Values.oidc.usernameClaim }} / {{ .Values.oidc.groupsClaim }} claims):
   view:   list deployments.apps in the namespace
   change: patch the deployments.apps object
+A StatefulSet, DaemonSet or CronJob goes by its own resource: statefulsets.apps,
+daemonsets.apps, cronjobs.batch.
 For example:
   kubectl create rolebinding retro-edit -n <namespace> --clusterrole=edit --user=<{{ .Values.oidc.usernamePrefix }}{{ .Values.oidc.usernameClaim }}>
 {{- end }}

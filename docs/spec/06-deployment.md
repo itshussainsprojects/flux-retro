@@ -4,7 +4,8 @@
   filesystem, no added capabilities (`drop: [ALL]`), no privilege escalation
   and the `RuntimeDefault` seccomp profile. The only writable paths are
   `emptyDir` volumes for the clone work directory and `/tmp`.
-- **DEP-2** Cluster-wide RBAC is limited to: read `deployments.apps`; read
+- **DEP-2** Cluster-wide RBAC is limited to: read `deployments.apps`,
+  `statefulsets.apps`, `daemonsets.apps` and `cronjobs.batch` (DSC-19); read
   `kustomizations`, `helmreleases` and `ocirepositories` (DSC-10); read and
   patch `gitrepositories`; full control of `imagerepositories`,
   `imagepolicies`, `imageupdateautomations`; read `fluxinstances` (DSC-12,
