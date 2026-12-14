@@ -594,7 +594,12 @@ const PUSH_BLOCKS = {
 function block(w) {
   if (w.blocked) return { label: "Setup is not finished", text: w.blocked };
   if (!w.source.writable) {
-    const text = SOURCE_REASONS[w.source.reason] || w.source.message || "No writable Git source";
+    // What an operator made names its maker (DSC-20): it may well carry
+    // the labels of a Kustomization, copied from the operator's resource.
+    const made = w.source.reason === "Unmanaged" && /^made by /.test(w.source.message || "");
+    const text = made
+      ? "M" + w.source.message.slice(1)
+      : SOURCE_REASONS[w.source.reason] || w.source.message || "No writable Git source";
     return { label: text, text };
   }
   if (w.follows) return { label: "Flux follows a range", text: followsNote(w) };

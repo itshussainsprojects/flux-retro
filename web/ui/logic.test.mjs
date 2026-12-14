@@ -1538,6 +1538,22 @@ test("UI-27 track all offers every row nobody tracks that the user may change", 
   assert.deepEqual(dryRun(trackRequest(got.items)).path, "/api/v1/tracks?dryRun=true");
 });
 
+test("UI-27 UI-4 DSC-20 a row an operator made is left out as made by it, not as unapplied", () => {
+  const made = untracked({
+    kind: "StatefulSet",
+    name: "prometheus-k8s",
+    source: { writable: false, reason: "Unmanaged", message: "made by Prometheus k8s, not declared in Git" },
+  });
+  const loose = untracked({ name: "loose", source: { writable: false, reason: "Unmanaged", message: "not applied by a Flux Kustomization" } });
+  const { left } = trackCandidates(rows([made, loose]));
+  assert.deepEqual(left.map((l) => [l.w.name, l.label, l.text]), [
+    ["loose", "Not applied by a Flux Kustomization", "Not applied by a Flux Kustomization"],
+    ["prometheus-k8s", "Made by Prometheus k8s, not declared in Git", "Made by Prometheus k8s, not declared in Git"],
+  ]);
+  // The row says the same under its name.
+  assert.equal(writeBlock(made), "Made by Prometheus k8s, not declared in Git");
+});
+
 test("UI-27 a row that can be tracked gets a checkbox, as a row with an update has", () => {
   assert.deepEqual(rowPicks(untracked()), ["default/podinfo"]);
   assert.deepEqual(rowPicks(workload()), ["default/podinfo"], "UI-10: an update to release by hand");
