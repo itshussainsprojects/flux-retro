@@ -71,8 +71,10 @@ model of its own.
   Deployments only sees no row of another kind, a write to one is `404`
   for them, and the history (WEB-14) leaves out a commit that names one:
   in a line of its message, or by the name of its policy (FLX-22), which
-  says the kind also when the workload is gone or not seen. AUTHZ-5 holds
-  for each of them.
+  says the kind also when the workload is gone or not seen. What holds a
+  shared line (FLX-21) does not depend on who looks: a container that
+  shares its line with one of a kind the user may not list still names
+  that holder. AUTHZ-5 holds for each of them.
 - **AUTHZ-3** Decisions are cached per user for at most 30 seconds.
 - **AUTHZ-4** A failed review (API error) denies.
 

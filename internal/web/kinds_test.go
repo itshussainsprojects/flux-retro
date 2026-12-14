@@ -770,6 +770,14 @@ func TestSharedLineAcrossKinds(t *testing.T) {
 	if len(sharer.Containers) != 1 || sharer.Containers[0].SharedWith != "statefulset alpha/app" {
 		t.Fatalf("the Deployment's line = %+v", sharer.Containers)
 	}
+	// Who holds the line does not depend on who looks: pat sees no
+	// StatefulSet (AUTHZ-7), and the Deployment still has no policy of its own.
+	if _, ok := e.row("pat", flux.KindStatefulSet, "default", "alpha"); ok {
+		t.Fatal("pat sees the StatefulSet")
+	}
+	if mine, _ := e.row("pat", flux.KindDeployment, "default", "beta"); len(mine.Containers) != 1 || mine.Containers[0].SharedWith != "statefulset alpha/app" {
+		t.Fatalf("the Deployment's line as pat sees it = %+v", mine.Containers)
+	}
 	// Automating through either names the holder's policy in the marker.
 	r := e.do("PUT", auto("beta"), "jane", map[string]any{"automated": true})
 	if r.status != http.StatusAccepted {

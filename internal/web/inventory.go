@@ -201,7 +201,8 @@ func (inv *Inventory) List(ctx context.Context, view func(kind, namespace string
 	// installed. What it installed is not a row, of whatever kind: its
 	// version is the FluxInstance's.
 	components := map[types.NamespacedName][]string{}
-	var rows []*flux.Workload
+	var rows, all []*flux.Workload
+	inView := map[string]bool{}
 	for _, wl := range pods {
 		if part := flux.PartOfInstance(wl.Object.GetLabels()); inv.APIs.Instances && part.Name != "" {
 			if wl.Kind == flux.KindDeployment {
@@ -209,17 +210,28 @@ func (inv *Inventory) List(ctx context.Context, view func(kind, namespace string
 			}
 			continue
 		}
+		all = append(all, wl)
 		if !shown(wl.Kind, wl.Namespace()) {
 			continue
 		}
 		rows = append(rows, wl)
+		inView[wl.Namespace()] = true
 	}
 	// Lines of one HelmRelease that lead to one place in its values have
-	// one policy between them (DSC-17).
+	// one policy between them (DSC-17). Which line holds the place is
+	// worked out as the controller does it, from every pod workload of the
+	// namespace: a holder of a kind the user may not list is still the
+	// holder (AUTHZ-7).
 	shared := map[*flux.Workload]map[string]flux.Holder{}
 	if inv.APIs.Flux {
+		var rendered []*flux.Workload
+		for _, wl := range all {
+			if inView[wl.Namespace()] {
+				rendered = append(rendered, wl)
+			}
+		}
 		var failed error
-		shared = flux.SharedLines(rows, func(wl *flux.Workload) []string {
+		shared = flux.SharedLines(rendered, func(wl *flux.Workload) []string {
 			wanted, err := wl.Intent(ctx, inv.Reader)
 			if err != nil {
 				failed = err
