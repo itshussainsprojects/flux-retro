@@ -1,5 +1,5 @@
 // Package annotations implements the annotation contract of
-// docs/spec/01-annotations.md: what a Deployment's annotations ask for, and
+// docs/spec/01-annotations.md: what a workload's annotations ask for, and
 // which annotations flux-retro writes for a requested state.
 package annotations
 

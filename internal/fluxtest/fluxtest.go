@@ -18,6 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -96,6 +97,44 @@ func Deployment(t testing.TB, manifest string) *appsv1.Deployment {
 	d.Labels[flux.KustomizeNamespaceLabel] = KustomizationKey.Namespace
 	d.UID = types.UID("uid-" + d.Name)
 	return &d
+}
+
+// Object decodes the manifest of a pod workload of any kind (a Deployment,
+// StatefulSet, DaemonSet or CronJob, by the manifest's `kind`; none is a
+// Deployment) and labels it as applied by the fixture Kustomization. A
+// Deployment is what Deployment returns; the others have the UID
+// "uid-<kind word>-<name>", so that a pair of one name is told apart.
+func Object(t testing.TB, manifest string) client.Object {
+	t.Helper()
+	var meta metav1.TypeMeta
+	if err := yaml.Unmarshal([]byte(manifest), &meta); err != nil {
+		t.Fatalf("bad manifest: %v", err)
+	}
+	if meta.Kind == "" || meta.Kind == flux.KindDeployment {
+		return Deployment(t, manifest)
+	}
+	k, ok := flux.PodKindOf(meta.Kind)
+	if !ok {
+		t.Fatalf("%s is not a kind of pod workload", meta.Kind)
+	}
+	obj := k.New()
+	if err := yaml.Unmarshal([]byte(manifest), obj); err != nil {
+		t.Fatalf("bad manifest: %v", err)
+	}
+	// As the API server returns it: a typed object carries no kind.
+	obj.GetObjectKind().SetGroupVersionKind(schema.GroupVersionKind{})
+	if obj.GetNamespace() == "" {
+		obj.SetNamespace("default")
+	}
+	labels := obj.GetLabels()
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	labels[flux.KustomizeNameLabel] = KustomizationKey.Name
+	labels[flux.KustomizeNamespaceLabel] = KustomizationKey.Namespace
+	obj.SetLabels(labels)
+	obj.SetUID(types.UID("uid-" + k.Word + "-" + obj.GetName()))
+	return obj
 }
 
 // HelmRelease decodes a manifest, labels it as applied by the fixture
@@ -232,17 +271,25 @@ func SyncInstance(t testing.TB, c client.Client, sha, manifest, running string) 
 // helm-controller labels what a HelmRelease's chart renders.
 func Rendered(t testing.TB, hr *helmv2.HelmRelease, manifest string) *appsv1.Deployment {
 	t.Helper()
-	d := Deployment(t, manifest)
-	delete(d.Labels, flux.KustomizeNameLabel)
-	delete(d.Labels, flux.KustomizeNamespaceLabel)
-	d.Labels[flux.HelmNameLabel] = hr.Name
-	d.Labels[flux.HelmNamespaceLabel] = hr.Namespace
-	return d
+	return RenderedObject(t, hr, manifest).(*appsv1.Deployment)
+}
+
+// RenderedObject is Rendered for a pod workload of any kind (see Object).
+func RenderedObject(t testing.TB, hr *helmv2.HelmRelease, manifest string) client.Object {
+	t.Helper()
+	obj := Object(t, manifest)
+	labels := obj.GetLabels()
+	delete(labels, flux.KustomizeNameLabel)
+	delete(labels, flux.KustomizeNamespaceLabel)
+	labels[flux.HelmNameLabel] = hr.Name
+	labels[flux.HelmNamespaceLabel] = hr.Namespace
+	obj.SetLabels(labels)
+	return obj
 }
 
 // Sync plays Flux's part after a commit: source-controller fetches sha,
-// kustomize-controller applies it, and the live Deployment takes the
-// annotations and pod spec of the manifest.
+// kustomize-controller applies it, and the live pod workload of the
+// manifest's kind takes the annotations and pod spec of the manifest.
 func Sync(t testing.TB, c client.Client, sha string, manifests ...string) {
 	t.Helper()
 	ctx := context.Background()
@@ -256,14 +303,14 @@ func Sync(t testing.TB, c client.Client, sha string, manifests ...string) {
 		t.Fatal(err)
 	}
 	for _, m := range manifests {
-		want := Deployment(t, m)
-		var live appsv1.Deployment
-		if err := c.Get(ctx, client.ObjectKeyFromObject(want), &live); err != nil {
+		want := Object(t, m)
+		live := want.DeepCopyObject().(client.Object)
+		if err := c.Get(ctx, client.ObjectKeyFromObject(want), live); err != nil {
 			t.Fatal(err)
 		}
-		live.Annotations = want.Annotations
-		live.Spec.Template.Spec = want.Spec.Template.Spec
-		if err := c.Update(ctx, &live); err != nil {
+		live.SetAnnotations(want.GetAnnotations())
+		*flux.PodSpecOf(live) = *flux.PodSpecOf(want)
+		if err := c.Update(ctx, live); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -301,17 +348,80 @@ func SyncRelease(t testing.TB, c client.Client, sha, manifest string) {
 // Run makes a Deployment's container run an image, as a chart upgrade does.
 func Run(t testing.TB, c client.Client, key types.NamespacedName, container, image string) {
 	t.Helper()
+	RunKind(t, c, flux.KindDeployment, key, container, image)
+}
+
+// RunKind is Run for a pod workload of the given kind.
+func RunKind(t testing.TB, c client.Client, kind string, key types.NamespacedName, container, image string) {
+	t.Helper()
 	ctx := context.Background()
-	var d appsv1.Deployment
-	if err := c.Get(ctx, key, &d); err != nil {
-		t.Fatal(err)
-	}
-	for i := range d.Spec.Template.Spec.Containers {
-		if d.Spec.Template.Spec.Containers[i].Name == container {
-			d.Spec.Template.Spec.Containers[i].Image = image
+	obj := live(t, c, kind, key)
+	spec := flux.PodSpecOf(obj)
+	for i := range spec.Containers {
+		if spec.Containers[i].Name == container {
+			spec.Containers[i].Image = image
 		}
 	}
-	if err := c.Update(ctx, &d); err != nil {
+	if err := c.Update(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// live reads the pod workload of the given kind from the cluster.
+func live(t testing.TB, c client.Client, kind string, key types.NamespacedName) client.Object {
+	t.Helper()
+	k, ok := flux.PodKindOf(kind)
+	if !ok {
+		t.Fatalf("%s is not a kind of pod workload", kind)
+	}
+	obj := k.New()
+	if err := c.Get(context.Background(), key, obj); err != nil {
+		t.Fatal(err)
+	}
+	return obj
+}
+
+// RolledOut writes the status Kubernetes leaves on a pod workload once every
+// pod it asks for runs its current template: what `kubectl rollout status`
+// waits for. A CronJob has no such status and is left as it is.
+func RolledOut(t testing.TB, c client.Client, kind string, key types.NamespacedName) {
+	t.Helper()
+	switch o := live(t, c, kind, key).(type) {
+	case *appsv1.Deployment:
+		n := int32(1)
+		if o.Spec.Replicas != nil {
+			n = *o.Spec.Replicas
+		}
+		o.Status = appsv1.DeploymentStatus{
+			ObservedGeneration: o.Generation, Replicas: n, UpdatedReplicas: n, ReadyReplicas: n, AvailableReplicas: n,
+			Conditions: []appsv1.DeploymentCondition{{
+				Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "NewReplicaSetAvailable", LastUpdateTime: metav1.Now(),
+			}},
+		}
+		writeStatus(t, c, o)
+	case *appsv1.StatefulSet:
+		n := int32(1)
+		if o.Spec.Replicas != nil {
+			n = *o.Spec.Replicas
+		}
+		o.Status = appsv1.StatefulSetStatus{
+			ObservedGeneration: o.Generation, Replicas: n, ReadyReplicas: n, AvailableReplicas: n,
+			CurrentReplicas: n, UpdatedReplicas: n,
+			CurrentRevision: o.Name + "-1", UpdateRevision: o.Name + "-1",
+		}
+		writeStatus(t, c, o)
+	case *appsv1.DaemonSet:
+		o.Status = appsv1.DaemonSetStatus{
+			ObservedGeneration: o.Generation, DesiredNumberScheduled: 1, CurrentNumberScheduled: 1,
+			UpdatedNumberScheduled: 1, NumberReady: 1, NumberAvailable: 1,
+		}
+		writeStatus(t, c, o)
+	}
+}
+
+func writeStatus(t testing.TB, c client.Client, obj client.Object) {
+	t.Helper()
+	if err := c.Status().Update(context.Background(), obj); err != nil {
 		t.Fatal(err)
 	}
 }

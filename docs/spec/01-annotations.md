@@ -1,7 +1,7 @@
 # 01 — Annotation contract
 
-Annotations are read from `metadata.annotations` of an `apps/v1` `Deployment`.
-`P` is the annotation prefix, `image-automation.fluxcd.io` unless changed with
+Annotations are read from `metadata.annotations` of a pod workload (DSC-19),
+or of what renders it (ANN-18). `P` is the annotation prefix, `image-automation.fluxcd.io` unless changed with
 `--annotation-prefix`.
 
 | Annotation | Values | Default |
@@ -25,8 +25,8 @@ Annotations are read from `metadata.annotations` of an `apps/v1` `Deployment`.
 
 ## Containers
 
-- **ANN-4** With no `P/containers`, every entry of
-  `spec.template.spec.containers` is selected. Init containers are not.
+- **ANN-4** With no `P/containers`, every container of the pod template
+  (DSC-19) is selected. Init containers are not.
 - **ANN-5** `P/containers` selects exactly the named containers; names may refer
   to regular or init containers. Whitespace around names is ignored.
 - **ANN-6** A name in `P/containers` that matches no container is an error for
@@ -86,12 +86,12 @@ Enabled with `--legacy-annotations`.
 
 ## Workloads rendered by a HelmRelease
 
-- **ANN-18** For a Deployment that a HelmRelease renders (DSC-2) the
+- **ANN-18** For a pod workload that a HelmRelease renders (DSC-2) the
   annotations are the HelmRelease's: read from the HelmRelease in the
   cluster and written to its document in Git. Annotations on the rendered
-  Deployment are the chart's, are lost at the next upgrade, and are never
-  read. They hold for every Deployment the release renders, and a container
-  name in them selects that container in each.
+  object are the chart's, are lost at the next upgrade, and are never
+  read. They hold for every pod workload the release renders, of any kind,
+  and a container name in them selects that container in each.
 
 ## Charts and FluxInstances
 

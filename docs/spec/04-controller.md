@@ -1,16 +1,17 @@
 # 04 — Controller
 
 The controller reconciles one **namespace** at a time: it computes the full set
-of Flux image objects the namespace's Deployments call for, applies it, prunes
+of Flux image objects the namespace's workloads call for, applies it, prunes
 what is no longer wanted, and converges markers in Git.
 
 ## Triggers
 
-- **CTL-1** A namespace is reconciled when a Deployment in it changes, when a
+- **CTL-1** A namespace is reconciled when a pod workload in it changes
+  (its spec, annotations or labels; not its status), when a
   managed image object in it changes, when a managed `ImageUpdateAutomation`
   in it reports a newly pushed commit (CTL-15), when a Kustomization that
-  a Deployment in it traces back to changes status, and when a HelmRelease
-  that renders a Deployment in it changes in any way: its annotations are
+  a workload in it traces back to changes status, and when a HelmRelease
+  that renders a pod workload in it changes in any way: its annotations are
   the workload's (ANN-18) and its status is part of the sync signal (DSC-9).
   HelmReleases are watched only where the cluster serves them. GitRepository objects are
   not watched: a new artifact matters only once the Kustomization has applied
@@ -79,8 +80,8 @@ with annotations.
 
 - **CTL-10** Per-workload results (state, reasons, last commit) are kept in an
   in-memory status store read by the web layer, and each change of reason is
-  emitted as a Kubernetes Event on the Deployment (`Warning` for refusals,
-  `Normal` for commits). Each distinct message is an Event of its own,
+  emitted as a Kubernetes Event on the workload's object (`Warning` for
+  refusals, `Normal` for commits). Each distinct message is an Event of its own,
   also where the reason is the same as before, so that the newest message
   is in `kubectl get events`. The same message again is not a new Event:
   it is counted on the one that carries it. They are core `v1` Events: the
@@ -112,6 +113,22 @@ with annotations.
   annotation was pushed to Git by hand. Failing to ask costs only the wait
   and does not fail the reconcile.
 
+## StatefulSets, DaemonSets and CronJobs
+
+- **CTL-21** StatefulSets, DaemonSets and CronJobs in a namespace are
+  reconciled with its Deployments, by the same rules: objects (FLX-22), the
+  marker and its guards (CTL-4 to CTL-7), the automation (CTL-8), status
+  and events. Their status is kept under `<Kind>/<name>`, apart from a
+  Deployment of the same name, whose status stays under its name alone.
+  Events are recorded on the object. A commit names them: its subject says
+  `statefulset`, `daemonset` or `cronjob <namespace>/<name>` (FLX-22), its
+  body `Workload: <Kind> <namespace>/<name>`. Within a namespace workloads
+  are taken by name, and among those of one name in the order Deployment,
+  StatefulSet, DaemonSet, CronJob (DSC-19), so that the workload that
+  decides a shared scanner's credentials (FLX-4) is the same at every
+  reconcile. An object that an operator made (DSC-20) is reconciled like
+  any workload without a source: scanned when tracked, never written.
+
 ## Charts and FluxInstances
 
 - **CTL-16** Charts (DSC-10) and FluxInstances (DSC-12) in a namespace are
@@ -119,7 +136,7 @@ with annotations.
   FLX-19), the marker and its guards (CTL-4 to CTL-7), the automation
   (CTL-8), status and events, which are recorded on the OCIRepository or
   the FluxInstance. Their status is kept under `<Kind>/<name>`, apart from
-  a Deployment of the same name. A commit names them: its subject says
+  a pod workload of the same name. A commit names them: its subject says
   `chart <namespace>/<name>` or `Flux <namespace>/<name>`, its body
   `Workload: <Kind> <namespace>/<name>`. A namespace is also reconciled
   when an OCIRepository or a FluxInstance in it changes, when a HelmRelease

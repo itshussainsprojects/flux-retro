@@ -24,12 +24,13 @@ type Target struct {
 	Namespace string
 	Name      string
 	// Release is set when a chart renders the workload: Git declares the
-	// HelmRelease, not the Deployment (LOC-12). Markers still name policies
+	// HelmRelease, not the pod workload (LOC-12). Markers still name policies
 	// in the workload's namespace.
 	Release *Release
 	// Kind is the kind of document Git declares the workload with when it is
-	// not a Deployment: a chart's OCIRepository or a FluxInstance, which have
-	// one version line each (LOC-17, LOC-18).
+	// not a Deployment: a StatefulSet, DaemonSet or CronJob (DSC-19), or a
+	// chart's OCIRepository or a FluxInstance, which have one version line
+	// each (LOC-17, LOC-18).
 	Kind string
 }
 
@@ -50,6 +51,19 @@ func (t Target) workload() locate.Workload {
 	return locate.Workload{
 		Kind: locate.KindHelmRelease, Namespace: t.Release.Namespace, Name: t.Release.Name, Images: t.Release.Images,
 	}
+}
+
+// Label names the target among the workloads of one change, in a Problem.
+// A Deployment is "<namespace>/<name>", as are a chart and a FluxInstance; a
+// StatefulSet, DaemonSet or CronJob has its kind in the middle
+// ("default/StatefulSet/web"), so that it is told from a Deployment of the
+// same name in the same commit (GIT-14).
+func (t Target) Label() string {
+	switch t.Kind {
+	case locate.KindStatefulSet, locate.KindDaemonSet, locate.KindCronJob:
+		return t.Namespace + "/" + t.Kind + "/" + t.Name
+	}
+	return t.Namespace + "/" + t.Name
 }
 
 // MarkerChange asks for a container's setter marker to be present or absent.
@@ -73,7 +87,7 @@ type Edit struct {
 	// Untrack removes every annotation in the P/ vocabulary from the manifest.
 	Untrack bool
 	Tag     *TagChange
-	// Unpin names containers of a Deployment a HelmRelease renders whose tag
+	// Unpin names containers of a pod workload a HelmRelease renders whose tag
 	// is to be taken out of the values, so that the chart decides it
 	// (GIT-18).
 	Unpin []string
@@ -84,7 +98,7 @@ type Edit struct {
 
 // Problem is a reason an Edit could not be carried out.
 type Problem struct {
-	Workload  string `json:"workload,omitempty"`  // namespace/name, set when several workloads are edited together
+	Workload  string `json:"workload,omitempty"`  // Target.Label, set when several workloads are edited together
 	Container string `json:"container,omitempty"` // "" when it concerns the whole workload
 	Reason    string `json:"reason"`
 	Message   string `json:"message"`
@@ -157,7 +171,7 @@ func (w *Writer) planAll(tree *Tree, steps []Step) []Problem {
 		}
 		for _, p := range w.plan(tree, st.Target, st.Edit) {
 			if len(steps) > 1 {
-				p.Workload = st.Target.Namespace + "/" + st.Target.Name
+				p.Workload = st.Target.Label()
 			}
 			problems = append(problems, p)
 		}

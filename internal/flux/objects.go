@@ -12,6 +12,7 @@ import (
 	"github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -109,9 +110,9 @@ type RegistryAuth struct {
 	ServiceAccount string
 }
 
-// RegistryAuthFor inherits registry credentials from a workload (FLX-4).
-func RegistryAuthFor(d *appsv1.Deployment) RegistryAuth {
-	spec := d.Spec.Template.Spec
+// RegistryAuthFor inherits registry credentials from a pod workload's pod
+// spec (FLX-4).
+func RegistryAuthFor(spec *corev1.PodSpec) RegistryAuth {
 	if len(spec.ImagePullSecrets) > 0 && spec.ImagePullSecrets[0].Name != "" {
 		return RegistryAuth{SecretName: spec.ImagePullSecrets[0].Name}
 	}

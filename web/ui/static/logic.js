@@ -87,12 +87,28 @@ export function repoShort(url) {
 
 // ---- kinds of row (UI-18) ----
 
-// A row is a Deployment, or something with one version line: a chart (the
-// OCIRepository a HelmRelease takes it from) or a FluxInstance.
-const KIND_WORDS = { Deployment: "deployment", OCIRepository: "chart", FluxInstance: "flux", HelmRelease: "helmrelease" };
+// A row is a pod workload (a Deployment, StatefulSet, DaemonSet or CronJob,
+// UI-31), or something with one version line: a chart (the OCIRepository a
+// HelmRelease takes it from) or a FluxInstance.
+const KIND_WORDS = {
+  Deployment: "deployment",
+  StatefulSet: "statefulset",
+  DaemonSet: "daemonset",
+  CronJob: "cronjob",
+  OCIRepository: "chart",
+  FluxInstance: "flux",
+  HelmRelease: "helmrelease",
+};
+const POD_KINDS = new Set(["Deployment", "StatefulSet", "DaemonSet", "CronJob"]);
 
 export function kindOf(w) {
   return (w && w.kind) || "Deployment";
+}
+
+// hasContainers says a row is a pod workload: its lines are the containers
+// of its pod template, and a HelmRelease may render it.
+export function hasContainers(w) {
+  return POD_KINDS.has(kindOf(w));
 }
 
 // workloadId is how a workload is named in the table: the namespace and kind
@@ -112,7 +128,11 @@ export function workloadKey(w) {
 // workloadLabel names a workload in a sentence, the way commits do.
 export function workloadLabel(w) {
   const name = `${w.namespace}/${w.name}`;
-  return { OCIRepository: "chart " + name, FluxInstance: "Flux " + name }[kindOf(w)] || name;
+  const kind = kindOf(w);
+  if (kind === "OCIRepository") return "chart " + name;
+  if (kind === "FluxInstance") return "Flux " + name;
+  // A Deployment goes by its name alone; another kind says which (UI-31).
+  return kind !== "Deployment" && POD_KINDS.has(kind) ? `${KIND_WORDS[kind]} ${name}` : name;
 }
 
 // versionLine says what a row's version is and where Git keeps it.
@@ -172,7 +192,7 @@ export const FLUX_IMAGE_GUIDE = "https://fluxcd.io/flux/guides/image-update/";
 export function credentialsNote(c) {
   return (
     `Flux cannot list the tags of ${c.image} without credentials, so flux-retro cannot automate it. ` +
-    "flux-retro sets up scanning for public images and passes on the Deployment's first imagePullSecret, nothing more. " +
+    "flux-retro sets up scanning for public images and passes on the workload's first imagePullSecret, nothing more. " +
     "To automate this one, write its ImageRepository with the credentials it needs, an ImagePolicy and the marker yourself: Flux's image update guide shows how."
   );
 }
@@ -276,12 +296,12 @@ function allNotByTag(containers) {
   return unread ? unread.valuesHint : CHART_DEFAULT;
 }
 
-// chartLed says, for a Deployment a HelmRelease renders, that the release
+// chartLed says, for a pod workload a HelmRelease renders, that the release
 // is upgraded through its chart already, and how (WEB-19). "" when it is
 // not: then an image tag may be what is automated.
 export function chartLed(w) {
   const c = w && w.chart;
-  if (!c || kindOf(w) !== "Deployment") return "";
+  if (!c || !hasContainers(w)) return "";
   const name = `${c.namespace}/${c.name}`;
   if (c.follows) return `Comes with the chart: ${name} follows the range ${c.follows}, and Flux upgrades the release with it.`;
   if (c.automated) return `Comes with the chart: ${name} is automated, and Flux upgrades the release with it.`;
@@ -294,13 +314,13 @@ export function isRelease(r) {
 }
 
 // members are the workloads a row is made of: itself, or for a HelmRelease
-// its chart and the Deployments it renders.
+// its chart and the pod workloads it renders.
 export function members(r) {
   return isRelease(r) ? [r.chart, ...r.images].filter(Boolean) : [r];
 }
 
-// rows turns the workloads into the table's rows (UI-21): a Deployment a
-// HelmRelease renders and the chart it installs become lines of that
+// rows turns the workloads into the table's rows (UI-21): a pod workload a
+// HelmRelease renders, of any kind, and the chart it installs become lines of that
 // release's row. A chart several releases install is a line of each.
 export function rows(workloads) {
   const releases = new Map();
@@ -316,7 +336,7 @@ export function rows(workloads) {
     return r;
   };
   for (const w of workloads || []) {
-    if (kindOf(w) === "Deployment" && w.source && w.source.helmRelease) releaseOf(w.source.helmRelease).images.push(w);
+    if (hasContainers(w) && w.source && w.source.helmRelease) releaseOf(w.source.helmRelease).images.push(w);
     else if (kindOf(w) === "OCIRepository" && (w.usedBy || []).length > 0) for (const id of w.usedBy) releaseOf(id).chart = w;
     else out.push(w);
   }
@@ -351,12 +371,14 @@ export function findRow(list, key) {
 export function rowLines(r) {
   if (!isRelease(r)) return r.containers.map((c) => ({ w: r, c, label: r.containers.length > 1 ? (c.init ? "init container " : "container ") + c.name : "" }));
   const several = r.images.reduce((n, w) => n + w.containers.length, 0) > 1;
+  // Two workloads of one name and different kinds say which is which (UI-31).
+  const named = (w) => (r.images.filter((x) => x.name === w.name).length > 1 ? `${KIND_WORDS[kindOf(w)]} ${w.name}` : w.name);
   return [
     ...(r.chart ? r.chart.containers.map((c) => ({ w: r.chart, c, label: "chart" })) : []),
     ...r.images.flatMap((w) =>
       // A line that shares its place in the values names the line it is
       // updated with (FLX-21).
-      w.containers.map((c) => ({ w, c, label: (several ? `image · ${w.name}/${c.name}` : "image") + (c.sharedWith ? ` · updated with ${c.sharedWith}` : "") })),
+      w.containers.map((c) => ({ w, c, label: (several ? `image · ${named(w)}/${c.name}` : "image") + (c.sharedWith ? ` · updated with ${c.sharedWith}` : "") })),
     ),
   ];
 }
@@ -458,7 +480,7 @@ export function releaseWays(r) {
       "This fits when the chart cannot be followed, or when the image is released more often than its chart.",
     caveats: [],
   };
-  if (!target) byImage.reason = "flux-retro sees no Deployment that this release renders.";
+  if (!target) byImage.reason = "flux-retro sees no workload that this release renders.";
   else if (pinned.length === 0) byImage.reason = allNotByTag(r.images.flatMap((w) => w.containers)) || CHART_DEFAULT;
   else if (!imageOn) {
     const ctl = controls(target).automate;
@@ -517,7 +539,7 @@ export function oneWayNote(w, workloads = []) {
   const users = new Set(w.usedBy || []);
   const hit = [
     ...new Set(
-      workloads.filter((x) => kindOf(x) === "Deployment" && x.automated && x.source && users.has(x.source.helmRelease)).map((x) => x.source.helmRelease),
+      workloads.filter((x) => hasContainers(x) && x.automated && x.source && users.has(x.source.helmRelease)).map((x) => x.source.helmRelease),
     ),
   ];
   if (hit.length === 0) return "";
@@ -572,8 +594,15 @@ const PUSH_BLOCKS = {
 function block(w) {
   if (w.blocked) return { label: "Setup is not finished", text: w.blocked };
   if (!w.source.writable) {
-    const text = SOURCE_REASONS[w.source.reason] || w.source.message || "No writable Git source";
-    return { label: text, text };
+    // What an operator made names its maker (DSC-20): it may well carry
+    // the labels of a Kustomization, copied from the operator's resource.
+    // The label is the same for every maker, so a bulk action counts them
+    // as one reason.
+    const made = w.source.reason === "Unmanaged" && /^made by /.test(w.source.message || "");
+    const text = made
+      ? "M" + w.source.message.slice(1)
+      : SOURCE_REASONS[w.source.reason] || w.source.message || "No writable Git source";
+    return { label: made ? "Made by an operator, not declared in Git" : text, text };
   }
   if (w.follows) return { label: "Flux follows a range", text: followsNote(w) };
   if (!w.canWrite) return { label: "Read-only for you", text: `Read-only: you may not patch this ${kindOf(w)}` };
@@ -740,7 +769,7 @@ export function detailView(w, history = []) {
   return {
     id: workloadId(w),
     kind: kindOf(w),
-    lineHeading: kindOf(w) === "Deployment" ? (w.containers.length === 1 ? "Container" : "Containers") : "Version",
+    lineHeading: hasContainers(w) ? (w.containers.length === 1 ? "Container" : "Containers") : "Version",
     usedBy: w.usedBy || [],
     source: w.source.writable
       ? {
@@ -818,6 +847,14 @@ const COMMIT_PARTS = { clone: "fetched the branch", edit: "wrote the change", pu
 const STEP_NOTES = {
   before: "done before this change",
   nothing: "nothing to commit: Git already has the version the policy selects",
+  // On a part of the rollout (WEB-28). Neither says the version is running.
+  "next-run": "the CronJob's next run uses the version; no run was waited for",
+  manual: "it replaces no pod by itself: its pods take the version when they are replaced",
+};
+// What a finished rollout says where a part of it has such a note (UI-31).
+const ROLLOUT_NOTED = {
+  "next-run": "The version is set for the next run",
+  manual: "The version is set; pods take it when they are replaced",
 };
 
 // took writes a length of time: tenths under ten seconds, since a step
@@ -852,6 +889,7 @@ export function trailView(trail, now = Date.now()) {
     title: p.of || "",
     open: !p.end,
     took: p.end ? took(span(p, now)) : trail.end ? "" : `waiting ${took(span(p, now))}`,
+    note: (step.id === "rollout" && STEP_NOTES[p.note]) || "",
   });
   const steps = trail.steps.map((st) => {
     const open = !st.end;
@@ -860,6 +898,9 @@ export function trailView(trail, now = Date.now()) {
     let label = open ? `Waiting for ${words[1]}` : words[0];
     if (st.id === "fetch" && second) label = open ? "Waiting for Flux to fetch that commit" : "Flux fetched that commit";
     if (open && trail.end) label = `Not seen: ${words[1]}`;
+    // Running is said only of what was seen to run (UI-31).
+    const noted = st.id === "rollout" && !open && (st.steps || []).map((p) => ROLLOUT_NOTED[p.note]).find(Boolean);
+    if (noted) label = noted;
     return {
       id: st.id,
       label,
@@ -918,7 +959,7 @@ export function confirmation(action, w, me, detail = {}) {
   const target = workloadLabel(w);
   const commit = `This commits to ${where}${who}.`;
   const line = versionLine(w);
-  const what = kindOf(w) === "Deployment" ? "tags" : "versions";
+  const what = hasContainers(w) ? "tags" : "versions";
   switch (action) {
     case "automate": {
       const lines = [
@@ -975,7 +1016,7 @@ export function confirmation(action, w, me, detail = {}) {
         title: `Release ${target}`,
         lines: [
           commit,
-          kindOf(w) === "Deployment"
+          hasContainers(w)
             ? `The commit sets the tag of container ${detail.container}. Flux applies it on its next sync.`
             : `The commit sets ${line}. Flux applies it on its next sync.`,
         ],
@@ -1131,15 +1172,19 @@ export function rolloutLines(rollout) {
         warn: false,
       };
     }
+    // A CronJob runs nothing now: its next run is the first with the version.
+    const next = r.nextRun ? " Nothing rolls out now: the CronJob's next run uses it." : "";
     if (r.by !== "automation") {
-      return { who, change: `${from} → ${r.to}`, note: "Rolls out with this commit." + back, warn: !!r.older };
+      return { who, change: `${from} → ${r.to}`, note: (r.nextRun ? "This commit sets it." + next : "Rolls out with this commit.") + back, warn: !!r.older };
     }
     const policy = r.policy || "its policy";
     if (!r.to) {
       return {
         who,
         change: `${from} → ?`,
-        note: `Flux will scan ${r.image} and roll out the newest version that ${policy} selects, without asking again. That version is not known yet.`,
+        note: r.nextRun
+          ? `Flux will scan ${r.image} and write the newest version that ${policy} selects, without asking again. That version is not known yet.` + next
+          : `Flux will scan ${r.image} and roll out the newest version that ${policy} selects, without asking again. That version is not known yet.`,
         warn: false,
       };
     }
@@ -1149,7 +1194,7 @@ export function rolloutLines(rollout) {
     return {
       who,
       change: `${from} → ${r.to}`,
-      note: `Flux's automation writes it right after this commit, under ${policy}, without asking again.` + back,
+      note: `Flux's automation writes it right after this commit, under ${policy}, without asking again.` + next + back,
       warn: !!r.older,
     };
   });

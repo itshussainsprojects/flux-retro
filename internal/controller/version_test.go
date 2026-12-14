@@ -382,6 +382,29 @@ func TestFluxInstanceDiscovery(t *testing.T) {
 			t.Fatalf("policies = %v", e.policies())
 		}
 	})
+	t.Run("what the operator installs is not a row, of whatever kind", func(t *testing.T) {
+		installed := map[string]string{flux.InstanceNameLabel: "flux", flux.InstanceNamespaceLabel: "default"}
+		var extra []client.Object
+		for _, kind := range []string{flux.KindStatefulSet, flux.KindDaemonSet, flux.KindCronJob} {
+			o := fluxtest.Object(t, kindManifest(kind, "helper", "ghcr.io/fluxcd/helper:v1.0.0"))
+			o.SetLabels(installed)
+			extra = append(extra, o)
+		}
+		// One that the operator did not install is a workload like any other.
+		extra = append(extra, fluxtest.Object(t, kindManifest(flux.KindDaemonSet, "agent", "ghcr.io/acme/agent:1.0.0")))
+		e := newInstanceEnv(t, instance(pinned261), "v2.6.1", extra...)
+		e.r.Config.ScanAll = true
+		e.reconcile()
+		got := keys(e.policies())
+		for _, name := range got {
+			if strings.HasPrefix(name, "helper-") {
+				t.Errorf("a policy was made for what the operator installed: %s", name)
+			}
+		}
+		if _, ok := e.policies()["agent-app.daemonset"]; !ok {
+			t.Errorf("policies = %v", got)
+		}
+	})
 	t.Run("a range", func(t *testing.T) {
 		e := newInstanceEnv(t, instance("    version: \"2.x\"\n    registry: ghcr.io/fluxcd\n", automated), "v2.6.1")
 		e.reconcile()

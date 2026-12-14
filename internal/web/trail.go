@@ -10,8 +10,10 @@ import (
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kingdonb/flux-retro/internal/flux"
 	"github.com/kingdonb/flux-retro/internal/gitops"
@@ -49,6 +51,12 @@ const (
 	NoteBefore = "before"
 	// NoteNothing: there was nothing to do: Git already has the version.
 	NoteNothing = "nothing"
+	// NoteNextRun: a CronJob holds the version, and its next run uses it.
+	// No run is waited for (WEB-28).
+	NoteNextRun = "next-run"
+	// NoteManual: the object holds the version and replaces no pod by
+	// itself: its pods take the version when someone deletes them (WEB-28).
+	NoteManual = "manual"
 
 	// TrailLive: everything the change set in motion was seen to finish.
 	TrailLive = "live"
@@ -70,7 +78,8 @@ type TrailStep struct {
 	Commit string     `json:"commit,omitempty"`
 	Start  time.Time  `json:"start"`
 	End    *time.Time `json:"end,omitempty"`
-	// Note is NoteBefore or NoteNothing; the step then took no time.
+	// Note is NoteBefore or NoteNothing, and the step then took no time; or,
+	// on a part of the rollout, NoteNextRun or NoteManual.
 	Note  string      `json:"note,omitempty"`
 	Steps []TrailStep `json:"steps,omitempty"`
 
@@ -316,7 +325,7 @@ func (s *Server) watchTrails(ctx context.Context) {
 			if !s.trailsOpen() {
 				continue
 			}
-			rows, err := s.inventory(ctx).List(ctx, func(string) bool { return true })
+			rows, err := s.inventory(ctx).List(ctx, func(string, string) bool { return true })
 			if err == nil {
 				s.follow(ctx, rows)
 			}
@@ -672,8 +681,8 @@ func (s *Server) checkRollout(ctx context.Context, t *trail, st *TrailStep, row 
 				upgraded(types.NamespacedName{Namespace: ns, Name: name}, version)
 			}
 		}
-	case flux.KindDeployment:
-		// A Deployment that was rolled out before the change still says so
+	case flux.KindDeployment, flux.KindStatefulSet, flux.KindDaemonSet, flux.KindCronJob:
+		// A workload that was rolled out before the change still says so
 		// until something changes it. It is looked at once it runs what was
 		// asked for, and after the release that renders it has upgraded.
 		ready := t.done(*row) && (!t.wrote || current(row))
@@ -683,11 +692,13 @@ func (s *Server) checkRollout(ctx context.Context, t *trail, st *TrailStep, row 
 			ready = ready && st.Steps[st.part(StepRollout, "HelmRelease "+release.String())].End != nil
 		}
 		key := types.NamespacedName{Namespace: row.Namespace, Name: row.Name}
-		p := &st.Steps[st.part(StepRollout, "Deployment "+key.String())]
-		var d appsv1.Deployment
-		if p.End == nil && ready && s.Reader.Get(ctx, key, &d) == nil {
-			if at, ok := rolledOut(&d); ok {
-				p.end(at, now)
+		p := &st.Steps[st.part(StepRollout, row.Kind+" "+key.String())]
+		if p.End == nil && ready {
+			if wl, err := flux.GetPods(ctx, s.Reader, row.Kind, key); err == nil {
+				if at, note, ok := rolledOut(wl.Object); ok {
+					p.Note = note
+					p.end(at, now)
+				}
 			}
 		}
 	}
@@ -710,21 +721,48 @@ func (s *Server) checkRollout(ctx context.Context, t *trail, st *TrailStep, row 
 	return true
 }
 
-// rolledOut reports whether every replica of a Deployment runs its current
-// template, and when Kubernetes said so.
-func rolledOut(d *appsv1.Deployment) (time.Time, bool) {
-	want := int32(1)
-	if d.Spec.Replicas != nil {
-		want = *d.Spec.Replicas
-	}
-	ds := d.Status
-	if ds.ObservedGeneration < d.Generation || ds.UpdatedReplicas < want || ds.AvailableReplicas < want || ds.Replicas != ds.UpdatedReplicas {
-		return time.Time{}, false
-	}
-	for _, c := range ds.Conditions {
-		if c.Type == appsv1.DeploymentProgressing && c.Reason == "NewReplicaSetAvailable" {
-			return c.LastUpdateTime.Time, true
+// rolledOut reports whether a pod workload's part of the rollout is over, as
+// `kubectl rollout status` would have it (WEB-28), and when Kubernetes said
+// so. Only a Deployment reports that time. The note is NoteNextRun for a
+// CronJob and NoteManual for an object that replaces no pod by itself: the
+// part is then over as soon as the object holds the version.
+func rolledOut(obj client.Object) (at time.Time, note string, done bool) {
+	replicas := func(asked *int32) int32 {
+		if asked != nil {
+			return *asked
 		}
+		return 1
 	}
-	return time.Time{}, true
+	switch o := obj.(type) {
+	case *appsv1.Deployment:
+		want, ds := replicas(o.Spec.Replicas), o.Status
+		if ds.ObservedGeneration < o.Generation || ds.UpdatedReplicas < want || ds.AvailableReplicas < want || ds.Replicas != ds.UpdatedReplicas {
+			return time.Time{}, "", false
+		}
+		for _, c := range ds.Conditions {
+			if c.Type == appsv1.DeploymentProgressing && c.Reason == "NewReplicaSetAvailable" {
+				return c.LastUpdateTime.Time, "", true
+			}
+		}
+		return time.Time{}, "", true
+	case *appsv1.StatefulSet:
+		us := o.Spec.UpdateStrategy
+		if us.Type == appsv1.OnDeleteStatefulSetStrategyType ||
+			(us.RollingUpdate != nil && us.RollingUpdate.Partition != nil && *us.RollingUpdate.Partition > 0) {
+			return time.Time{}, NoteManual, true
+		}
+		ss := o.Status
+		return time.Time{}, "", ss.ObservedGeneration >= o.Generation && ss.ReadyReplicas >= replicas(o.Spec.Replicas) &&
+			ss.UpdateRevision == ss.CurrentRevision
+	case *appsv1.DaemonSet:
+		if o.Spec.UpdateStrategy.Type == appsv1.OnDeleteDaemonSetStrategyType {
+			return time.Time{}, NoteManual, true
+		}
+		ds := o.Status
+		return time.Time{}, "", ds.ObservedGeneration >= o.Generation &&
+			ds.UpdatedNumberScheduled == ds.DesiredNumberScheduled && ds.NumberAvailable == ds.DesiredNumberScheduled
+	case *batchv1.CronJob:
+		return time.Time{}, NoteNextRun, true
+	}
+	return time.Time{}, "", false
 }

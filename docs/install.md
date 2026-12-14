@@ -41,7 +41,7 @@ Both are public: no registry login or pull secret is needed.
 | Helm 3.8 or newer, or Flux's helm-controller | installing | |
 | Flux v2 | everything but the Setup page | However it was installed: `flux bootstrap`, `flux install` or the Flux Operator. |
 | Flux's image-reflector-controller and image-automation-controller | tracking images | Optional parts of Flux, and often absent. [Adding them](#add-fluxs-image-controllers) is one command. |
-| Deployments that Flux applies from Git | something to manage | A Flux `Kustomization` whose source is a `GitRepository` that tracks a branch. See [what it can manage](#what-flux-retro-can-manage). |
+| Deployments, StatefulSets, DaemonSets or CronJobs that Flux applies from Git | something to manage | A Flux `Kustomization` whose source is a `GitRepository` that tracks a branch. See [what it can manage](#what-flux-retro-can-manage). |
 | Git credentials that may push | automating and releasing | Flux's own credentials are used, and they are usually read-only. See [Git write access](#give-fluxs-git-credentials-write-access). |
 | An OpenID Connect provider | signing in | Pocket ID, Dex, Keycloak, Okta, Entra ID, GitLab and so on. Not needed for a first look. |
 | A hostname with a TLS certificate | signing in | Sign-in is offered over HTTPS only: the session cookie is not sent otherwise. Served by an Ingress or by a Gateway. |
@@ -80,7 +80,7 @@ Open <http://localhost:9080>.
   installed, the Git credentials can push, and a workload is tracked. It stops
   at the first one that is not true and shows the command or the key to fix
   it. The page refreshes by itself.
-- **Deploy** lists every Deployment, with a reason on each one that cannot be
+- **Deploy** lists every Deployment, StatefulSet, DaemonSet and CronJob, with a reason on each one that cannot be
   changed.
 
 Anyone who can port-forward to the pod acts with flux-retro's full access in
@@ -748,11 +748,16 @@ what the signed-in person may do:
 
 | To | The person needs, in that namespace |
 | --- | --- |
-| see a workload | `list` on `deployments.apps` |
+| see a Deployment | `list` on `deployments.apps` |
 | change one (automate, lock, release, set a policy) | `patch` on that `deployments.apps` object |
-| change a Deployment a HelmRelease renders | also `patch` on that `helmreleases.helm.toolkit.fluxcd.io` object |
+| see or change a StatefulSet, DaemonSet or CronJob | the same on `statefulsets.apps`, `daemonsets.apps` or `cronjobs.batch` |
+| change anything a `HelmRelease` renders | also `patch` on that `helmreleases.helm.toolkit.fluxcd.io` object |
 | change a chart | `patch` on its `ocirepositories.source.toolkit.fluxcd.io` object |
 | change Flux itself | `patch` on its `fluxinstances.fluxcd.controlplane.io` object |
+
+Each kind is asked about by itself. Someone who may list Deployments and
+not StatefulSets sees no StatefulSet, and a chart and Flux itself are seen
+by whoever may list Deployments in their namespace.
 
 So the built-in `view` and `edit` roles are enough:
 
@@ -784,7 +789,7 @@ kubectl auth can-i patch deployment/<name> -n apps --as jane@example.com --as-gr
 ```
 
 Nobody is given access to the cluster by this. flux-retro never patches a
-Deployment; `patch` is only the question it asks. What a person can do through
+workload; `patch` is only the question it asks. What a person can do through
 it is commit to Git, as themselves: their name and email are the commit's
 author.
 
@@ -864,12 +869,22 @@ install, the second is in History. flux-retro keeps a trail for an hour
 and in memory only, and stops watching a change that has not finished after
 ten minutes; the trail then says which step it was waiting for.
 
+The last step ends by the workload's kind. A Deployment, StatefulSet or
+DaemonSet is waited for as `kubectl rollout status` waits. A CronJob is
+done once it holds the version: its next run uses it, and no run is waited
+for. A StatefulSet or DaemonSet that replaces pods only when they are
+deleted (`OnDelete`, or a partition above 0) is done likewise, and the
+trail says that its pods take the version when they are replaced.
+
 ### What flux-retro can manage
 
 A row can be changed when all of this is true:
 
-- it is an `apps/v1` Deployment, an `OCIRepository` that holds a Helm chart,
-  or a Flux Operator `FluxInstance`;
+- it is an `apps/v1` Deployment, StatefulSet or DaemonSet, a `batch/v1`
+  CronJob, an `OCIRepository` that holds a Helm chart, or a Flux Operator
+  `FluxInstance`;
+- no operator made it: an object with a controller owner reference is not
+  declared in Git, whatever labels it carries;
 - a Flux `Kustomization` applies it, or the `HelmRelease` that renders it
   (Flux labels what it applies with `kustomize.toolkit.fluxcd.io/name` and
   `/namespace`);
@@ -882,7 +897,9 @@ A row can be changed when all of this is true:
   strategic-merge patch file of an overlay; `spec.ref.tag` of the
   `OCIRepository`; or `spec.distribution.version` of the `FluxInstance`.
 
-Everything else is still listed, read-only, with the reason.
+A row of one of these kinds that fails another of these conditions is still
+listed, read-only, with the reason. Jobs, bare Pods and kinds of other API
+groups (Argo Rollouts, Knative) are not rows at all.
 
 A `HelmRelease` is one row, holding its chart and the images it renders, and
 it is upgraded one way. **Automate** on the row asks which:
@@ -1045,11 +1062,12 @@ Deployment (`kubectl describe deploy <name>`).
 | After **Sign out**, Pocket ID asks to confirm, or shows its own page | The client has no logout callback URL, or not exactly `https://<your host>/`. See [In Pocket ID](#1-in-pocket-id-groups-and-the-client). |
 | Pocket ID says "The redirect_uri … is not registered for this client" | The callback URL of the client is not exactly `oidc.redirectURL`. |
 | Pocket ID says "You're not allowed to access this service" | The person is in none of the groups the client allows. Allow one of their groups under **Who can sign in** on the client. |
-| Signed in, but no workloads | Your user may not `list` Deployments anywhere. Ask Kubernetes the same question flux-retro asks, with the user name and groups from your login, including any prefix: `kubectl auth can-i list deployments -n <namespace> --as <user> --as-group <group>`. See [Give people access](#give-people-access). |
+| After an upgrade to 0.3.0 the UI does not answer, and the log says it may not list `statefulsets`, `daemonsets` or `cronjobs` | The image is newer than the chart's ClusterRole. Upgrade with the chart of the same version, and do not set `image.tag` alone. |
+| Signed in, but no workloads | Your user may not `list` Deployments anywhere (or StatefulSets, DaemonSets, CronJobs: each kind is asked about by itself). Ask Kubernetes the same question flux-retro asks, with the user name and groups from your login, including any prefix: `kubectl auth can-i list deployments -n <namespace> --as <user> --as-group <group>`. See [Give people access](#give-people-access). |
 | Signed in, but with no groups | The token has no `groups` claim. Ask for the scope your provider needs for it, set `oidc.groupsClaim`, or bind roles to users instead. |
 | Everyone is signed out when the pod restarts | There is no fixed session key. Set `session.key`, or add `session-key` to your Secret. |
 | The `HTTPRoute` exists but the name does not answer | The Gateway did not accept it. `kubectl describe httproute flux-retro` says why; most often the listener's `allowedRoutes` does not include flux-retro's namespace, or `sectionName` names a listener that does not exist. |
-| Setup stays on the Git step and says no Deployment can be changed | Nothing it sees is applied by Flux from a Git branch, directly or through a HelmRelease. See [what it can manage](#what-flux-retro-can-manage). |
+| Setup stays on the Git step and says no workload can be changed | Nothing it sees is applied by Flux from a Git branch, directly or through a HelmRelease. See [what it can manage](#what-flux-retro-can-manage). |
 | Deploy only shows a banner about setup | The image controllers are missing, so nothing is managed yet. See [Add Flux's image controllers](#add-fluxs-image-controllers). |
 | A workload says it is not applied by a Flux Kustomization | It was created by hand or by another tool, so there is no Git file to edit. |
 | A workload shows `ValuesImageNotFound` | The tag comes from the chart's default or from `valuesFrom`. Write the image's `repository` and the running `tag` into `spec.values` of the HelmRelease. |
@@ -1064,7 +1082,7 @@ Deployment (`kubectl describe deploy <name>`).
 | Git fails for a `GitRepository` outside `flux-system`, or Setup says "secret not readable" | Its Secret is not in `gitSecrets`, and its namespace is not in `gitSecretNamespaces`, so flux-retro may not read it. Setup shows the value to add for either. Naming the Secret lets flux-retro read that one; listing the namespace lets it read any Secret there whose name it knows. |
 | A workload shows `UnsupportedPatch` | A kustomize overlay changes the workload, or the values of its HelmRelease, in a way flux-retro does not follow: a JSON patch, a patch addressed by a label selector, a tag set by an inline patch, or an image inside a list that a patch also sets. The message says which. Set the tag in the HelmRelease itself or in a strategic-merge patch file. |
 | A HelmRelease's row says the release failed | helm-controller could not install or upgrade it; the message is its own. What runs may be what ran before. flux-retro does not wait for a failed release: a tag can still be set and the row automated, and helm-controller tries again when the values change. |
-| A second Deployment of a HelmRelease is "updated with" another one (`SharedLine`) | Both run the same image, and the values hold one line for it. One policy and one marker serve both, and one commit upgrades both. Nothing is wrong. |
+| A second workload of a HelmRelease is "updated with" another one (`SharedLine`) | Both run the same image, and the values hold one line for it. One policy and one marker serve both, and one commit upgrades both. Nothing is wrong. |
 | A workload shows `ImageMismatch` | The image in the cluster is not the image in Git, so someone changed it by hand or Flux has not caught up. flux-retro waits rather than guess. |
 | An `ImageUpdateAutomation` is not ready, with a message about cross-namespace references | Flux runs with `--no-cross-namespace-refs`. flux-retro's automation refers to the `GitRepository` from the workload's namespace, which that setting forbids. |
 | A change stays pending | Flux has not applied the commit yet. A Kustomization applies a commit as soon as its `GitRepository` has fetched it, and flux-retro asks for that fetch after each commit, so this is normally seconds. If it lasts, the source cannot fetch or the Kustomization cannot apply: `flux get sources git` and `flux get kustomizations` say which. |

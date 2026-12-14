@@ -145,7 +145,9 @@ func (s *Server) prune(ctx context.Context, ch *change) ([]gitops.Problem, *apiE
 			break
 		}
 		head = out.Head
-		name := func(it changeItem) string { return it.sub.target.Namespace + "/" + it.sub.target.Name }
+		// As the writer labels a problem (GIT-14): with the kind, for a kind
+		// that may share its name with a Deployment.
+		name := func(it changeItem) string { return it.sub.target.Label() }
 		bad := map[string][]gitops.Problem{}
 		for _, p := range out.Problems {
 			if p.Workload == "" && len(ch.items) == 1 {

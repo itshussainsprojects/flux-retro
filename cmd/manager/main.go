@@ -1,4 +1,4 @@
-// Command manager runs flux-retro: the controller that turns Deployment
+// Command manager runs flux-retro: the controller that turns workload
 // annotations into Flux image automation, and the web UI in front of it.
 package main
 

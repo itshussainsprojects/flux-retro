@@ -103,7 +103,7 @@ func TestTrackMany(t *testing.T) {
 			{"invisible namespace", "bob", tracks(named("team-b", "elsewhere")), http.StatusNotFound, "NotFound"},
 			{"read-only user", "bob", tracks(named("default", "plain")), http.StatusForbidden, "Forbidden"},
 			{"listed twice", "jane", tracks(named("default", "plain"), named("default", "plain")), http.StatusBadRequest, "BadRequest"},
-			{"unknown kind", "jane", tracks(map[string]string{"kind": "StatefulSet", "namespace": "default", "name": "plain"}), http.StatusBadRequest, "BadRequest"},
+			{"unknown kind", "jane", tracks(map[string]string{"kind": "Job", "namespace": "default", "name": "plain"}), http.StatusBadRequest, "BadRequest"},
 			{"none", "jane", tracks(), http.StatusBadRequest, "BadRequest"},
 			{"too many", "jane", tracks(many...), http.StatusBadRequest, "BadRequest"},
 		}

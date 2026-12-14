@@ -70,12 +70,14 @@ type event struct {
 	warning  bool
 	reason   string
 	message  string
+	// object is what the event was recorded on.
+	object client.Object
 }
 
 type sink struct{ events []event }
 
 func (s *sink) Event(o client.Object, warning bool, reason, message string) {
-	s.events = append(s.events, event{o.GetName(), warning, reason, message})
+	s.events = append(s.events, event{o.GetName(), warning, reason, message, o})
 }
 
 func (s *sink) reasons() []string {
@@ -85,6 +87,8 @@ func (s *sink) reasons() []string {
 	}
 	return out
 }
+
+var manifestKind = regexp.MustCompile(`(?m)^kind: (\S+)$`)
 
 type env struct {
 	t      *testing.T
@@ -109,8 +113,9 @@ func newEnv(t *testing.T, files map[string]string, extra ...client.Object) *env 
 		fluxtest.Kustomization("./apps", sha),
 	}
 	for name, content := range files {
-		if strings.HasPrefix(name, "apps/") && strings.Contains(content, "kind: Deployment") {
-			objs = append(objs, fluxtest.Deployment(t, content))
+		// Every pod workload under apps/, of whatever kind (DSC-19).
+		if m := manifestKind.FindStringSubmatch(content); strings.HasPrefix(name, "apps/") && m != nil && flux.IsPodKind(m[1]) {
+			objs = append(objs, fluxtest.Object(t, content))
 		}
 	}
 	objs = append(objs, extra...)

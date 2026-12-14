@@ -213,7 +213,10 @@ func TestChart(t *testing.T) {
 	t.Run("DEP-2 cluster-wide RBAC is exactly the allowed set", func(t *testing.T) {
 		all := []string{"create", "delete", "get", "list", "patch", "update", "watch"}
 		want := map[string][]string{
-			"apps/deployments":                               {"get", "list", "watch"},
+			"apps/deployments":  {"get", "list", "watch"},
+			"apps/statefulsets": {"get", "list", "watch"},
+			"apps/daemonsets":   {"get", "list", "watch"},
+			"batch/cronjobs":    {"get", "list", "watch"},
 			"kustomize.toolkit.fluxcd.io/kustomizations":     {"get", "list", "watch"},
 			"helm.toolkit.fluxcd.io/helmreleases":            {"get", "list", "watch"},
 			"source.toolkit.fluxcd.io/gitrepositories":       {"get", "list", "patch", "watch"},

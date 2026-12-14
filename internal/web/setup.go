@@ -685,10 +685,10 @@ func askedAbout(u auth.User) Fix {
 	}
 	return Fix{
 		Label: "Who Kubernetes was asked about",
-		Intro: fmt.Sprintf("You are signed in as %s, %s, as your identity provider sent them. A namespace is shown to you when that user or one of those groups may list Deployments in it, and none may. A RoleBinding has to name a group exactly as it is written here: a provider may write a group's name otherwise than it shows it to people, with underscores for hyphens, say. To ask Kubernetes the same question, with a namespace you expected to see:", u.Username, groups),
+		Intro: fmt.Sprintf("You are signed in as %s, %s, as your identity provider sent them. A namespace's Deployments, StatefulSets, DaemonSets and CronJobs are shown to you where that user or one of those groups may list them, each kind asked for itself, and none may. A RoleBinding has to name a group exactly as it is written here: a provider may write a group's name otherwise than it shows it to people, with underscores for hyphens, say. To ask Kubernetes the same question, with a namespace you expected to see:", u.Username, groups),
 		Kind:  "command",
 		Text:  cmd,
-		Outro: "\"no\" means that no binding names this user or one of these groups. Add one, or change the one that names the group another way; the page follows within 30 seconds.",
+		Outro: "\"no\" means that no binding names this user or one of these groups. Add one, or change the one that names the group another way; the page follows within 30 seconds. For the other kinds ask the same of statefulsets.apps, daemonsets.apps or cronjobs.batch.",
 	}
 }
 
@@ -710,10 +710,10 @@ func shellWord(s string) string {
 func nothingToPush(list []Workload) (detail string, fixes []Fix) {
 	manageable := Fix{
 		Label: "Add a workload flux-retro can manage",
-		Intro: "flux-retro changes Deployments that a Flux Kustomization applies from a branch of a GitRepository: from plain manifests, or through a HelmRelease whose values name the image. Keep one that way, for instance under a path one of your Kustomizations already applies, and this step goes on to check that repository's credentials.",
+		Intro: "flux-retro changes Deployments, StatefulSets, DaemonSets and CronJobs that a Flux Kustomization applies from a branch of a GitRepository: from plain manifests, or through a HelmRelease whose values name the image. Keep one that way, for instance under a path one of your Kustomizations already applies, and this step goes on to check that repository's credentials.",
 	}
 	if len(list) == 0 {
-		return "No Deployment is visible to you yet, so there is nothing to check.", []Fix{manageable}
+		return "No workload is visible to you yet, so there is nothing to check.", []Fix{manageable}
 	}
 	var helm, unmanaged, other int
 	for _, w := range list {
@@ -737,12 +737,12 @@ func nothingToPush(list []Workload) (detail string, fixes []Fix) {
 		why = append(why, count(other, "comes", "come")+" from a source that cannot be pushed to")
 	}
 	detail = fmt.Sprintf("flux-retro sees %s here and can change none of them: %s. So there is no repository to check.",
-		count(len(list), "Deployment", "Deployments"), joinAnd(why))
+		count(len(list), "workload", "workloads"), joinAnd(why))
 	fixes = []Fix{manageable}
 	if helm > 0 {
 		fixes = append(fixes, Fix{
 			Label: "Workloads from a Helm release",
-			Intro: "flux-retro changes a chart's image tag in the values of its HelmRelease, and for that the HelmRelease has to be on this cluster, applied by a Flux Kustomization from Git. These Deployments carry helm-controller's labels, but the HelmRelease they name is not here. They stay on the Deploy page, read-only.",
+			Intro: "flux-retro changes a chart's image tag in the values of its HelmRelease, and for that the HelmRelease has to be on this cluster, applied by a Flux Kustomization from Git. These workloads carry helm-controller's labels, but the HelmRelease they name is not here. They stay on the Deploy page, read-only.",
 		})
 	}
 	return detail, fixes
@@ -861,7 +861,7 @@ func (s *Server) stepWorkload(apis APIs, list []Workload) SetupStep {
 		},
 		{
 			Label: "In Git",
-			Intro: "Or annotate a Deployment yourself and push. flux-retro notices, creates the Flux image objects and commits the setter marker.",
+			Intro: "Or annotate a Deployment, StatefulSet, DaemonSet or CronJob yourself and push. flux-retro notices, creates the Flux image objects and commits the setter marker.",
 			Kind:  "yaml",
 			Text:  "metadata:\n  annotations:\n    " + s.Annotations.Key("automated") + ": \"true\"\n    " + s.Annotations.Key("policy") + ": \"semver:^1.0.0\"",
 		},

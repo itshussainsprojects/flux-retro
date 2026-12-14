@@ -626,7 +626,7 @@ func TestSetup(t *testing.T) {
 			t.Fatalf("setup = %s: %+v", states(s), git)
 		}
 		for _, want := range []string{
-			"sees 3 Deployments here and can change none of them",
+			"sees 3 workloads here and can change none of them",
 			"2 are rendered by a Helm release that is not a HelmRelease on this cluster",
 			"1 is not applied by a Flux Kustomization",
 			"no repository to check",

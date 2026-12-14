@@ -146,7 +146,6 @@ func took(s TrailStep) time.Duration {
 // on its way to the cluster, with when it began and ended.
 func TestTrail(t *testing.T) {
 	ctx := context.Background()
-	sec := func(base time.Time, n int) time.Time { return base.Add(time.Duration(n) * time.Second) }
 
 	t.Run("WEB-24 automating is followed through Flux's own commit to the rollout", func(t *testing.T) {
 		e := newEnv(t)
