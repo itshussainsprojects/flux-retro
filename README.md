@@ -1,7 +1,7 @@
 # flux-retro
 
-**Flux v1-style image automation for Flux v2.** Annotate a Deployment, or tick a
-checkbox in a web UI, and the things Flux v2 makes you write by hand are
+**Flux v1-style image automation for Flux v2.** Annotate a Deployment,
+StatefulSet, DaemonSet or CronJob, or tick a checkbox in a web UI, and the things Flux v2 makes you write by hand are
 produced for you: the `ImageRepository`, the `ImagePolicy`, the
 `ImageUpdateAutomation`, and the `# {"$imagepolicy": ...}` setter marker in
 Git.
@@ -45,9 +45,10 @@ over the cluster.
                             └──▶ Flux applies it to the cluster
 ```
 
-1. It watches `apps/v1` Deployments for the annotations below.
+1. It watches `apps/v1` Deployments, StatefulSets and DaemonSets and
+   `batch/v1` CronJobs for the annotations below.
 2. It follows the `kustomize.toolkit.fluxcd.io/name` and `/namespace` labels
-   from the Deployment to its Flux `Kustomization`, and from there to the
+   from the workload to its Flux `Kustomization`, and from there to the
    `GitRepository`: URL, branch, path and credentials.
 3. For a tracked workload it creates an `ImageRepository` and an `ImagePolicy`
    per container, in the workload's namespace.
@@ -59,8 +60,8 @@ The same steps work wherever one line in Git decides a version:
 
 | What | The line | Annotations go on |
 | --- | --- | --- |
-| A Deployment kept as a manifest | `image:` | the Deployment |
-| A Deployment that a `HelmRelease` renders | the image's `tag:` in `spec.values` | the HelmRelease |
+| A Deployment, StatefulSet, DaemonSet or CronJob kept as a manifest | `image:` | the object itself |
+| One of those that a `HelmRelease` renders | the image's `tag:` in `spec.values` | the HelmRelease |
 | A Helm chart from an `OCIRepository` | `spec.ref.tag` | the OCIRepository |
 | Flux itself, under the [Flux Operator](https://fluxoperator.dev) | `spec.distribution.version` of the `FluxInstance` | the FluxInstance |
 
@@ -206,8 +207,8 @@ down.
 
 Three views: **Deploy**, **History** and **Setup**.
 
-**Deploy** is one table of every Deployment you may see, one row per
-container, with a row for each HelmRelease and one for Flux: image, current
+**Deploy** is one table of every Deployment, StatefulSet, DaemonSet and
+CronJob you may see, one row per container, with a row for each HelmRelease and one for Flux: image, current
 tag, the latest tag its policy selects, the policy, whether it is locked,
 whether it is automated, and an **Update** button when there is something
 newer. A HelmRelease's row holds its chart and the images it renders. The tiles above it count workloads, automated,
@@ -279,8 +280,9 @@ Login is OpenID Connect (authorization code with PKCE). The session lives in an
 encrypted, HTTP-only cookie; nothing is stored server-side.
 
 flux-retro has no permission model of its own. It asks Kubernetes: you see a
-namespace's workloads if you may `list deployments` there, and you may change a
-workload if you may `patch` that Deployment. The OIDC claims become the
+namespace's Deployments if you may `list deployments` there, and you may change
+one if you may `patch` it. A StatefulSet, DaemonSet or CronJob goes by its own
+resource in the same way. The OIDC claims become the
 Kubernetes username and groups, using the same flag names as kube-apiserver
 (`oidc.usernameClaim`, `oidc.groupsClaim`, and the prefixes), so the RBAC you
 already have applies.
@@ -295,7 +297,7 @@ HTTPS.
 
 ## What flux-retro may do
 
-- Read Deployments, Kustomizations, GitRepositories, HelmReleases,
+- Read Deployments, StatefulSets, DaemonSets, CronJobs, Kustomizations, GitRepositories, HelmReleases,
   OCIRepositories and `FluxInstance` objects cluster-wide, and list Events,
   where the Flux Operator says which Flux versions it installs.
 - Manage `ImageRepository`, `ImagePolicy` and `ImageUpdateAutomation` objects.
@@ -304,7 +306,7 @@ HTTPS.
   Git credentials the `GitRepository` already uses. It has no cluster-wide Secret access and no Git credentials of its own.
 - Create SubjectAccessReviews, to ask Kubernetes about the signed-in user.
 
-It does not write Deployments, HelmReleases or any other workload. The pod runs as non-root with a read-only root
+It does not write Deployments, HelmReleases or any other workload: it reads them. The pod runs as non-root with a read-only root
 filesystem; clones live in an `emptyDir`.
 
 ## When it will not write
@@ -329,11 +331,18 @@ that would alter anything but the intended scalar is abandoned.
 
 The [roadmap](Roadmap.md) says which of these are planned, and for which
 release: tracking many workloads at once, and the limits marked so below,
-in 0.1.1; sign-in with Pocket ID in 0.2.0; the other kinds of workload in
-0.3.0.
+in 0.1.1; sign-in with Pocket ID in 0.2.0.
 
-- `apps/v1` Deployments only. StatefulSets, DaemonSets and CronJobs are not
-  handled yet.
+- Deployments, StatefulSets, DaemonSets and CronJobs only. Jobs, bare Pods
+  and kinds of other API groups (Argo Rollouts, Knative) are not rows.
+- A workload that an operator made, one with a controller owner reference,
+  is not declared in Git. It is a row that cannot be changed; change the
+  operator's own resource.
+- A CronJob's change reads as live once the CronJob holds the version. Its
+  next run is the first to use it, and no run is waited for.
+- A StatefulSet or DaemonSet that replaces pods only when they are deleted
+  (`OnDelete`, or a partition above 0) is not waited for either: the change
+  reads as live once the object holds the version.
 - For a `HelmRelease`, the image must be named in its inline `spec.values`,
   with a repository and a tag. A tag from `valuesFrom` or from the chart's
   default is shown and not changed.
@@ -342,7 +351,7 @@ in 0.1.1; sign-in with Pocket ID in 0.2.0; the other kinds of workload in
 - A HelmRelease whose values are set by an overlay patch is refused. While
   a release's upgrade has failed, its marker is neither added nor removed,
   so automating it waits until it is fixed; a tag set by hand is still
-  committed. Two Deployments of one release that run the same image share
+  committed. Two workloads of one release that run the same image share
   one line of values: both are updated, and the second reads as if another
   policy had it. An image the values name in a shape flux-retro does not
   read shows as decided by the chart. (0.1.1)
@@ -351,7 +360,8 @@ in 0.1.1; sign-in with Pocket ID in 0.2.0; the other kinds of workload in
   are. (0.1.1)
 - Flagger: a change reads as live when the HelmRelease has upgraded, which
   is before Flagger has promoted it. The `-primary` Deployment is a row of
-  its own that cannot be changed.
+  its own that cannot be changed: Flagger made it, and Git does not
+  declare it.
 - Renovate is not seen. Where a Renovate rule and Flux's automation follow
   the same line, Flux commits first and Renovate's pull request goes stale.
   Choose one for each line.
