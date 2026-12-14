@@ -328,7 +328,9 @@ that would alter anything but the intended scalar is abandoned.
 ## Limitations
 
 The [roadmap](Roadmap.md) says which of these are planned, and for which
-release: sign-in with Pocket ID in 0.2.0.
+release: tracking many workloads at once, and the limits marked so below,
+in 0.1.1; sign-in with Pocket ID in 0.2.0; the other kinds of workload in
+0.3.0.
 
 - `apps/v1` Deployments only. StatefulSets, DaemonSets and CronJobs are not
   handled yet.
@@ -337,6 +339,25 @@ release: sign-in with Pocket ID in 0.2.0.
   default is shown and not changed.
 - Chart versions from an `OCIRepository` only. A `HelmRepository` or
   `HelmChart` version is not followed.
+- A HelmRelease whose values are set by an overlay patch is refused. While
+  a release's upgrade has failed, its marker is neither added nor removed,
+  so automating it waits until it is fixed; a tag set by hand is still
+  committed. Two Deployments of one release that run the same image share
+  one line of values: both are updated, and the second reads as if another
+  policy had it. An image the values name in a shape flux-retro does not
+  read shows as decided by the chart. (0.1.1)
+- A row applied from a GitRepository whose key cannot push still offers its
+  buttons, and fails at the commit. Setup says which GitRepositories those
+  are. (0.1.1)
+- Flagger: a change reads as live when the HelmRelease has upgraded, which
+  is before Flagger has promoted it. The `-primary` Deployment is a row of
+  its own that cannot be changed.
+- Renovate is not seen. Where a Renovate rule and Flux's automation follow
+  the same line, Flux commits first and Renovate's pull request goes stale.
+  Choose one for each line.
+- The steps of a change follow one commit of Flux's automation. An update
+  of another workload that lands in the same minute can be counted to the
+  wrong row.
 - Flux itself only under the Flux Operator, and only the distribution from
   `ghcr.io/fluxcd`. A bootstrapped Flux is not upgraded.
 - Public images and charts, or ones the workload's own pull secret opens.

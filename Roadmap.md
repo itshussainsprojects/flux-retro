@@ -8,9 +8,10 @@ cluster; each section says what that check is.
 | --- | --- | --- |
 | [0.0.1](#001) | First release: Deployments from plain manifests | Released |
 | [0.0.2](#002) | Reachable on a home network: Gateway API, LAN mode | Released |
-| [0.1.0](#010) | Automate HelmReleases | In progress, design below |
-| [0.1.1](#011) | Track all: start tracking many workloads in one commit | Planned |
-| [0.2.0](#020) | Sign-in with Pocket ID | Planned |
+| [0.1.0](#010) | Automate HelmReleases | In candidates; [what one still has to show](#before-it-is-released) |
+| [0.1.1](#011) | Track all, and the rough edges 0.1.0 leaves | Planned, next |
+| [0.2.0](#020) | Sign-in with Pocket ID, over TLS; what this project is | Planned |
+| [0.3.0](#030) | StatefulSets, DaemonSets and CronJobs | Planned |
 | [0.4.0](#040) | From `flux bootstrap` to the Flux Operator; push to a review branch | Planned |
 
 The cluster these are checked on is a single-node k3s with Flux, Traefik as the
@@ -18,6 +19,29 @@ Gateway API implementation, and a cluster repository whose `main` branch took
 changes only by pull request until the candidate `0.1.0-rc.7`. Several
 items below exist because of that; the rule has since been taken off, so that
 image automation can commit there.
+
+## How a release is made
+
+From 0.1.0 on.
+
+- **A release is a candidate that passed.** Candidates are `X.Y.Z-rc.N`.
+  They are published the way a release is and installed on the cluster. The
+  release is the candidate that passed with its version line changed, and
+  nothing else.
+- **What a candidate has to show is written down first**, under "Before it
+  is released" in the release's section. It is of two kinds: seen on the
+  cluster, where the Git host, the registry and the other tenants are real;
+  and passed by the end-to-end run (`make e2e`), which installs from nothing
+  into a cluster nobody has prepared.
+- **A bug found in a candidate** is fixed and makes the next candidate.
+- **A feature asked for while a release is being checked** goes into a later
+  release, and gets its place in this file the same day. A release is done
+  when its own list is.
+- **A limit that is known and stays** is said in the
+  [README](README.md#limitations) before the release, in words a person
+  would search for.
+- **Patch releases** (0.1.1) are small, come from what the last check
+  showed, and do not wait for a theme.
 
 ## 0.0.1
 
@@ -163,6 +187,10 @@ read-only; and three known rough edges:
 3. A release whose upgrade failed and rolled back never reads as in sync, so
    flux-retro waits and will not write the tag that would fix it.
 
+Since then the demo has HelmReleases, the README and the install guide
+describe 0.1.0, and the end-to-end run has a HelmRelease (after rc.9). The
+three rough edges are as they were, and are in [0.1.1](#011).
+
 **Also in 0.1.0, in the dashboard.**
 
 - *Automate on the row.* Every workload that can be automated has an
@@ -286,7 +314,7 @@ on the test cluster and with the operator's own tools:
   pull requests only when this was written and takes commits now, and
   Renovate already proposes the two together there, with a check in CI that
   the operator ships the Flux version asked for. So this is also the first
-  real case of open question 2.
+  real case of question 2 under "Decided, and not in 0.1.0".
 
 **Where B and C stand.** Written and tested on the branch `helm-releases`,
 and run in the demo (`make demo`), which now has two charts, a Flux Operator
@@ -473,6 +501,20 @@ Checked on the cluster with rc.8, and what it led to:
   says what decides each step's length. In the candidate `0.1.0-rc.9`,
   and seen in the demo only when that was made.
 
+Found by the end-to-end run after rc.9 and fixed in the candidate
+`0.1.0-rc.10`:
+
+- *A release's rollout was timed to its beginning.* The run got its
+  HelmRelease, and the first trail it printed said three seconds in all for
+  two commits, a Helm upgrade and a new pod. Two things were wrong. The
+  HelmRelease's part ended at the time Helm records for a release, which is
+  when the upgrade began; it now ends when the release turns Ready. And the
+  Deployment's part could end on the rollout from before the change,
+  because a Deployment nobody has touched yet still says it is rolled out;
+  it is now looked at once it runs what was asked for and its release has
+  upgraded. The same run then said 7.7 seconds for the image and 21.7 for
+  the chart, most of it Helm waiting for the pod.
+
 Asked for at this point and kept out of 0.1.0: [Track all](#011).
 
 ### Needed by both
@@ -490,40 +532,109 @@ Asked for at this point and kept out of 0.1.0: [Track all](#011).
   refusals, each cited by a test, before the code; the kind end-to-end run
   gains a HelmRelease and an OCIRepository.
 
-### Open questions
+### Decided, and not in 0.1.0
 
-1. A chart whose values name the image in a shape not listed above, or name
-   only a tag. Offer a per-release annotation naming the values path, or
-   keep refusing and ask for `repository` to be written out?
-2. Something else already bumps the line (Renovate proposes chart pins on the
-   test cluster; hand-written `ImagePolicy` objects follow some images).
-   flux-retro must notice an existing marker or policy and leave it, as FLX-8
-   does for objects; what it should say about a Renovate rule it cannot see.
-3. Flagger: a HelmRelease whose Deployment is a canary target has two
-   Deployments for one release. Which is shown, and what "running tag" means
-   mid-rollout.
-4. `HelmRepository` and `HelmChart` sources (`spec.chart.spec.version`). The
-   line can take a marker; an HTTP Helm repository cannot be scanned by an
-   `ImageRepository`. Not in 0.1.0 unless the answer is cheap.
+Four questions were open while this was designed. Each is answered by what
+0.1.0 does, and none of them holds the release.
+
+1. **Values that name the image in another shape, or by a tag alone.** Shown
+   with the version that runs, and not changed. The API and the controller
+   refuse with the way out: write `repository` and `tag` into the release's
+   inline values. The dashboard's row does not say that yet. It reads "With
+   the chart", as for values that set no tag at all, which is wrong for a
+   tag written in a shape flux-retro does not read; telling the two apart
+   on the row is in [0.1.1](#011). No annotation that names a path in the
+   values: it is a second thing to keep right, and writing two lines of
+   values is the smaller ask.
+2. **A line something else already follows.** A marker that names someone
+   else's policy is left alone (YML-3), and so is an image object of the
+   same name that flux-retro did not make (FLX-8). The refusal of the
+   change names the policy. A chart with `ref.semver` follows its range by itself and is
+   shown as doing so. A Renovate rule cannot be seen from the cluster, so
+   flux-retro says nothing about it: where both follow one line, Flux's
+   automation commits first and Renovate's pull request goes stale. Choose
+   one for each line. The README says so.
+3. **Flagger.** The row is the release, and its version is that of the
+   Deployment the release renders. The `-primary` Deployment Flagger makes is a row of its
+   own that nothing in Git declares, and says so. A change reads as live
+   when the release has upgraded, which is before Flagger has promoted it:
+   flux-retro does not read `Canary` objects. Seen on the cluster, where one
+   release is a canary target. A known limit.
+4. **Charts from a `HelmRepository` or a `HelmChart`.** Not followed. An
+   `ImageRepository` cannot scan an HTTP Helm repository, so there is
+   nothing in Flux to choose the version with. Moved to "Not scheduled".
+
+Three rough edges were written down under "Where A stands" after the first
+candidate, and are still there: two Deployments of one release that share a
+values line, values set by an overlay patch, and a release whose upgrade
+failed and rolled back. The third is narrower than it was written: only
+the controller waits for such a release, so its marker is neither added
+nor taken away and "Automate" is refused, while a tag set by hand is
+committed. They are limits of 0.1.0 and the work of [0.1.1](#011).
 
 ### Before it is released
 
-Checked on the cluster, with Podinfo installed a second time as a HelmRelease
-whose chart is an OCIRepository pinned to an old version and whose values pin
-an old image tag:
+The cluster has Podinfo installed a second time for this, as a HelmRelease
+whose chart is an OCIRepository pinned to an old version and whose values
+pin an old image tag, applied from a branch of its own. Everything else
+there is the cluster's own and is applied from `main`.
 
-1. The release is one row, with its chart and its image and the versions
-   available for each.
-2. Automating the image puts a marker on the `tag` line of the values, and
-   Flux raises it; the HelmRelease upgrades.
-3. Moving it to the chart puts a marker on `ref.tag` and ends the image
-   tag's automation in the same commit; Flux raises the chart and the
-   HelmRelease upgrades.
-4. A workload applied from the cluster's own branch is changed with the
-   write key the cluster already has, and Setup says which GitRepository
-   that key belongs to.
-5. One of the cluster's own HelmReleases is shown correctly and, where
-   something else already follows it, left alone.
+**Shown by the candidates so far**, up to `0.1.0-rc.9`:
+
+- The release is one row, with its chart and its image and the versions
+  available for each.
+- Automating the image puts a marker on the `tag` line of the values; Flux
+  raises it and the HelmRelease upgrades.
+- A workload applied from the cluster's own branch is changed with the write
+  key the cluster already has, and Setup says which GitRepository and which
+  Secret that is. The Secret is granted by name.
+- Charts of the cluster's own were automated from the dashboard, then Flux
+  with its operator, from the Flux row. Nothing was merged by hand.
+- A chart of the cluster's own that follows a range is shown as following
+  it, and left alone.
+- A change shows its steps and how long each took: tracking and untracking
+  on the fixture's branch, where the steps agree with the cluster's events
+  to within about a second.
+
+**Still to be shown, by the candidate that becomes 0.1.0:**
+
+1. *The move to the chart, in one commit.* On the fixture: the marker goes
+   on `ref.tag`, the image tag's automation ends and the pinned tag leaves
+   the values, together. Flux raises the chart, the release upgrades, and
+   the image is the chart's. On the cluster the pinned tag was taken out
+   by hand, so the single commit has not run there.
+2. *A whole trail on the deployed branch.* A chart of the cluster's own is
+   automated from `main`. The trail goes through the chain of
+   Kustomizations, Flux's own commit and the release's upgrade, ends as
+   live, and adds up to what the cluster's events say, to within a few
+   seconds. This changes the cluster, so its owner clicks.
+3. *A commit the Git host refuses for the branch.* A rule on the fixture's
+   branch for a minute. For a change made from the dashboard, flux-retro
+   says the commit was refused, in the host's words, does not retry, and
+   Setup remembers it until a commit gets through. The wording is matched against a test double so far; GitHub's
+   own has not been seen. If it is not recognised, that is a bug and a new
+   candidate.
+4. *From nothing.* `make e2e` passes on the candidate's commit, and covers
+   a HelmRelease whose chart comes from an OCIRepository in another
+   namespace: the Deployment's row names its release and chart and the
+   chart's row names the release, automating the image, the move to the
+   chart in one commit, and for each a trail that ends as live with every
+   part ended. That the two are drawn as one row is a test of the
+   dashboard's own (UI-21). Until rc.9 the run covered a Deployment from a
+   plain manifest only.
+
+**Then, with nothing changed but the version:** the pull request is
+described as what it became, and merged; the chart is `0.1.0`; the tag is
+made on `main`; the cluster's pin moves to it and Setup is ready there.
+
+**Known when it is released**, and in the README: the answers above; the
+three rough edges; a row whose key cannot push offers its buttons and fails
+at the commit, or as soon as the review opens where the secret cannot be
+read; a marker commit the controller makes, for an annotation pushed by
+hand, is tried again every half minute where the branch refuses it; a
+trail follows one commit of Flux's automation, so an update
+of another workload that lands in the same minute can be counted to the
+wrong row.
 
 ## 0.1.1
 
@@ -544,8 +655,43 @@ its own list is.
   before any "Automate all", which would let Flux change every workload on
   the page with one click, and is not planned.
 
-Checked on the cluster by tracking what is left untracked there in one
-commit.
+**What 0.1.0 leaves.** Small, and each one met on the cluster or written
+down while 0.1.0 was checked.
+
+- *Buttons that know the key cannot push.* Setup already knows which
+  GitRepository has a read-only key, no key, or a secret that cannot be
+  read. A row applied from it still offers "Automate" and "Update" and
+  fails at the commit, or for a secret that cannot be read as soon as the
+  review is opened. The row is disabled with Setup's verdict as the
+  reason, and "Track all" leaves such rows out and says how many.
+- *A release whose upgrade failed.* It never reads as in sync, so the
+  controller waits: it neither adds nor removes the marker, and "Automate"
+  is refused because the pods that were rolled back to and the values
+  disagree. A failed release is told apart from one still upgrading, a
+  change is allowed, and the row and the review say that it failed.
+- *Values in a shape flux-retro does not read.* The row says "With the
+  chart", which is wrong. It says that the values name the image in a way
+  it cannot edit, with the way out.
+- *A refused commit that the controller makes.* An annotation pushed to
+  Git by hand makes the controller commit the marker. Where the branch
+  refuses that, it is tried again every half minute as if the host were
+  down. It is treated as the refusal it is, and Setup is told.
+- *Events with the same reason.* An event whose message changed and whose
+  reason did not is folded into the first one, so the newest message is
+  not in `kubectl get events`. Each message is recorded.
+- *Two Deployments of one release on one values line.* The second reads as
+  someone else's automation. It gets its own wording: updated with the
+  first.
+- *Values set by an overlay patch.* Refused today. The marker goes into the
+  patch file, as it does for a Deployment.
+- *The end-to-end run on every release tag.* It is run by hand for 0.1.0.
+  The release workflow runs it before it publishes, so that a candidate
+  cannot be made from a commit that does not install.
+
+**Before it is released:** on the cluster, what is left untracked there is
+tracked in one commit, and a row applied from a GitRepository whose key
+cannot push is seen disabled, with the reason. The end-to-end run passes in
+the workflow that publishes the candidate.
 
 ## 0.2.0
 
@@ -566,8 +712,22 @@ OIDC sign-in flux-retro already has, against a Pocket ID issuer.
   values that work.
 - **Who may do what** stays as it is: Kubernetes decides, by impersonated
   SubjectAccessReview. The guide shows the RoleBindings for a Pocket ID group.
-- **Before it is released:** two people in different groups sign in on the
-  cluster and see different namespaces, and signing out ends the session.
+- **Before it is released**, two checks, as for 0.1.0.
+  *From nothing:* a second end-to-end run (`make e2e-oidc`) installs a real
+  Pocket ID and a Gateway with a certificate into its own cluster. Two
+  users in different groups sign in through the authorization-code flow
+  and see different namespaces; a write without permission is refused; the
+  cookie is for HTTPS only; signing out ends the session; plain HTTP does
+  not serve the app. Pocket ID signs people in with passkeys, which a
+  script has none of, so the run uses the one-time sign-in codes Pocket ID
+  issues through its API.
+  *On the cluster:* the cluster has no certificate and no HTTPS listener
+  when this is written, and its Pocket ID is its owner's. The owner
+  creates the application there and signs in with a passkey; the route
+  moves to an HTTPS listener and the install from `lanMode` to `oidc` in
+  one pull request. A second person in another group is the owner's to
+  arrange; where there is none, the two-group check stands on the
+  end-to-end run and the release says so.
 
 **Say what this project is, and show the way out of it.** With sign-in and TLS
 flux-retro becomes something a person could put in front of a team, so 0.2.0,
@@ -593,6 +753,38 @@ and not a release before it, is where the project states its purpose plainly.
 - **Leaving.** The guide ends with how to remove flux-retro and keep the
   automation: the objects and markers it made are plain Flux and go on
   working without it.
+
+## 0.3.0
+
+**StatefulSets, DaemonSets and CronJobs.** flux-retro handles `apps/v1`
+Deployments, from a plain manifest or rendered by a HelmRelease. A cluster's
+databases, its node agents and its scheduled jobs are the other three kinds,
+and they are shown nowhere. The image is on the same kind of line in each,
+and Flux's automation does not care which kind the line belongs to.
+
+- **The same row, the same four things.** Track, automate, lock, release a
+  tag. The annotations go on the object, as for a Deployment. A CronJob's
+  containers are one level further in (`spec.jobTemplate`).
+- **From a plain manifest and from HelmRelease values.** A HelmRelease is
+  still one row, whatever kinds it renders.
+- **Rolled out** means what each kind means by it: a StatefulSet's
+  replicas updated and ready, a DaemonSet's pods updated on every node it
+  is scheduled to, and for a CronJob that the object has the new template;
+  the next run uses it, and the trail says so and does not wait for it.
+- **Who may change it** is asked for the kind: someone allowed to patch
+  that StatefulSet, DaemonSet or CronJob.
+- **Permissions.** Read the three kinds cluster-wide. No new write access.
+- **Not in it:** Jobs, bare Pods, and kinds from other API groups (Argo
+  Rollouts, Knative). A kind an operator renders from its own resource is
+  shown as not declared in Git, as today.
+
+**Before it is released:** the end-to-end run tracks and automates one of
+each kind and sees each updated; on the cluster, the kinds that are there
+are listed, each traced to where it is declared or said not to be.
+
+After 0.3.0, in this order, each a release of its own: images and charts
+that need credentials, with one kind of workload identity and not all of
+them; and writing new files to Git, which [0.4.0](#040) needs first.
 
 ## 0.4.0
 
@@ -647,8 +839,9 @@ to take that rule off. This adds the other way, as a choice per repository.
 
 ## Not scheduled
 
-From the [limitations](README.md#limitations), in no order: StatefulSets,
-DaemonSets and CronJobs; opening the pull request, not only pushing its
+From the [limitations](README.md#limitations), in no order: chart versions from a `HelmRepository` or a
+`HelmChart`; reading Flagger's `Canary` objects, so that a change is live
+when it is promoted; opening the pull request, not only pushing its
 branch; commit signing and GitHub App authentication; listing a registry to
 say how far behind a workload is; more than one cluster; more than one
 replica.
