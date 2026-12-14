@@ -100,7 +100,20 @@ with annotations.
 - **CTL-14** When a Git operation fails (clone, fetch, push, credentials) the
   failure is reported on the workload as `GitError` and the namespace is
   reconciled again after 30 seconds. A failed Git operation changes nothing
-  in the cluster, so no watch event would otherwise retry it.
+  in the cluster, so no watch event would otherwise retry it. A push
+  refused by a branch rule is not such a failure (CTL-19).
+- **CTL-19** *Refused by a branch rule.* A commit of the controller that
+  the Git host refuses for the branch (GIT-19) is not a failed Git
+  operation: the host is there, and it would refuse again. It is reported
+  on the workload as `PushRefused`, with the host's words and what to do,
+  and is not retried after 30 seconds. The same commit is held back for ten
+  minutes, however often the namespace is reconciled in between, and then
+  tried once more: nothing in the cluster says that the rule was removed.
+  It is tried at once when Flux has applied another revision of the branch
+  or the markers wanted for the workload have changed. Setup's verdict for
+  the repository and branch is `refused`, as for a change made in the
+  dashboard (WEB-23), because the refusal is remembered by the writer both
+  share (GIT-21).
 
 ## Setup mode
 

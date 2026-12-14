@@ -78,6 +78,8 @@ type Repos struct {
 
 	mu     sync.Mutex
 	clones map[RepoRef]*clone
+	// refused is the last refused push of each branch (GIT-21).
+	refused map[RepoRef]Refusal
 }
 
 type clone struct {
@@ -193,6 +195,7 @@ func (r *Repos) Change(ctx context.Context, ref RepoRef, creds Credentials, comm
 		took.Push += time.Since(at)
 		if err == nil {
 			c.head = head
+			r.noteRefusal(ref, nil)
 			return ChangeResult{Head: head, Changed: true, Took: took}, nil
 		}
 		// The clone now holds a commit the remote does not have; start over.
@@ -201,6 +204,7 @@ func (r *Repos) Change(ctx context.Context, ref RepoRef, creds Credentials, comm
 		var refused *RefusedError
 		if errors.As(err, &refused) {
 			// Trying again would be refused again (GIT-19).
+			r.noteRefusal(ref, refused)
 			return ChangeResult{}, err
 		}
 		if ctx.Err() != nil || errors.Is(err, transport.ErrAuthenticationRequired) || errors.Is(err, transport.ErrAuthorizationFailed) {

@@ -259,7 +259,8 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   repository could not be reached. A workload's
   `source` carries `pushWith` too. A commit refused by a branch rule
   (GIT-19) is answered `409 PushRefused` with that message, and remembered
-  for its repository and branch until a commit to it goes through: its
+  for its repository and branch until a commit to it goes through (GIT-21),
+  as is a commit of the controller that was refused (CTL-19): its
   entry is then `refused`, says when and in the host's words why, and
   offers one way out, removing the rule, with where to find it on GitHub
   and GitLab. A `refused` entry does not keep the step from being `done`,

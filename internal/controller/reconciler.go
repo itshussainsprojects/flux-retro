@@ -96,6 +96,10 @@ type Reconciler struct {
 	// fetched remembers, per ImageUpdateAutomation, the pushed commit that
 	// has been dealt with, so that a fetch is asked for once (CTL-15).
 	fetched map[types.NamespacedName]string
+	// held remembers, per workload, the commit the Git host refused for the
+	// branch, so that it is not pushed again at once (CTL-19).
+	held map[types.NamespacedName]heldCommit
+	now  func() time.Time // nil means time.Now
 }
 
 type workload struct {
@@ -126,6 +130,9 @@ type pass struct {
 	waiting      bool
 	retry        bool // a Git operation failed; come back on our own (CTL-14)
 	recheck      bool // a cap is in force; look again later (FLX-19)
+	// refused is how long until a commit the Git host refused is tried
+	// again; zero when there is none (CTL-19).
+	refused time.Duration
 }
 
 // Reconcile implements reconcile.Reconciler.
@@ -205,6 +212,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{RequeueAfter: syncRequeue}, nil
 	case p.retry:
 		return reconcile.Result{RequeueAfter: gitRetry}, nil
+	case p.refused > 0:
+		return reconcile.Result{RequeueAfter: p.refused}, nil
 	case p.recheck:
 		return reconcile.Result{RequeueAfter: capRecheck}, nil
 	}
@@ -521,6 +530,13 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		if w.automated && !w.locked {
 			subject = "automate " + w.Label()
 		}
+		held := types.NamespacedName{Namespace: p.ns, Name: w.ID()}
+		if msg, wait, ok := r.heldBack(held, src, changes); ok {
+			// CTL-19: the host refused this commit; it is not asked again yet.
+			w.report.Add("", ReasonPushRefused, msg)
+			p.refuse(wait)
+			return nil
+		}
 		out, err = r.Writer.Apply(ctx, target, edit, gitops.Commit{
 			Subject: subject,
 			Body:    []string{"Workload: " + w.String()},
@@ -529,6 +545,15 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		if errors.Is(err, gitops.ErrBranchMoved) {
 			w.report.Wait(ReasonWaitingForSync, fmt.Sprintf("%s is at %s but Flux has applied %s", src.Branch, short(out.Head), short(src.SHA)))
 			p.waiting = true
+			return nil
+		}
+		var refused *gitops.RefusedError
+		if errors.As(err, &refused) {
+			// CTL-19: a rule on the branch, not a host that is down.
+			r.hold(held, src, changes, err.Error())
+			w.report.Add("", ReasonPushRefused, err.Error())
+			log.FromContext(ctx).Info("the Git host refused the commit; it is held back", "workload", w.String(), "for", refusedRetry.String(), "error", err.Error())
+			p.refuse(refusedRetry)
 			return nil
 		}
 		if err != nil {
