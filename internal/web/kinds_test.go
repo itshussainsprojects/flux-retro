@@ -347,6 +347,71 @@ func TestWritesNameTheKind(t *testing.T) {
 	})
 }
 
+// Spec: WEB-11 GIT-15 CTL-12 WEB-17 AUTHZ-7 — a StatefulSet, a DaemonSet
+// and a CronJob are locked as a Deployment is: the lock lands on the
+// object's own document, takes its marker away, and is asked of the
+// permission on its own kind.
+func TestLockOtherKinds(t *testing.T) {
+	e := newKindsEnv(t)
+	deployment := e.remote.File("apps/plain.yaml")
+
+	for _, k := range otherKinds {
+		t.Run("WEB-11 GIT-15 CTL-12 locking a "+k.kind+" writes its own document", func(t *testing.T) {
+			if r := e.do("PUT", ofKind(auto(k.name), k.kind), "jane", map[string]any{"automated": true}); r.status != http.StatusAccepted {
+				t.Fatalf("automate: status = %d: %s", r.status, r.body)
+			}
+			e.syncKinds(k.path)
+			automated := e.remote.File(k.path)
+			if !strings.Contains(automated, "$imagepolicy") {
+				t.Fatalf("automating set no marker:\n%s", automated)
+			}
+
+			// AUTHZ-7: patching Deployments is not enough to lock it.
+			n := e.remote.Commits()
+			if r := e.do("PUT", ofKind(lock(k.name), k.kind), "dana", map[string]any{"locked": true}); r.status != http.StatusForbidden || e.remote.Commits() != n {
+				t.Fatalf("dana: status = %d: %s", r.status, r.body)
+			}
+
+			r := e.do("PUT", ofKind(lock(k.name), k.kind), "jane", map[string]any{"locked": true, "message": "freeze"})
+			if r.status != http.StatusAccepted || e.remote.Commits() != n+1 {
+				t.Fatalf("lock: status = %d: %s", r.status, r.body)
+			}
+			got := e.remote.File(k.path)
+			for _, want := range []string{`locked: "true"`, `locked_user: "jane@example.com"`, `locked_msg: "freeze"`, `automated: "true"`} {
+				if !strings.Contains(got, P+want) {
+					t.Errorf("missing %s in:\n%s", want, got)
+				}
+			}
+			if strings.Contains(got, "$imagepolicy") {
+				t.Errorf("the marker survived:\n%s", got)
+			}
+			if !strings.Contains(got, "image: ghcr.io/") {
+				t.Errorf("the image line is gone:\n%s", got)
+			}
+			if got := e.remote.File("apps/plain.yaml"); got != deployment {
+				t.Errorf("the Deployment default/plain changed:\n%s", got)
+			}
+			if msg := e.remote.Head().Message; !strings.Contains(msg, "flux-retro: lock "+k.word+" default/"+k.name+"\n") || !strings.Contains(msg, "Reason: freeze") {
+				t.Errorf("message:\n%s", msg)
+			}
+			e.syncKinds(k.path)
+			if w, _ := e.row("jane", k.kind, "default", k.name); !w.Locked || w.LockedBy != "jane@example.com" || w.Pending != nil {
+				t.Errorf("after the sync: locked %v by %q, pending %v", w.Locked, w.LockedBy, w.Pending)
+			}
+			if d, _ := e.row("jane", flux.KindDeployment, "default", "plain"); d.Locked {
+				t.Error("the Deployment default/plain reads as locked")
+			}
+
+			if r := e.do("PUT", ofKind(lock(k.name), k.kind), "jane", map[string]any{"locked": false}); r.status != http.StatusAccepted {
+				t.Fatalf("unlock: status = %d: %s", r.status, r.body)
+			}
+			if got := e.remote.File(k.path); got != automated {
+				t.Errorf("lock then unlock is not the identity:\n%s", got)
+			}
+		})
+	}
+}
+
 // Spec: WEB-25 GIT-14 — "Track all" takes a workload of any kind, and one
 // that Git cannot edit is left out by its kind and name.
 func TestTrackManyOfOtherKinds(t *testing.T) {
