@@ -7,7 +7,8 @@ clones, commits and pushes.
 ## Locator
 
 Input: a read-only view of the repository tree, the resolved source (DSC-7) and
-a workload (kind, namespace, name, container names). Output: the manifest document
+a workload (kind, namespace, name, container names). The kind is one of
+DSC-19, or what LOC-12, LOC-17 and LOC-18 say. Output: the manifest document
 that declares the workload and, per container, the *site* that decides its tag.
 
 The locator follows the same graph kustomize-controller builds; it does not
@@ -22,10 +23,11 @@ grep the repository.
 - **LOC-3** A start directory without a kustomization file is treated as Flux
   treats it: every `.yaml`/`.yml` file beneath it is a manifest, except that a
   subdirectory with its own kustomization file is walked as a kustomization.
-- **LOC-4** A document matches the workload when it is an `apps/v1`
-  `Deployment` whose name, after applying the `namePrefix`/`nameSuffix` of
-  every kustomization on the way out and of the Flux Kustomization, equals the
-  workload name; and whose namespace, as decided by the Flux
+- **LOC-4** A document matches the workload when it is of the workload's
+  kind and of that kind's API version (`apps/v1`; `batch/v1` for a CronJob);
+  when its name, after applying the `namePrefix`/`nameSuffix` of every
+  kustomization on the way out and of the Flux Kustomization, equals the
+  workload name; and when its namespace, as decided by the Flux
   `targetNamespace`, else the outermost kustomization `namespace`, else the
   document itself, equals the workload namespace. A namespace decided by
   nobody matches any workload namespace.
@@ -36,7 +38,9 @@ grep the repository.
   `containers` or `initContainers`.
 - **LOC-7** A strategic-merge patch file (`patches[].path` or
   `patchesStrategicMerge`) on the way out that sets the container's `image`
-  moves the site to that patch file's `image` field.
+  moves the site to that patch file's `image` field. A patch counts when it
+  is for the workload's kind: by the `kind` of its target, or without a
+  target by its own `kind`.
 - **LOC-8** A kustomization `images` entry on the way out whose `name` equals
   the image name at that point moves the site to that entry's `newTag` when it
   has one (a tag-only site). An entry with `newName` changes the image name
@@ -46,7 +50,14 @@ grep the repository.
   `newTag` or sets `digest` (`ImageOverridden`); an inline or JSON6902 patch
   that sets the image (`UnsupportedPatch`); an image overridden by the Flux
   Kustomization's `spec.images` (`KustomizationImages`); an image containing
-  `${` (`Substituted`); an image pinned by digest (`DigestPinned`).
+  `${` (`Substituted`); an image pinned by digest (`DigestPinned`). A patch
+  counts for a workload as in LOC-7; a target that names no kind is for
+  every kind.
+- **LOC-19** For a CronJob the containers of LOC-6 and LOC-7 are those under
+  `spec.jobTemplate.spec.template.spec`, in the document and in a
+  strategic-merge patch. A JSON6902 patch that sets an image there is
+  refused as in LOC-9; one on `/spec/template/spec`, where a CronJob has no
+  containers, is not.
 - **LOC-10** The site reports the image name and tag that Git currently
   produces, so callers can compare against the live workload (CTL-4).
 - **LOC-11** The walk is bounded: it never revisits a directory on the current
@@ -61,7 +72,7 @@ and for each container the image it is running.
 
 - **LOC-12** The document to find is the `HelmRelease` of the
   `helm.toolkit.fluxcd.io` group, in any version, matched by the HelmRelease's
-  name and namespace as LOC-4 and LOC-5 match a Deployment. Its annotations
+  name and namespace as LOC-4 and LOC-5 match a pod workload. Its annotations
   are the ones reported for the workload.
 - **LOC-13** A container's site is found in the document's `spec.values`,
   with what an overlay lays over them (DSC-18), by

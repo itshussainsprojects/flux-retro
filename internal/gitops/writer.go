@@ -24,12 +24,13 @@ type Target struct {
 	Namespace string
 	Name      string
 	// Release is set when a chart renders the workload: Git declares the
-	// HelmRelease, not the Deployment (LOC-12). Markers still name policies
+	// HelmRelease, not the pod workload (LOC-12). Markers still name policies
 	// in the workload's namespace.
 	Release *Release
 	// Kind is the kind of document Git declares the workload with when it is
-	// not a Deployment: a chart's OCIRepository or a FluxInstance, which have
-	// one version line each (LOC-17, LOC-18).
+	// not a Deployment: a StatefulSet, DaemonSet or CronJob (DSC-19), or a
+	// chart's OCIRepository or a FluxInstance, which have one version line
+	// each (LOC-17, LOC-18).
 	Kind string
 }
 
@@ -73,7 +74,7 @@ type Edit struct {
 	// Untrack removes every annotation in the P/ vocabulary from the manifest.
 	Untrack bool
 	Tag     *TagChange
-	// Unpin names containers of a Deployment a HelmRelease renders whose tag
+	// Unpin names containers of a pod workload a HelmRelease renders whose tag
 	// is to be taken out of the values, so that the chart decides it
 	// (GIT-18).
 	Unpin []string
