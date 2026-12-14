@@ -810,8 +810,26 @@ AUTH-15); an address the issuer has not verified no longer signs commits.
 The chart can also give the pod host aliases (DEP-16), for an issuer whose
 name resolves inside a cluster to an address it cannot reach. `make
 e2e-oidc` passes against Pocket ID 3.0.0, and so does `make e2e`.
-What is left is the check on the cluster: a certificate and an HTTPS
-listener there, and the owner's Pocket ID application and passkey.
+
+**The check on the cluster.** The test cluster now serves flux-retro over
+HTTPS only, on a Gateway listener its router does not forward, with a
+Let's Encrypt certificate; plain HTTP has no route to it. The owner made
+the Pocket ID application and signed in with a passkey, from the address
+browsers use, the pod reaching Pocket ID under the same name through the
+chart's host aliases. The first sign-in showed nothing, and nothing said
+why: Pocket ID sent the group as `flux_retro_admins`, the Name it had
+filled in from the friendly name, and the binding named
+`flux-retro-admins`. With the binding mended, Kubernetes lets the owner
+list every namespace. So
+0.2.0 also says whom Kubernetes was asked about where a person may see
+nothing (UI-33), logs each sign-in with the user name and groups (AUTH-16),
+and the guide gives Pocket ID's rule for the Name.
+
+There is one person on that cluster. That two people in different groups
+see different namespaces, that a write without permission is refused, and
+that signing out ends both sessions rest on `make e2e-oidc`, which signs
+two people in through Pocket ID 3.0.0; signing out was not tried on the
+cluster.
 
 ## 0.3.0
 

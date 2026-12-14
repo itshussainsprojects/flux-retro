@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/go-logr/logr"
 	"golang.org/x/oauth2"
 )
 
@@ -51,6 +52,9 @@ type Config struct {
 	// CAFile is a file of PEM certificates trusted, besides the system's, for
 	// requests to the issuer (AUTH-13).
 	CAFile string
+
+	// Log gets a line for each sign-in (AUTH-16). The zero value logs nothing.
+	Log logr.Logger
 }
 
 // OIDC is the Authorization Code + PKCE authenticator.
@@ -325,6 +329,9 @@ func (o *OIDC) callback(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusForbidden, fmt.Sprintf("the %q claim is too large for a session cookie; narrow the groups the provider sends", o.cfg.GroupsClaim))
 		return
 	}
+	// AUTH-16: who arrived, as Kubernetes will be asked about them. A group
+	// bound under another spelling than the issuer's shows here.
+	o.cfg.Log.Info("signed in", "username", user.Username, "groups", user.Groups)
 	http.SetCookie(w, o.cookie(loginCookie, "", callbackPath, 0))
 	http.SetCookie(w, o.cookie(sessionCookie, sealed, "/", o.cfg.SessionTTL))
 	if o.endSession != nil {

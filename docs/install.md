@@ -470,6 +470,11 @@ What Pocket ID does that matters:
 
 Create a group for each set of people who get the same access, and put the
 people in. The group's **Name** is what Kubernetes will be asked about.
+Pocket ID fills the Name in from the friendly name as you type: in lower
+case, with each character other than a letter, a digit or `_` made `_`. A
+friendly name `flux-retro-admins` gives the Name `flux_retro_admins`,
+unless you edit the Name yourself, which may hold hyphens. Bind roles to
+the Name as it stands there.
 
 Then add a client, under **Clients**:
 
@@ -630,6 +635,11 @@ To check, with a person's Pocket ID user name and groups:
 ```bash
 kubectl auth can-i patch deployment/<name> -n apps --as jane --as-group developers
 ```
+
+What arrived is shown where it matters: a person who may see nothing is
+told, on the Deploy page and in Setup, the user name and groups Kubernetes
+was asked about, and flux-retro logs a line `signed in` with both for each
+sign-in. A binding has to name a group exactly as it is written there.
 
 Pocket ID's names are used as they are. To keep them apart from other names
 in your RBAC, set `oidc.usernamePrefix` and `oidc.groupsPrefix`, for example

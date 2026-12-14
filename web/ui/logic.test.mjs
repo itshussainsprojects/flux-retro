@@ -4,6 +4,7 @@ import { test } from "node:test";
 
 import {
   withFreshToken,
+  askedAbout,
   ago,
   authBadge,
   automationRequest,
@@ -2061,4 +2062,16 @@ test("UI-32 a change refused for its CSRF token is sent again once, with the cur
     assert.equal(tries, 1);
   }
   assert.equal(refreshed, false);
+});
+
+test("UI-33 an empty list under sign-in names whom Kubernetes was asked about", () => {
+  assert.equal(
+    askedAbout({ authMode: "oidc", username: "kim", groups: ["flux_retro_admins", "ops"] }),
+    "You are signed in as kim, in the groups flux_retro_admins, ops. Setup shows how to check what Kubernetes lets them see.",
+  );
+  assert.match(askedAbout({ authMode: "oidc", username: "kim", groups: null }), /signed in as kim, in no group\./);
+  // One user in LAN mode and with login off: nothing to say.
+  assert.equal(askedAbout({ authMode: "lan", username: "lan@localhost", groups: [] }), "");
+  assert.equal(askedAbout({ authMode: "none", username: "admin" }), "");
+  assert.equal(askedAbout(null), "");
 });

@@ -1669,3 +1669,13 @@ export async function withFreshToken(call, refresh) {
     return call();
   }
 }
+
+// askedAbout says, under an empty list, whom Kubernetes was asked about
+// (UI-33): a binding that writes a group's name otherwise than the identity
+// provider does shows nothing, and gives no other sign. Only for sign-in:
+// in LAN mode and with login off there is one user, flux-retro's own.
+export function askedAbout(me) {
+  if (!me || me.authMode !== "oidc" || !me.username) return "";
+  const groups = me.groups && me.groups.length ? `in the groups ${me.groups.join(", ")}` : "in no group";
+  return `You are signed in as ${me.username}, ${groups}. Setup shows how to check what Kubernetes lets them see.`;
+}

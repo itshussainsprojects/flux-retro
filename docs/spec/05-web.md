@@ -82,6 +82,11 @@
   otherwise the user name stands in for it, as it does for a name that is
   left empty. A person who may edit their own name at the issuer cannot
   add a line to a commit, nor sign one with an address nobody verified.
+- **AUTH-16** Each sign-in is logged, at info, with the user name and the
+  groups as Kubernetes will be asked about them, prefixes included, and
+  nothing else of the token: not the address, not the token itself. A
+  refused sign-in is not logged as one. Whoever runs flux-retro can then
+  see a group that arrives spelled otherwise than a binding names it.
 
 ## Authorization
 
@@ -592,6 +597,16 @@ three views: Deploy, History and Setup.
   the token lives in the process, so a restart of flux-retro (an upgrade, a
   rollback, a pod moved) left every open page refusing each change until it
   was loaded again. A second refusal is shown as the first was.
+- **UI-33** Under sign-in, when a user may see no workload at all, the
+  page says whom Kubernetes was asked about: the user name and the groups
+  as they came from the identity provider, or that there were none. The
+  Deploy view's empty list says it in a sentence; Setup's push step adds it
+  as a fix, with the `kubectl auth can-i` command that asks Kubernetes the
+  same question, each word quoted where a shell would split it. A binding
+  that names a group otherwise than the provider writes it (with hyphens
+  where the provider sends underscores, say) leaves the page empty with no
+  other sign. In LAN mode and with login off there is one user, and nothing
+  is said.
 - **UI-25** Setup shows each entry of the push step (WEB-23) with its
   state in words ("can push", "no credentials", "secret not readable",
   "read-only key", "last commit refused", "check failed") and one sentence saying whose

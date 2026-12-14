@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-logr/logr/funcr"
 )
 
 // idp is a minimal OpenID Connect provider: discovery, JWKS and a token
@@ -456,6 +458,31 @@ func TestClaimMapping(t *testing.T) {
 		a.login(map[string]any{"groups": nil, "name": nil})
 		if s, _ := a.whoami(); len(s.User.Groups) != 0 || s.User.Name != "jane@example.com" {
 			t.Fatalf("user = %+v", s.User)
+		}
+	})
+	t.Run("AUTH-16 a sign-in is logged with the user name and groups, and nothing else", func(t *testing.T) {
+		var lines []string
+		log := funcr.New(func(prefix, args string) { lines = append(lines, args) }, funcr.Options{})
+		a := newApp(t, p, func(c *Config) {
+			c.UsernameClaim, c.GroupsPrefix, c.Log = "preferred_username", "oidc:", log
+		})
+		a.login(map[string]any{"preferred_username": "kim", "groups": []string{"flux_retro_admins"}, "email": "kim@example.com"})
+		if len(lines) != 1 {
+			t.Fatalf("lines = %q", lines)
+		}
+		for _, want := range []string{`"signed in"`, `"username"="kim"`, `"groups"=["oidc:flux_retro_admins"]`} {
+			if !strings.Contains(lines[0], want) {
+				t.Errorf("line lacks %s: %s", want, lines[0])
+			}
+		}
+		if strings.Contains(lines[0], "kim@example.com") || strings.Contains(lines[0], "s3cret") {
+			t.Errorf("line says more than who: %s", lines[0])
+		}
+		// A refused sign-in is not one.
+		lines = nil
+		a = newApp(t, p, func(c *Config) { c.UsernameClaim, c.Log = "preferred_username", log })
+		if resp := a.login(map[string]any{"preferred_username": ""}); resp.StatusCode != http.StatusForbidden || len(lines) != 0 {
+			t.Fatalf("status = %d, lines = %q", resp.StatusCode, lines)
 		}
 	})
 	t.Run("AUTH-3 a session too large for a cookie is refused, not silently dropped", func(t *testing.T) {

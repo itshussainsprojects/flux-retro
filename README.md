@@ -152,8 +152,13 @@ helm install flux-retro oci://ghcr.io/kingdonb/flux-retro/chart \
   --set oidc.clientSecret="$CLIENT_SECRET" \
   --set oidc.redirectURL=https://flux-retro.example.com/auth/callback \
   --set ingress.enabled=true \
-  --set 'ingress.hosts[0].host=flux-retro.example.com'
+  --set 'ingress.hosts[0].host=flux-retro.example.com' \
+  --set 'ingress.tls[0].secretName=flux-retro-tls' \
+  --set 'ingress.tls[0].hosts[0]=flux-retro.example.com'
 ```
+
+Sign-in is offered over HTTPS only, so the Ingress needs a certificate: here
+the Secret `flux-retro-tls`, from cert-manager or made by hand.
 
 With the Gateway API, set `httpRoute` instead of `ingress`: the chart attaches
 an `HTTPRoute` to a Gateway you already have.
@@ -421,12 +426,13 @@ branch, in 0.4.0.
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 231 numbered requirements, each cited by at least one test.
+of truth: 233 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests
 make demo         # the UI against a pretend cluster
 make e2e          # real Flux in a throwaway kind cluster
+make e2e-oidc     # sign-in through a real Pocket ID, over HTTPS, in another one
 ```
 
 CI ([ci.yaml](.github/workflows/ci.yaml)) runs `make check` on every pull

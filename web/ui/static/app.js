@@ -295,7 +295,7 @@ function renderDeploy(sv) {
         { class: "empty" },
         sv.cta
           ? "Nothing to deploy yet. The setup guide says what is missing."
-          : "No workloads to show. Either none exist in the watched namespaces, or you may not list them in any.",
+          : ["No workloads to show. Either none exist in the watched namespaces, or you may not list them in any.", L.askedAbout(state.me)].filter(Boolean).join(" "),
       ),
     );
     return;

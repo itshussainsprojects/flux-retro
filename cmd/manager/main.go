@@ -326,6 +326,7 @@ func newOIDC(ctx context.Context, o options) (*auth.OIDC, error) {
 	cfg := o.oidc
 	cfg.Scopes = splitList(o.oidcScopes)
 	cfg.ClientSecret = os.Getenv("OIDC_CLIENT_SECRET") // DEP-4: never a flag
+	cfg.Log = ctrl.Log.WithName("auth")
 
 	key := auth.RandomKey()
 	if raw := os.Getenv("SESSION_KEY"); raw != "" {
