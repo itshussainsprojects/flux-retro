@@ -49,7 +49,12 @@ const (
 
 // Kinds of document a workload is declared by.
 const (
-	KindDeployment  = "Deployment"
+	KindDeployment = "Deployment"
+	// The other kinds with a pod template (DSC-19).
+	KindStatefulSet = "StatefulSet"
+	KindDaemonSet   = "DaemonSet"
+	KindCronJob     = "CronJob"
+
 	KindHelmRelease = "HelmRelease"
 	// KindOCIRepository is a chart: its version is the tag the OCIRepository
 	// pulls (LOC-17).

@@ -1,8 +1,19 @@
 # 02 — Source discovery and generated Flux objects
 
+## Workloads
+
+- **DSC-19** A workload is an `apps/v1` Deployment, StatefulSet or DaemonSet,
+  or a `batch/v1` CronJob (a *pod workload*), or one of the objects of DSC-10
+  and DSC-12. A pod workload's containers are those of its pod template:
+  `spec.template.spec`, and for a CronJob
+  `spec.jobTemplate.spec.template.spec`. Jobs, Pods and kinds of other API
+  groups are not workloads. Pod workloads are listed by namespace and by
+  name, and those of one name in the order Deployment, StatefulSet,
+  DaemonSet, CronJob.
+
 ## Source discovery
 
-How a Deployment is traced back to the Git repository that declares it.
+How a workload is traced back to the Git repository that declares it.
 
 - **DSC-1** A Deployment is *Flux-managed* when it carries both
   `kustomize.toolkit.fluxcd.io/name` and `kustomize.toolkit.fluxcd.io/namespace`
@@ -118,9 +129,9 @@ How a Deployment is traced back to the Git repository that declares it.
 
 ### Charts and FluxInstances
 
-A workload is usually a Deployment. Two other objects are workloads too:
-each has one version that Git pins, and that version is what flux-retro
-follows.
+A workload is usually a pod workload (DSC-19). Two other objects are
+workloads too: each has one version that Git pins, and that version is what
+flux-retro follows.
 
 - **DSC-10** An `OCIRepository` is a *chart* when a HelmRelease names it in
   `spec.chartRef` (from its own namespace or another), or when its

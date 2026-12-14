@@ -23,13 +23,17 @@ import (
 	"github.com/kingdonb/flux-retro/internal/locate"
 )
 
-// Kinds of workload. A Deployment has a version line per container. A chart
-// (the OCIRepository a HelmRelease takes its chart from) and a FluxInstance
-// have one line each (DSC-10, DSC-12).
+// Kinds of workload. A pod workload (a Deployment, StatefulSet, DaemonSet or
+// CronJob) has a version line per container (DSC-19). A chart (the
+// OCIRepository a HelmRelease takes its chart from) and a FluxInstance have
+// one line each (DSC-10, DSC-12).
 const (
-	KindDeployment = locate.KindDeployment
-	KindChart      = locate.KindOCIRepository
-	KindInstance   = locate.KindFluxInstance
+	KindDeployment  = locate.KindDeployment
+	KindStatefulSet = locate.KindStatefulSet
+	KindDaemonSet   = locate.KindDaemonSet
+	KindCronJob     = locate.KindCronJob
+	KindChart       = locate.KindOCIRepository
+	KindInstance    = locate.KindFluxInstance
 
 	LineChart = locate.LineChart
 	LineFlux  = locate.LineFlux
@@ -112,7 +116,7 @@ func (w *Workload) Label() string {
 
 // LineWord is what one of the workload's version lines is called.
 func (w *Workload) LineWord() string {
-	if w.Kind == KindDeployment {
+	if IsPodKind(w.Kind) {
 		return "container"
 	}
 	return "version"
@@ -181,18 +185,7 @@ func (w *Workload) owner() metav1.OwnerReference {
 }
 
 // ForDeployment is a Deployment as a workload: a line per container.
-func ForDeployment(d *appsv1.Deployment) *Workload {
-	w := &Workload{Kind: KindDeployment, Object: d, Images: map[string]string{}, auth: RegistryAuthFor(d)}
-	for _, c := range d.Spec.Template.Spec.Containers {
-		w.Regular = append(w.Regular, c.Name)
-		w.Images[c.Name] = c.Image
-	}
-	for _, c := range d.Spec.Template.Spec.InitContainers {
-		w.Init = append(w.Init, c.Name)
-		w.Images[c.Name] = c.Image
-	}
-	return w
-}
+func ForDeployment(d *appsv1.Deployment) *Workload { return ForPods(d) }
 
 // revisionVersion is the version in an artifact revision such as
 // "6.5.0@sha256:…".
