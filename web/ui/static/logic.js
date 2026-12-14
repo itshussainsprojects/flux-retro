@@ -190,14 +190,16 @@ export function newerNote(w, c) {
 export function workloadKinds(w) {
   if (isRelease(w)) return releaseKinds(w);
   const kinds = new Set();
-  const problems = (w.reasons || []).some((r) => !r.waiting);
+  // A reason that only says how things are is no problem (FLX-21); a
+  // release that has failed is one (DSC-16).
+  const problems = (w.reasons || []).some((r) => !r.waiting && !r.info) || !!releaseFailure(w);
   if (w.invalid || problems || w.containers.some((c) => c.status === "error")) kinds.add("problems");
   // Following a range is automation too, done by Flux alone (UI-19).
   if (w.automated || w.follows) kinds.add("automated");
   if (w.locked) kinds.add("locked");
   // An update counts where it is offered: not for an image that comes with
   // its release's chart (UI-23).
-  if (!w.follows && !chartLed(w) && w.containers.some((c) => c.status === "update-available" && !c.chartDefault)) kinds.add("updates");
+  if (!w.follows && !chartLed(w) && w.containers.some((c) => c.status === "update-available" && !notByTag(c))) kinds.add("updates");
   if (!w.tracked && !w.invalid && !w.follows) kinds.add("untracked");
   return kinds;
 }
@@ -242,6 +244,24 @@ export function filterWorkloads(workloads, { text = "", kind = "all" } = {}) {
 
 const CHART_DEFAULT =
   "The values of the HelmRelease set no tag for this image: the chart decides it, and it comes with the chart's version.";
+
+// notByTag says why the tag of a container's image is not changed in the
+// values of its HelmRelease: they name the image in a shape flux-retro does
+// not read (UI-30), with the way out, or they set no tag for it and the
+// chart decides. "" when the values hold the tag, and for a container no
+// chart renders.
+export function notByTag(c) {
+  return c.valuesHint || (c.chartDefault ? CHART_DEFAULT : "");
+}
+
+// allNotByTag is that for a whole workload: why none of its images can be
+// automated by tag. A shape that is not read comes first, since it is the
+// one that can be mended in the values.
+function allNotByTag(containers) {
+  if (containers.length === 0 || !containers.every(notByTag)) return "";
+  const unread = containers.find((c) => c.valuesHint);
+  return unread ? unread.valuesHint : CHART_DEFAULT;
+}
 
 // chartLed says, for a Deployment a HelmRelease renders, that the release
 // is upgraded through its chart already, and how (WEB-19). "" when it is
@@ -320,7 +340,11 @@ export function rowLines(r) {
   const several = r.images.reduce((n, w) => n + w.containers.length, 0) > 1;
   return [
     ...(r.chart ? r.chart.containers.map((c) => ({ w: r.chart, c, label: "chart" })) : []),
-    ...r.images.flatMap((w) => w.containers.map((c) => ({ w, c, label: several ? `image · ${w.name}/${c.name}` : "image" }))),
+    ...r.images.flatMap((w) =>
+      // A line that shares its place in the values names the line it is
+      // updated with (FLX-21).
+      w.containers.map((c) => ({ w, c, label: (several ? `image · ${w.name}/${c.name}` : "image") + (c.sharedWith ? ` · updated with ${c.sharedWith}` : "") })),
+    ),
   ];
 }
 
@@ -340,7 +364,7 @@ function releaseKinds(r) {
 // whether it can be chosen and why not, and which workload carries it.
 export function releaseWays(r) {
   const chart = r.chart;
-  const pinned = r.images.flatMap((w) => w.containers.filter((c) => !c.chartDefault).map((c) => ({ w, c })));
+  const pinned = r.images.flatMap((w) => w.containers.filter((c) => !notByTag(c)).map((c) => ({ w, c })));
   const imageOn = r.images.some((w) => w.automated);
 
   const byChart = {
@@ -422,7 +446,7 @@ export function releaseWays(r) {
     caveats: [],
   };
   if (!target) byImage.reason = "flux-retro sees no Deployment that this release renders.";
-  else if (pinned.length === 0) byImage.reason = CHART_DEFAULT;
+  else if (pinned.length === 0) byImage.reason = allNotByTag(r.images.flatMap((w) => w.containers)) || CHART_DEFAULT;
   else if (!imageOn) {
     const ctl = controls(target).automate;
     byImage.enabled = ctl.enabled;
@@ -448,7 +472,7 @@ export function releaseAutomateCell(r) {
     label: "Automate",
     action: "automate",
     enabled,
-    title: enabled ? "Choose how Flux upgrades this release: by its chart, or by an image tag" : byChart.reason || byImage.reason,
+    title: enabled ? "Choose how Flux upgrades this release: by its chart, or by an image tag" : (r.chart ? byChart.reason : "") || byImage.reason || byChart.reason,
   };
 }
 
@@ -520,15 +544,69 @@ export function lockNote(w) {
   return `Locked${by}${why}`;
 }
 
+// PUSH_BLOCKS says what is wrong with a GitRepository's credentials, for the
+// verdicts of Setup's push step that mean a commit would fail (WEB-26).
+const PUSH_BLOCKS = {
+  "no-credentials": "has no credentials",
+  "no-access": "keeps its credentials in a secret flux-retro cannot read",
+  denied: "has a read-only key",
+};
+
+// block says why nothing about a workload can be changed: `text` for the
+// control that is disabled, and `label`, shorter, for a narrow place and to
+// count rows by when a bulk action leaves them out (UI-27). null when it
+// can be changed.
+function block(w) {
+  if (w.blocked) return { label: "Setup is not finished", text: w.blocked };
+  if (!w.source.writable) {
+    const text = SOURCE_REASONS[w.source.reason] || w.source.message || "No writable Git source";
+    return { label: text, text };
+  }
+  if (w.follows) return { label: "Flux follows a range", text: followsNote(w) };
+  if (!w.canWrite) return { label: "Read-only for you", text: `Read-only: you may not patch this ${kindOf(w)}` };
+  // The key cannot push: the commit would fail, so nothing is offered that
+  // ends in one (UI-28).
+  const push = w.source.push;
+  if (push && PUSH_BLOCKS[push.state]) {
+    return {
+      push: true,
+      label: `Cannot push: ${SOURCE_STATES[push.state]}`,
+      text: `Cannot push: GitRepository ${w.source.pushWith || w.source.gitRepository} ${PUSH_BLOCKS[push.state]}, so a commit would fail. Setup says how to put that right.`,
+    };
+  }
+  // A change to a release that has failed may be waited for in vain, and
+  // the next change is what repairs it (DSC-16).
+  if (w.pending && !releaseFailure(w)) return { label: "A change is on its way", text: "A change is waiting for Flux to apply it" };
+  return null;
+}
+
+// releaseFailure says that the HelmRelease that renders a workload has
+// failed, with helm-controller's message, or "" (DSC-16).
+export function releaseFailure(w) {
+  const src = (w && w.source) || {};
+  return src.releaseFailed ? `HelmRelease ${src.helmRelease} failed: ${src.releaseFailed}` : "";
+}
+
+// syncWord says whether what runs is what Git says. A release that has
+// failed is not on its way there (DSC-16).
+export function syncWord(w) {
+  return w.inSync ? "in sync" : releaseFailure(w) ? "the release failed" : "not in sync yet";
+}
+
 // writeBlock explains why nothing about a workload can be changed, or
 // returns "" when it can.
 export function writeBlock(w) {
-  if (w.blocked) return w.blocked;
-  if (!w.source.writable) return SOURCE_REASONS[w.source.reason] || w.source.message || "No writable Git source";
-  if (w.follows) return followsNote(w);
-  if (!w.canWrite) return `Read-only: you may not patch this ${kindOf(w)}`;
-  if (w.pending) return "A change is waiting for Flux to apply it";
-  return "";
+  const b = block(w);
+  return b ? b.text : "";
+}
+
+// pushBlock is set for a row that cannot be changed because its repository
+// cannot be pushed to (UI-28): `text` names the GitRepository that is pushed
+// with and what is wrong with its credentials, `label` says it in a few
+// words. null for every other row, one the user may not change included.
+export function pushBlock(w) {
+  const b = block(w);
+  return b && b.push ? { label: b.label, text: b.text } : null;
 }
 
 // controls decides which controls are usable for a workload, and when one is
@@ -544,7 +622,7 @@ export function controls(w) {
   // A release is upgraded one way (UI-23): with its chart automated, an
   // image tag of it is not offered. What is already on can be taken away.
   const led = chartLed(w);
-  const own = w.containers.length > 0 && w.containers.every((c) => c.chartDefault) ? CHART_DEFAULT : "";
+  const own = allNotByTag(w.containers);
   const out = {
     automate: { ...usable(unscannable || (w.automated ? "" : led || own)), checked: !!w.automated || (w.pending && w.pending.action === "automate") },
     policy: usable(w.tracked ? "" : "Track the workload first"),
@@ -559,7 +637,7 @@ export function controls(w) {
     : w.automated
       ? "Automation keeps this tag current; turn it off to pick a tag by hand"
       : "";
-  for (const c of w.containers) out.update[c.name] = usable(manual || led || (c.chartDefault ? CHART_DEFAULT : ""));
+  for (const c of w.containers) out.update[c.name] = usable(manual || led || notByTag(c));
   return out;
 }
 
@@ -573,8 +651,9 @@ export function updateCell(w, c) {
   }
   // The image of a release whose chart upgrades it, or one the chart alone
   // decides: nothing to release by hand here (UI-23).
-  const led = chartLed(w) || (c.chartDefault ? CHART_DEFAULT : "");
-  if (led) return { kind: "text", label: "With the chart", title: led };
+  const led = chartLed(w) || notByTag(c);
+  // Values in a shape that is not read are not the chart's doing (UI-30).
+  if (led) return { kind: "text", label: !chartLed(w) && c.valuesHint ? "Values not read" : "With the chart", title: led };
   if (c.status === "up-to-date") return { kind: "text", label: "Up to date" };
   // A workload with no writable source can never be changed from here. Its
   // row says why once, under its name; a control that could only ever be
@@ -607,10 +686,20 @@ export function automateCell(w) {
   };
 }
 
-// canPick says whether a row gets a checkbox: only a workload with an update
-// that can be released by hand can be part of "Update selected" (UI-10).
+// canPick says whether a workload can be part of "Update selected": only
+// one with an update that can be released by hand (UI-10).
 export function canPick(w) {
   return releaseCandidates([w]).length > 0;
+}
+
+// rowPicks are the workloads a row's checkbox stands for (UI-10, UI-27):
+// those of it with an update that can be released by hand, and the one that
+// would be tracked. A row with neither has no checkbox.
+export function rowPicks(r) {
+  const keys = members(r).filter(canPick).map(workloadKey);
+  const offer = trackOffer(r);
+  if (offer && !offer.left && !keys.includes(workloadKey(offer.w))) keys.push(workloadKey(offer.w));
+  return keys;
 }
 
 // beyondCap says a version of Flux is newer than the Flux Operator that runs
@@ -668,12 +757,14 @@ export function detailView(w, history = []) {
       tag: c.tag,
       tagState: tagState(c),
       policy: c.policy || "",
+      // The line this one shares its place in the values with (FLX-21).
+      shared: c.sharedWith ? `Updated together with ${c.sharedWith}, by its policy` : "",
       status: c.status,
       message: c.message || "",
       lastScan: c.lastScan || null,
       update: ctl.update[c.name],
       // Why nothing is offered for this line at all (UI-23).
-      led: (!w.automated && chartLed(w)) || (c.chartDefault ? CHART_DEFAULT : ""),
+      led: (!w.automated && chartLed(w)) || notByTag(c),
       releases: [
         ...(c.tag ? [{ tag: c.tag, running: true, latest: c.tag === c.latest }] : []),
         ...tagChoices(c).map((t) => ({ tag: t, running: false, latest: t === c.latest, ...(beyondCap(w, t) ? { beyond: true } : {}) })),
@@ -900,7 +991,7 @@ export function confirmation(action, w, me, detail = {}) {
 // releaseConfirmation is the confirmation for "Update all" (UI-2, UI-10).
 // Workloads of different repositories are committed separately, and each
 // repository is named.
-export function releaseConfirmation(items, me) {
+export function releaseConfirmation(items, me, left = []) {
   const who = me && (me.name || me.username) ? ` as ${me.name || me.username}` : "";
   const repos = [...new Set(items.map(({ w }) => `${repoLabel(w.source.url)} (branch ${w.source.branch})`))];
   const n = items.length;
@@ -913,6 +1004,8 @@ export function releaseConfirmation(items, me) {
         : "There is one commit per repository. Flux applies them on its next sync.",
     ],
     confirm: n === 1 ? "Release" : `Release ${n} updates`,
+    // The updates that are there and are not released with these (UI-28).
+    leftOut: leftOut(left, ["update", "updates"]),
   };
 }
 
@@ -1091,16 +1184,162 @@ export function releaseRequest(items) {
   };
 }
 
+// releaseLeftOut lists the updates "Update all" leaves out (UI-28): those
+// that are there to release and that the user cannot release by hand right
+// now, each with why. An update that is not offered at all, because a chart
+// brings the image, is not among them. Under a selection nothing is left
+// out: a row that cannot be released cannot be selected.
+export function releaseLeftOut(workloads, selected = new Set()) {
+  const out = [];
+  if (selected.size) return out;
+  for (const w of workloads) {
+    if (w.follows || chartLed(w)) continue;
+    const ctl = controls(w);
+    for (const c of w.containers) {
+      if (c.status !== "update-available" || !c.latest || notByTag(c) || ctl.update[c.name].enabled) continue;
+      const why = block(w) || (w.locked ? { label: "Locked", text: lockNote(w) } : { label: "Automated", text: ctl.update[c.name].reason });
+      out.push({ w, c, label: why.label, text: why.text });
+    }
+  }
+  return out;
+}
+
+// leftOut sums up what a bulk action leaves out (UI-27, UI-28): how many,
+// counted by reason, and each by name with its reason in full. null when
+// nothing is left out.
+export function leftOut(left, [one, many] = ["workload", "workloads"]) {
+  if (!left || left.length === 0) return null;
+  const counts = new Map();
+  for (const l of left) counts.set(l.label, (counts.get(l.label) || 0) + 1);
+  const n = left.length;
+  return {
+    count: n,
+    title: n === 1 ? `1 ${one} is left out` : `${n} ${many} are left out`,
+    reasons: [...counts].map(([label, count]) => ({ label, count })),
+    each: left.map((l) => ({ id: workloadId(l.row || l.w).text + (l.c ? ` (${l.c.name})` : ""), text: l.text })),
+  };
+}
+
+// ---- track all (UI-27) ----
+
+// MAX_TRACK is how many workloads one request takes (WEB-25).
+export const MAX_TRACK = 200;
+
+// trackOffer says what "Track all" does with a row. null: the row is not
+// one to track, because something follows it already: a policy here, or
+// Flux by a range. Otherwise `w` is the workload that would be tracked, and
+// `left`, when it cannot be tracked from here, says why. A HelmRelease is
+// tracked one way, the way its "Automate" recommends (UI-22): by its chart
+// where it has one, otherwise by the image tag in its values.
+export function trackOffer(r) {
+  const parts = members(r);
+  if (parts.some((m) => m.tracked || m.follows || chartLed(m))) return null;
+  let w = r;
+  let way = "";
+  let nothing = false;
+  if (isRelease(r)) {
+    const named = r.images.find((i) => i.containers.some((c) => !notByTag(c)));
+    w = r.chart || named || r.images[0];
+    way = r.chart ? "by its chart" : "by the image tag in its values";
+    nothing = !r.chart && !named;
+  }
+  const invalid = parts.find((m) => m.invalid);
+  const locked = parts.find((m) => m.locked);
+  let left = block(w);
+  if (!left && nothing) left = { label: "No version in Git to follow", text: allNotByTag(r.images.flatMap((i) => i.containers)) || CHART_DEFAULT };
+  if (!left && invalid) left = { label: "Invalid annotations", text: "Invalid annotations: " + invalid.invalid };
+  if (!left && locked) left = { label: "Locked", text: lockNote(locked) + ". Track it by itself, from its detail" };
+  return { row: r, w, way, left: left ? { label: left.label, text: left.text } : null };
+}
+
+// trackCandidates is what "Track all" would do among some rows: `items`,
+// the rows it tracks, each with the workload that carries the tracking;
+// `left`, the rows nobody tracks that cannot be tracked from here, each
+// with why; and `more`, how many are over what one request takes. With a
+// selection only the selected count, and nothing is left out: a row that
+// cannot be tracked cannot be selected.
+export function trackCandidates(rowList, selected = new Set()) {
+  const items = [];
+  const left = [];
+  const seen = new Set();
+  for (const r of rowList || []) {
+    const offer = trackOffer(r);
+    if (!offer) continue;
+    if (offer.left) {
+      if (!selected.size) left.push({ row: r, w: offer.w, ...offer.left });
+      continue;
+    }
+    const key = workloadKey(offer.w);
+    // A chart that several releases install is tracked once.
+    if (seen.has(key) || (selected.size && !selected.has(key))) continue;
+    seen.add(key);
+    items.push({ row: r, w: offer.w, way: offer.way });
+  }
+  return { items: items.slice(0, MAX_TRACK), left, more: Math.max(0, items.length - MAX_TRACK) };
+}
+
+// trackLabel is the toolbar's "Track all": what it reads and whether it can
+// be used, as releaseLabel is for "Update all".
+export function trackLabel(rowList, selected = new Set()) {
+  const n = trackCandidates(rowList, selected).items.length;
+  const what = selected.size ? "Track selected" : "Track all";
+  return { label: n ? `${what}… (${n})` : `${what}…`, enabled: n > 0, count: n };
+}
+
+// trackConfirmation is the confirmation for "Track all" (UI-2, UI-27):
+// where it commits, that tracking is all it does, and what it leaves out.
+export function trackConfirmation({ items, left = [], more = 0 }, me) {
+  const who = me && (me.name || me.username) ? ` as ${me.name || me.username}` : "";
+  const repos = [...new Set(items.map(({ w }) => `${repoLabel(w.source.url)} (branch ${w.source.branch})`))];
+  const n = items.length;
+  const lines = [
+    `This commits to ${repos.join(" and ")}${who}.`,
+    (repos.length === 1 ? "One commit adds" : "One commit per repository adds") +
+      ` the annotation that makes Flux scan for new versions${n === 1 ? "" : ", to each of them"}. ` +
+      "Tracking only starts the scanning: nothing is automated, and nothing is released.",
+  ];
+  if (more > 0) lines.push(`One request takes ${MAX_TRACK} workloads. ${more} more can be tracked after this one.`);
+  return {
+    title: n === 1 ? "Track 1 workload?" : `Track ${n} workloads?`,
+    lines,
+    confirm: n === 1 ? "Commit and track" : `Commit and track ${n}`,
+    leftOut: leftOut(left),
+  };
+}
+
+// trackRequest builds the request that tracks several workloads together.
+export function trackRequest(items) {
+  return {
+    method: "POST",
+    path: "/api/v1/tracks",
+    body: {
+      workloads: items.map(({ w }) => ({
+        ...(kindOf(w) === "Deployment" ? {} : { kind: kindOf(w) }),
+        namespace: w.namespace,
+        name: w.name,
+      })),
+    },
+  };
+}
+
 // ---- notices ----
 
 // notices are the messages shown for a workload: what the controller found,
-// and why the workload cannot be changed.
+// and why the workload cannot be changed. A notice that is `quiet` says how
+// things are and asks for nothing: the detail shows it, the row does not.
 export function notices(w) {
   const out = [];
   if (w.invalid) out.push({ level: "error", text: "Invalid annotations: " + w.invalid });
+  // What the list saw of the release is newer than what the controller
+  // last reported, so the controller's own word for it is left out.
+  const failed = releaseFailure(w);
+  if (failed) out.push({ level: "error", text: failed });
   for (const r of w.reasons || []) {
+    if (failed && r.reason === "ReleaseFailed") continue;
     const who = r.container ? ` (${r.container})` : "";
-    out.push({ level: r.waiting ? "info" : "error", text: `${r.reason}${who}: ${r.message}` });
+    const text = `${r.reason}${who}: ${r.message}`;
+    if (r.info) out.push({ level: "info", text, quiet: true });
+    else out.push({ level: r.waiting ? "info" : "error", text });
   }
   for (const c of w.containers) {
     if (c.needsCredentials) out.push({ level: "error", text: `${c.name}: ${credentialsNote(c)}`, link: FLUX_IMAGE_GUIDE });

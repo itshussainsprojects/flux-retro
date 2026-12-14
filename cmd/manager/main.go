@@ -25,7 +25,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -199,7 +199,7 @@ func run(o options) error {
 		Config: cfg,
 		Writer: writer,
 		Status: store,
-		Events: eventSink{mgr.GetEventRecorder("flux-retro")},
+		Events: eventSink{mgr.GetEventRecorderFor("flux-retro")},
 	}
 	// CTL-13: without the Flux kinds there is nothing to watch. Serve the UI,
 	// which explains what is missing, and leave once the kinds appear so the
@@ -372,12 +372,27 @@ func splitList(s string) []string {
 }
 
 // eventSink adapts the manager's recorder to the controller's needs.
-type eventSink struct{ recorder events.EventRecorder }
+//
+// It is the core/v1 recorder (k8s.io/client-go/tools/record) on purpose
+// (CTL-10). That recorder counts an event again only when its message is the
+// same too, so each distinct message is an event of its own. The
+// events.k8s.io recorder (tools/events) leaves the message out of what makes
+// two events the same: a second message with the same reason for the same
+// object becomes a count on the first event, which keeps its old message.
+// The core recorder still guards against floods: the same message is one
+// event with a count, the tenth distinct message of a reason within ten
+// minutes is combined into one event that carries the newest, and an object
+// gets 25 events at once and one more every five minutes.
+//
+// controller-runtime marks GetEventRecorderFor as deprecated. Should it go,
+// build the same recorder with record.NewBroadcaster; do not move to
+// GetEventRecorder without another answer for the message.
+type eventSink struct{ recorder record.EventRecorder }
 
 func (s eventSink) Event(o client.Object, warning bool, reason, message string) {
 	eventType := corev1.EventTypeNormal
 	if warning {
 		eventType = corev1.EventTypeWarning
 	}
-	s.recorder.Eventf(o, nil, eventType, reason, "Reconcile", "%s", message)
+	s.recorder.Event(o, eventType, reason, message)
 }

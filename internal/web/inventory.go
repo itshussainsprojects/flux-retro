@@ -86,6 +86,13 @@ type Source struct {
 	Path        string `json:"path,omitempty"`
 	// Applied is the commit the Kustomization last applied.
 	Applied string `json:"applied,omitempty"`
+	// Push is what the last check of the credentials commits are pushed
+	// with found (WEB-26). It is absent when nothing can be written anyway.
+	Push *PushVerdict `json:"push,omitempty"`
+	// ReleaseFailed is helm-controller's message when the HelmRelease has
+	// failed: its upgrade is over, and what runs may not be what Git says
+	// (DSC-16).
+	ReleaseFailed string `json:"releaseFailed,omitempty"`
 
 	repo gitops.RepoRef
 	src  flux.Source
@@ -105,6 +112,10 @@ type Container struct {
 	// Newest is a later version than Latest that the registry has and the
 	// policy's range does not select (WEB-3).
 	Newest string `json:"newest,omitempty"`
+	// SharedWith names the container this one shares its place in the
+	// values of a HelmRelease with, as <deployment>/<container>: the policy
+	// and what it reports are that container's (FLX-21).
+	SharedWith string `json:"sharedWith,omitempty"`
 	// NeedsCredentials says the scan failed because the registry will not
 	// list this image's tags to Flux as it is set up (WEB-3).
 	NeedsCredentials bool     `json:"needsCredentials,omitempty"`
@@ -118,6 +129,9 @@ type Container struct {
 	Status       string     `json:"status"`
 	Message      string     `json:"message,omitempty"`
 	LastScan     *time.Time `json:"lastScan,omitempty"`
+	// ValuesHint says those values name the image in a shape flux-retro
+	// does not read, and the way out (WEB-27). ChartDefault is not set then.
+	ValuesHint string `json:"valuesHint,omitempty"`
 }
 
 // Pending is a change that was committed but is not live yet (WEB-9).
@@ -187,6 +201,7 @@ func (inv *Inventory) List(ctx context.Context, view func(namespace string) bool
 	// components lists, per FluxInstance, the Deployments its operator
 	// installed. They are not rows: their version is the FluxInstance's.
 	components := map[types.NamespacedName][]string{}
+	var rows []*flux.Workload
 	for i := range deps.Items {
 		d := &deps.Items[i]
 		if part := flux.PartOfInstance(d.Labels); inv.APIs.Instances && part.Name != "" {
@@ -196,7 +211,27 @@ func (inv *Inventory) List(ctx context.Context, view func(namespace string) bool
 		if !shown(d.Namespace) {
 			continue
 		}
-		w, err := inv.build(ctx, flux.ForDeployment(d), policyByKey, repoByKey)
+		rows = append(rows, flux.ForDeployment(d))
+	}
+	// Lines of one HelmRelease that lead to one place in its values have
+	// one policy between them (DSC-17).
+	shared := map[*flux.Workload]map[string]flux.Holder{}
+	if inv.APIs.Flux {
+		var failed error
+		shared = flux.SharedLines(rows, func(wl *flux.Workload) []string {
+			wanted, err := wl.Intent(ctx, inv.Reader)
+			if err != nil {
+				failed = err
+				return nil
+			}
+			return policyLines(inv.Annotations, wanted, wl)
+		})
+		if failed != nil {
+			return nil, failed
+		}
+	}
+	for _, wl := range rows {
+		w, err := inv.build(ctx, wl, policyByKey, repoByKey, shared[wl])
 		if err != nil {
 			return nil, err
 		}
@@ -207,7 +242,7 @@ func (inv *Inventory) List(ctx context.Context, view func(namespace string) bool
 		if !shown(wl.Namespace()) {
 			continue
 		}
-		w, err := inv.build(ctx, wl, policyByKey, repoByKey)
+		w, err := inv.build(ctx, wl, policyByKey, repoByKey, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -256,8 +291,30 @@ func styled(pin string) func(string) string {
 	}
 }
 
+// policyLines returns the lines of a workload that get a policy where its
+// annotations are wanted (DSC-17): those a tracked workload selects, every
+// regular container of one that is not tracked, which has a policy in scan
+// mode "all" only (FLX-13), and none where the annotations are invalid.
+func policyLines(cfg annotations.Config, wanted map[string]string, wl *flux.Workload) []string {
+	intent, err := cfg.Parse(wanted)
+	if err != nil {
+		return nil
+	}
+	selected, err := intent.Select(wl.Regular, wl.Init)
+	if err != nil {
+		return nil
+	}
+	if !intent.Tracked {
+		return wl.Regular
+	}
+	return selected
+}
+
+// build makes the row of one workload. shares names, for each line that
+// shares its place in a HelmRelease's values, the line that holds it.
 func (inv *Inventory) build(ctx context.Context, wl *flux.Workload,
-	policies map[types.NamespacedName]*imagev1.ImagePolicy, repos map[types.NamespacedName]*imagev1.ImageRepository) (Workload, error) {
+	policies map[types.NamespacedName]*imagev1.ImagePolicy, repos map[types.NamespacedName]*imagev1.ImageRepository,
+	shares map[string]flux.Holder) (Workload, error) {
 
 	d := wl.Object
 	src := flux.Source{Reason: flux.ReasonUnmanaged, Message: "Flux is not installed"}
@@ -276,7 +333,7 @@ func (inv *Inventory) build(ctx context.Context, wl *flux.Workload,
 		Source: Source{
 			Writable: src.Writable(), Reason: src.Reason, Message: src.Message,
 			URL: gitops.Redact(src.URL), Branch: src.Branch, Path: src.Locate.Path, Applied: src.AppliedSHA,
-			repo: src.RepoRef(), src: src,
+			ReleaseFailed: src.ReleaseFailed, repo: src.RepoRef(), src: src,
 		},
 	}
 	if src.URL == "" {
@@ -329,21 +386,31 @@ func (inv *Inventory) build(ctx context.Context, wl *flux.Workload,
 			Name: name, Init: isInit, Image: ref.Name, Tag: ref.Tag, Digest: ref.Digest,
 			Selected: selected[name], Status: StatusUntracked,
 		}
+		// The policy is the line's own, or that of the line it shares its
+		// place in the values with (FLX-21).
+		line, own, newest := name, wl.PolicyName(name), wl.NewestPolicyName(name)
+		holder, shared := shares[name]
+		if shared {
+			line, own, newest = holder.Container, holder.PolicyName(), holder.NewestPolicyName()
+		}
 		if w.Invalid == "" && w.Tracked {
-			c.Policy, c.PolicyDefaulted = intent.PolicyExpr(name)
+			c.Policy, c.PolicyDefaulted = intent.PolicyExpr(line)
 		}
 		style := func(tag string) string { return tag }
 		if wl.Kind == flux.KindInstance {
 			style = styled(c.Tag)
 		}
-		pol := policies[types.NamespacedName{Namespace: w.Namespace, Name: wl.PolicyName(name)}]
+		pol := policies[types.NamespacedName{Namespace: w.Namespace, Name: own}]
+		if shared && (pol != nil || c.Selected) {
+			c.SharedWith = holder.String()
+		}
 		switch {
 		case pol != nil:
 			repo := repos[types.NamespacedName{Namespace: w.Namespace, Name: pol.Spec.ImageRepositoryRef.Name}]
 			// What follows a range by itself has no marker: nothing is
 			// automated through Git (DSC-11).
 			describe(&c, pol, repo, w.Automated && !w.Locked && c.Selected && wl.Pinned(), style)
-			if past := policies[types.NamespacedName{Namespace: w.Namespace, Name: wl.NewestPolicyName(name)}]; past != nil {
+			if past := policies[types.NamespacedName{Namespace: w.Namespace, Name: newest}]; past != nil {
 				lookPast(&c, past, style)
 			}
 		case c.Selected:

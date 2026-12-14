@@ -5,17 +5,48 @@ the image that is published is the image that was tested.
 
 ## What CI builds
 
-| When | Checks | Image and chart | Published |
-| --- | --- | --- | --- |
-| a pull request | yes | the image is built for `linux/amd64` and `linux/arm64` and started once; the chart is packaged and installed from a registry | nothing |
-| a commit on `main` | yes | the same | the image, as `ghcr.io/kingdonb/flux-retro:main-<sha8>-<unix time>`: the canary |
-| a tag `vX.Y.Z` | yes | the same | the image, as `ghcr.io/kingdonb/flux-retro:X.Y.Z`, then the chart, as `oci://ghcr.io/kingdonb/flux-retro/chart` version `X.Y.Z`: a release |
+| When | Checks | End-to-end run | Image and chart | Published |
+| --- | --- | --- | --- | --- |
+| a pull request | yes | no | the image is built for `linux/amd64` and `linux/arm64` and started once; the chart is packaged and installed from a registry | nothing |
+| a commit on `main` | yes | no | the same | the image, as `ghcr.io/kingdonb/flux-retro:main-<sha8>-<unix time>`: the canary |
+| a tag `vX.Y.Z` or `vX.Y.Z-rc.N` | yes | yes, before the image | the same | the image, as `ghcr.io/kingdonb/flux-retro:X.Y.Z`, then the chart, as `oci://ghcr.io/kingdonb/flux-retro/chart` version `X.Y.Z`: a release |
+| started by hand, on any branch | yes | yes | not built | nothing |
 
 The checks are `make check` (formatting, vet, every requirement in
 [docs/spec](spec/README.md) cited by a test, and all tests), `make helm-lint`
 and `make build`. The image job waits for them, and the chart job waits for
 the image, so nothing is built from a commit that fails and a published chart
 never names an image that is not there.
+
+The end-to-end run is the `e2e` job: [run.sh](../hack/e2e/run.sh), the same
+script as `make e2e`, on `ubuntu-latest`. It creates a kind cluster, installs
+Flux, runs Gitea in the cluster as the Git server, builds the image from the
+commit, installs flux-retro from the chart, and walks the whole story through
+the API: the setup guide, automate, the update that Flux's automation pushes,
+a tag picked by hand, lock, release, untrack, an annotation pushed to Git,
+and a HelmRelease whose image tag is automated and which is then moved to its
+chart. It proves that the commit installs and works against real Flux, which
+the checks cannot. It builds its own image and pushes nothing.
+
+It takes about a quarter of an hour, and pulls images from ghcr.io and Docker
+Hub, so it does not run for a pull request or on `main`. The job is stopped
+after 45 minutes. On a tag the image job waits for it, and the chart job for
+the image, so a release or a candidate cannot be published from a commit that
+fails it. When it fails, the script prints what flux-retro reports for each
+workload, its events and its log, and the state of the Flux objects; all of
+it is in the job's log. Nothing is uploaded.
+
+To run it for a branch before tagging, start the workflow by hand: "Run
+workflow" on the workflow's page, or `gh workflow run ci.yaml --ref <branch>`.
+A run started by hand runs the checks and the end-to-end run, and builds and
+publishes nothing. It does not wait for, cancel or replace a run that a
+push to the same branch started. The workflow has to be on the default branch
+before GitHub offers this.
+
+The flux CLI in the job is pinned in the workflow, as the action's tag and as
+its `version`; the script installs the controllers of that version. kind,
+kubectl, Helm and jq are the ones on the runner; the job prints the version
+of each before it starts.
 
 "Started once" means `docker run <image> --help`: enough to know that the
 binary runs in the final image, as its non-root user, before anything is
@@ -89,9 +120,10 @@ image `X.Y.Z`.
    git push origin vX.Y.Z
    ```
 
-4. CI runs the checks again, builds, and pushes the image
-   `ghcr.io/kingdonb/flux-retro:X.Y.Z`, then the chart
-   `oci://ghcr.io/kingdonb/flux-retro/chart` version `X.Y.Z`.
+4. CI runs the checks again and the end-to-end run, then builds and pushes
+   the image `ghcr.io/kingdonb/flux-retro:X.Y.Z`, then the chart
+   `oci://ghcr.io/kingdonb/flux-retro/chart` version `X.Y.Z`. Allow about
+   half an hour.
 5. Check it the way a user would:
 
    ```bash
@@ -108,6 +140,11 @@ When that happens nothing was published, so the tag can be deleted
 (`git push origin :refs/tags/vX.Y.Z`), the chart fixed on `main`, and the tag
 made again. Once an image is published its tag is final: fix a bad release
 with a new version.
+
+If the end-to-end run fails, nothing was published either. When the commit
+is at fault, delete the tag, fix `main` and tag again. When the run is at
+fault (a registry that did not answer, for instance), run the failed job
+again from the workflow run's page; the image and the chart follow it.
 
 If the image is published and the chart job then fails, run the failed job
 again from the workflow run's page. Only that job runs, so the image is not

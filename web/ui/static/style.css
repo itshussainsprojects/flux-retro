@@ -582,6 +582,10 @@ dialog p.where { color: var(--ink); font-weight: 600; }
 ul.updates { list-style: none; margin: 0.8rem 0 0; padding: 0; max-height: 14rem; overflow-y: auto; border: 1px solid var(--line); border-radius: 3px; }
 ul.updates li { display: flex; align-items: center; gap: 0.5rem; padding: 0.4rem 0.7rem; border-bottom: 1px solid var(--line); font-size: 0.9rem; flex-wrap: wrap; }
 ul.updates li:last-child { border-bottom: 0; }
+details.left-out { margin-top: 0.8rem; font-size: 0.9rem; color: var(--ink-2); }
+details.left-out summary { cursor: pointer; }
+details.left-out ul { margin: 0.5rem 0 0; padding-left: 1.2rem; max-height: 10rem; overflow-y: auto; }
+details.left-out li { margin-bottom: 0.3rem; }
 
 .plan { margin-top: 1.1rem; }
 .plan h3 { margin: 0 0 0.3rem; font-size: 0.86rem; font-weight: 700; color: var(--muted); word-break: break-word; }

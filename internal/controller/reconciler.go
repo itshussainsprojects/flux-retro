@@ -40,6 +40,12 @@ const (
 	ReasonWaitingForSync     = "WaitingForSync"
 	ReasonGitError           = "GitError"
 	ReasonCommitted          = "Committed"
+	// ReasonReleaseFailed: the HelmRelease that renders the workload has
+	// failed. It is reported and not waited for (CTL-17).
+	ReasonReleaseFailed = "ReleaseFailed"
+	// ReasonSharedLine: the container's tag is decided on a line of values
+	// that another container's policy follows (FLX-21). Not a refusal.
+	ReasonSharedLine = "SharedLine"
 )
 
 const syncRequeue = 15 * time.Second
@@ -96,6 +102,10 @@ type Reconciler struct {
 	// fetched remembers, per ImageUpdateAutomation, the pushed commit that
 	// has been dealt with, so that a fetch is asked for once (CTL-15).
 	fetched map[types.NamespacedName]string
+	// held remembers, per workload, the commit the Git host refused for the
+	// branch, so that it is not pushed again at once (CTL-19).
+	held map[types.NamespacedName]heldCommit
+	now  func() time.Time // nil means time.Now
 }
 
 type workload struct {
@@ -106,6 +116,14 @@ type workload struct {
 	source    *flux.Source // set once discovered
 	report    status.Workload
 	committed string
+
+	// lines are the lines the annotations call a policy for, before those
+	// that share another line's place are taken out (DSC-17), and intent is
+	// what the annotations ask for them.
+	lines  []string
+	intent annotations.Intent
+	// newlyMarked: a marker was recorded as present in this reconcile (CTL-18).
+	newlyMarked bool
 }
 
 // pass is the state of one reconcile.
@@ -126,6 +144,9 @@ type pass struct {
 	waiting      bool
 	retry        bool // a Git operation failed; come back on our own (CTL-14)
 	recheck      bool // a cap is in force; look again later (FLX-19)
+	// refused is how long until a commit the Git host refused is tried
+	// again; zero when there is none (CTL-19).
+	refused time.Duration
 }
 
 // Reconcile implements reconcile.Reconciler.
@@ -175,12 +196,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	found = append(found, others...)
 
 	var workloads []*workload
+	wanted := map[*flux.Workload]*workload{}
 	for _, wl := range found {
 		w, err := r.desire(ctx, p, wl)
 		if err != nil {
 			return reconcile.Result{}, err
 		}
 		workloads = append(workloads, w)
+		wanted[wl] = w
+	}
+	// Lines of one HelmRelease that lead to one place in its values get one
+	// policy between them (DSC-17, FLX-21).
+	shared := flux.SharedLines(found, func(wl *flux.Workload) []string { return wanted[wl].lines })
+	for _, w := range workloads {
+		r.generate(ctx, p, w, shared[w.Workload])
 	}
 
 	if err := r.applyObjects(ctx, p); err != nil {
@@ -205,6 +234,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{RequeueAfter: syncRequeue}, nil
 	case p.retry:
 		return reconcile.Result{RequeueAfter: gitRetry}, nil
+	case p.refused > 0:
+		return reconcile.Result{RequeueAfter: p.refused}, nil
 	case p.recheck:
 		return reconcile.Result{RequeueAfter: capRecheck}, nil
 	}
@@ -237,10 +268,10 @@ func (r *Reconciler) load(ctx context.Context, p *pass) error {
 	return nil
 }
 
-// desire computes the objects one workload calls for. What is wanted is read
-// from the workload's annotations, or for a Deployment a chart renders, from
-// those of its HelmRelease. The returned error is for cluster API failures
-// only.
+// desire works out which lines of one workload call for a policy. What is
+// wanted is read from the workload's annotations, or for a Deployment a
+// chart renders, from those of its HelmRelease. The returned error is for
+// cluster API failures only.
 func (r *Reconciler) desire(ctx context.Context, p *pass, wl *flux.Workload) (*workload, error) {
 	w := &workload{Workload: wl}
 
@@ -289,10 +320,28 @@ func (r *Reconciler) desire(ctx context.Context, p *pass, wl *flux.Workload) (*w
 		w.automated = false
 	}
 
+	w.lines, w.intent = selected, intent
+	return w, nil
+}
+
+// generate computes the objects one workload's lines call for. shares names,
+// for each line that shares its place in a HelmRelease's values, the line
+// that holds it: such a line gets nothing of its own (FLX-21).
+func (r *Reconciler) generate(ctx context.Context, p *pass, w *workload, shares map[string]flux.Holder) {
+	wl, intent := w.Workload, w.intent
 	auth := wl.RegistryAuth()
-	for _, c := range selected {
+	for _, c := range w.lines {
 		ref := imageref.Parse(wl.Images[c])
 		if ref.Name == "" {
+			continue
+		}
+		if holder, ok := shares[c]; ok {
+			if intent.Tracked {
+				expr, _ := intent.PolicyExpr(holder.Container)
+				w.report.Note(c, ReasonSharedLine, fmt.Sprintf(
+					"updated together with container %s of Deployment %s/%s: both run %s and are rendered by HelmRelease %s, so its values have one place for that image at most. They share ImagePolicy %s/%s (%s); no second policy or marker is made",
+					holder.Container, p.ns, holder.Deployment, wl.Images[c], wl.Release(), p.ns, holder.PolicyName(), expr))
+			}
 			continue
 		}
 		policy := annotations.Policy{SemVer: "*"}
@@ -327,7 +376,6 @@ func (r *Reconciler) desire(ctx context.Context, p *pass, wl *flux.Workload) (*w
 		}
 		w.selected = append(w.selected, c)
 	}
-	return w, nil
 }
 
 // applyObjects creates or updates ImageRepositories and ImagePolicies,
@@ -473,7 +521,12 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		w.report.Add("", src.Reason, src.Message)
 		return nil
 	}
-	if !src.InSync {
+	// CTL-17: a release that has failed is reported and not waited for.
+	failed := !src.InSync && src.Applied() && src.ReleaseFailed != ""
+	if failed {
+		w.report.Add("", ReasonReleaseFailed, fmt.Sprintf("HelmRelease %s failed: %s", src.HelmRelease, src.ReleaseFailed))
+	}
+	if !src.InSync && !failed {
 		waitingOn := fmt.Sprintf("Kustomization %s has not yet applied %s", src.Kustomization, orUnknown(src.Revision))
 		switch {
 		case src.AppliedSHA != src.SHA:
@@ -498,7 +551,9 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 	target := src.TargetFor(creds, w.Workload)
 	edit := gitops.Edit{Markers: changes, LiveImages: map[string]string{}}
 	for _, ch := range changes {
-		if ch.Present {
+		// After a failed upgrade Git is ahead of what runs, or what runs is
+		// what Helm rolled back to: the tag is not compared (CTL-17).
+		if ch.Present && !failed {
 			edit.LiveImages[ch.Container] = w.Images[ch.Container]
 		}
 	}
@@ -521,6 +576,13 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		if w.automated && !w.locked {
 			subject = "automate " + w.Label()
 		}
+		held := types.NamespacedName{Namespace: p.ns, Name: w.ID()}
+		if msg, wait, ok := r.heldBack(held, src, changes); ok {
+			// CTL-19: the host refused this commit; it is not asked again yet.
+			w.report.Add("", ReasonPushRefused, msg)
+			p.refuse(wait)
+			return nil
+		}
 		out, err = r.Writer.Apply(ctx, target, edit, gitops.Commit{
 			Subject: subject,
 			Body:    []string{"Workload: " + w.String()},
@@ -529,6 +591,15 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		if errors.Is(err, gitops.ErrBranchMoved) {
 			w.report.Wait(ReasonWaitingForSync, fmt.Sprintf("%s is at %s but Flux has applied %s", src.Branch, short(out.Head), short(src.SHA)))
 			p.waiting = true
+			return nil
+		}
+		var refused *gitops.RefusedError
+		if errors.As(err, &refused) {
+			// CTL-19: a rule on the branch, not a host that is down.
+			r.hold(held, src, changes, err.Error())
+			w.report.Add("", ReasonPushRefused, err.Error())
+			log.FromContext(ctx).Info("the Git host refused the commit; it is held back", "workload", w.String(), "for", refusedRetry.String(), "error", err.Error())
+			p.refuse(refusedRetry)
 			return nil
 		}
 		if err != nil {
@@ -574,6 +645,7 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		if err := r.Client.Patch(ctx, pol, patch); err != nil {
 			return err
 		}
+		w.newlyMarked = w.newlyMarked || ch.Present
 	}
 	return nil
 }
@@ -698,6 +770,7 @@ func (r *Reconciler) applyAutomations(ctx context.Context, p *pass, workloads []
 			}
 			p.autos[name] = upd
 		}
+		r.wake(ctx, p, workloads, name)
 	}
 	return nil
 }
@@ -757,7 +830,7 @@ func (r *Reconciler) publish(p *pass, workloads []*workload) {
 				if reason.Container != "" {
 					msg = w.LineWord() + " " + reason.Container + ": " + msg
 				}
-				r.Events.Event(w.Object, !reason.Waiting, reason.Reason, msg)
+				r.Events.Event(w.Object, !reason.Waiting && !reason.Info, reason.Reason, msg)
 			}
 		}
 	}

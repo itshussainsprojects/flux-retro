@@ -63,7 +63,8 @@ and for each container the image it is running.
   `helm.toolkit.fluxcd.io` group, in any version, matched by the HelmRelease's
   name and namespace as LOC-4 and LOC-5 match a Deployment. Its annotations
   are the ones reported for the workload.
-- **LOC-13** A container's site is found in the document's `spec.values` by
+- **LOC-13** A container's site is found in the document's `spec.values`,
+  with what an overlay lays over them (DSC-18), by
   the image the container runs, never by the container's name. Mappings and
   sequences are searched at any depth for either of:
   - a mapping with a scalar `repository` and a scalar `tag`, whose
@@ -84,8 +85,9 @@ and for each container the image it is running.
   containing `${` (`Substituted`); a tag or image pinned by digest, in the
   value or in a `digest` key beside it (`DigestPinned`); a kustomize `images`
   entry for the image in the HelmRelease's `spec.postRenderers`
-  (`PostRendered`); a patch on the way out, of any kind, that sets something
-  under the HelmRelease's `spec.values` (`UnsupportedPatch`). Kustomize
+  (`PostRendered`); a patch on the way out that sets something under the
+  HelmRelease's `spec.values` in a way that is not followed
+  (`UnsupportedPatch`, DSC-18). Kustomize
   `images` entries and the Flux Kustomization's `spec.images` do not reach
   into values and are ignored.
 - **LOC-16** The site reports the running image name and the tag the values
@@ -208,8 +210,9 @@ Built from the three layers; each is one commit.
   values name the image without a tag (`ValuesTagUnset`) or do not name it
   (`ValuesImageNotFound`) there is nothing to remove and nothing is refused.
   A site that is one `image: name:tag` string has no line of its own for
-  the tag and is refused with `ValuesTagNotSeparate`; any other reason the
-  site cannot be found refuses as in GIT-12.
+  the tag and is refused with `ValuesTagNotSeparate`; a tag in a patch
+  that stands over another one is refused as DSC-18 says; any other reason
+  the site cannot be found refuses as in GIT-12.
 
 ## Reading
 
@@ -228,6 +231,15 @@ Built from the three layers; each is one commit.
   straight to the branch Flux deploys from, so the rule is to be removed for
   that branch or the pushing key exempted from it. A push that failed
   because the branch moved is not such a refusal and is retried (GIT-3).
+  Control characters in what the host said are left out, here and in the
+  reason of the push check (GIT-17): GitHub puts a NUL in front of
+  "error:". A tab becomes a space. The words are otherwise the host's.
+- **GIT-21** *The last refusal is remembered.* The writer remembers, for
+  each repository and branch, the last push that was refused by a branch
+  rule (GIT-19): when, and what the host said. It forgets it when a push to
+  that repository and branch goes through. The controller and the web layer
+  commit with one writer, so the record is the same whoever asked for the
+  commit.
 - **GIT-20** *How long it took.* A change reports how long its three parts
   took: bringing the clone to the head of the branch, working out and
   writing the files, and committing and pushing. Every attempt is counted

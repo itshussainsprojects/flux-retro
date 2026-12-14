@@ -64,11 +64,10 @@ type Server struct {
 	mu      sync.Mutex
 	pending map[types.NamespacedName]pendingChange
 	logs    map[gitops.RepoRef]cachedLog
-	pushes  map[gitops.RepoRef]cachedPush
-	// refused remembers, per branch, the last push a branch rule turned
-	// down, until a push goes through (WEB-23).
-	refused map[gitops.RepoRef]refusedPush
-	now     func() time.Time
+	pushes  map[pushKey]cachedPush
+	// verdicts is what the last push check of each source found (WEB-26).
+	verdicts map[pushKey]PushVerdict
+	now      func() time.Time
 
 	// trails holds how each workload's last change went (WEB-24).
 	trailMu sync.Mutex
@@ -127,6 +126,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/workloads/{namespace}/{name}/image", s.api(true, s.setImage))
 	mux.Handle("PUT /api/v1/workloads/{namespace}/{name}/lock", s.api(true, s.setLock))
 	mux.Handle("POST /api/v1/releases", s.api(true, s.release))
+	mux.Handle("POST /api/v1/tracks", s.api(true, s.track))
 	mux.Handle("GET /api/v1/history", s.api(false, s.history))
 	mux.Handle("GET /api/v1/setup", s.api(false, s.setup))
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
@@ -296,6 +296,7 @@ func (s *Server) listWorkloads(r *http.Request, u auth.User) (int, any, *apiErro
 	if list == nil {
 		list = []Workload{}
 	}
+	s.pushVerdicts(ctx, list)
 	return http.StatusOK, map[string]any{"workloads": list, "generatedAt": s.clock()}, nil
 }
 
@@ -338,11 +339,36 @@ type subject struct {
 	target gitops.Target
 	images map[string]string
 	names  struct{ regular, init []string }
+	// rendered is every Deployment the subject's HelmRelease renders into
+	// its namespace, the subject among them; shares names, for each of the
+	// subject's lines that shares its place in the values, the line that
+	// holds it (DSC-17).
+	rendered []*flux.Workload
+	shares   map[string]flux.Holder
 }
 
 // key names the subject among the workloads of every kind.
 func (sub *subject) key() types.NamespacedName {
 	return types.NamespacedName{Namespace: sub.w.Namespace(), Name: sub.w.ID()}
+}
+
+// share works out which of the subject's lines share their place in the
+// values when the HelmRelease's annotations are wanted. They are the same
+// annotations for every Deployment the release renders (DSC-17).
+func (sub *subject) share(cfg annotations.Config, wanted map[string]string) {
+	sub.shares = flux.SharedLines(sub.rendered, func(wl *flux.Workload) []string {
+		return policyLines(cfg, wanted, wl)
+	})[sub.w]
+}
+
+// policyName is the ImagePolicy a marker on one of the subject's lines
+// names: the line's own, or its holder's where the line shares its place in
+// the values (FLX-21).
+func (sub *subject) policyName(line string) string {
+	if holder, ok := sub.shares[line]; ok {
+		return holder.PolicyName()
+	}
+	return sub.w.PolicyName(line)
 }
 
 // kindOf reads the kind a request names; a Deployment when it names none
@@ -435,9 +461,10 @@ func (s *Server) lookup(ctx context.Context, u auth.User, kind string, key types
 	case wl.Reason != "":
 		return nil, fail(http.StatusConflict, wl.Reason, "%s %s", wl, wl.Message)
 	}
-	creds, err := flux.LoadCredentials(ctx, s.APIReader, src)
-	if err != nil {
-		return nil, fail(http.StatusInternalServerError, "GitError", "%v", err)
+	// WEB-26: a commit that could not be pushed is not planned either.
+	check, creds, secretErr := s.pushCheck(ctx, src)
+	if e := cannotPush(src, check, secretErr); e != nil {
+		return nil, e
 	}
 	wanted, err := wl.Intent(ctx, s.Reader)
 	if err != nil {
@@ -445,6 +472,21 @@ func (s *Server) lookup(ctx context.Context, u auth.User, kind string, key types
 	}
 	sub := &subject{w: wl, wanted: wanted, src: src, images: wl.Images, target: src.TargetFor(creds, wl)}
 	sub.names.regular, sub.names.init = wl.Regular, wl.Init
+	if release := wl.Release(); release.Name != "" {
+		var deps appsv1.DeploymentList
+		if err := s.Reader.List(ctx, &deps, client.InNamespace(key.Namespace)); err != nil {
+			return nil, fail(http.StatusInternalServerError, "Internal", "cannot list the Deployments of HelmRelease %s: %v", release, err)
+		}
+		for i := range deps.Items {
+			d := &deps.Items[i]
+			if d.Name == key.Name {
+				sub.rendered = append(sub.rendered, wl)
+			} else if other := flux.ForDeployment(d); other.Release() == release {
+				sub.rendered = append(sub.rendered, other)
+			}
+		}
+		sub.share(s.Annotations, wanted)
+	}
 	return sub, nil
 }
 
@@ -484,6 +526,25 @@ func (c change) commit(author *gitops.Identity) gitops.Commit {
 		}
 	}
 	return gitops.Commit{Subject: c.subject, Body: body, Author: author}
+}
+
+// failures says, for each HelmRelease the change is made on that has failed,
+// that it has and with what message (DSC-16).
+func (c change) failures() []string {
+	var notes []string
+	told := map[types.NamespacedName]bool{}
+	for _, it := range c.items {
+		src := it.sub.src
+		if src.ReleaseFailed == "" || told[src.HelmRelease] {
+			continue
+		}
+		told[src.HelmRelease] = true
+		notes = append(notes, fmt.Sprintf(
+			"HelmRelease %s has failed: %s. What runs now may be what ran before that upgrade, not what Git says. "+
+				"The change is not held back for it: helm-controller tries again when the values change.",
+			src.HelmRelease, strings.TrimRight(src.ReleaseFailed, ". ")))
+	}
+	return notes
 }
 
 // Plan is what a write would do (WEB-12).
@@ -544,7 +605,7 @@ func (s *Server) run(r *http.Request, u auth.User, changes ...change) (int, any,
 				Repository: gitops.Redact(src.URL), Branch: src.Branch,
 				Subject: "flux-retro: " + commit.Subject, Message: commit.Message(), Author: author,
 				Head: out.Head, Changed: out.Changed, Files: out.Files,
-				Rollout: s.rollout(ctx, ch), Notes: ch.notes,
+				Rollout: s.rollout(ctx, ch), Notes: append(ch.failures(), ch.notes...),
 			}
 			if plan.Files == nil {
 				plan.Files = []gitops.FileDiff{}
@@ -574,7 +635,6 @@ func (s *Server) run(r *http.Request, u auth.User, changes ...change) (int, any,
 		out, err := s.Writer.ApplyAll(ctx, ch.steps(), ch.commit(&author))
 		var refused *gitops.RefusedError
 		if errors.As(err, &refused) {
-			s.rememberRefusal(src.RepoRef(), refused)
 			msg := err.Error()
 			return 0, nil, fail(http.StatusConflict, "PushRefused", "%s%s.", strings.ToUpper(msg[:1]), msg[1:])
 		}
@@ -583,9 +643,6 @@ func (s *Server) run(r *http.Request, u auth.User, changes ...change) (int, any,
 		}
 		if len(out.Problems) > 0 {
 			return 0, nil, refusal(out.Problems)
-		}
-		if out.Changed {
-			s.rememberRefusal(src.RepoRef(), nil)
 		}
 		commits = append(commits, made{Commit: out.Head, Changed: out.Changed, Repository: gitops.Redact(src.URL), Branch: src.Branch})
 		if !out.Changed {
@@ -717,7 +774,9 @@ func (s *Server) pairOperator(ctx context.Context, u auth.User, sub *subject, ch
 }
 
 // after returns what the workload's annotations will ask for once ch is
-// applied, and the containers that will be selected.
+// applied, and the containers that will be selected. The lines that share
+// their place in a HelmRelease's values are worked out again for it: a
+// marker is named as the controller will want it then (FLX-21).
 func (s *Server) after(sub *subject, ch annotations.Change) (annotations.Intent, []string, error) {
 	result := map[string]string{}
 	for k, v := range sub.wanted {
@@ -729,6 +788,7 @@ func (s *Server) after(sub *subject, ch annotations.Change) (annotations.Intent,
 	for k, v := range ch.Set {
 		result[k] = v
 	}
+	sub.share(s.Annotations, result)
 	intent, err := s.Annotations.Parse(result)
 	if err != nil {
 		return intent, nil, err
@@ -738,13 +798,15 @@ func (s *Server) after(sub *subject, ch annotations.Change) (annotations.Intent,
 }
 
 // markers adds the marker changes for the selected containers to an edit.
-// Setting a marker is guarded by the live image (CTL-4).
+// Setting a marker is guarded by the live image (CTL-4), except where the
+// HelmRelease has failed: what runs then is not what Git says, and the
+// marker is not held back for it (CTL-17).
 func (s *Server) markers(edit *gitops.Edit, sub *subject, selected []string, present bool) {
 	for _, c := range selected {
 		edit.Markers = append(edit.Markers, gitops.MarkerChange{
-			Container: c, Policy: sub.w.PolicyName(c), Present: present,
+			Container: c, Policy: sub.policyName(c), Present: present,
 		})
-		if present {
+		if present && sub.src.ReleaseFailed == "" {
 			if edit.LiveImages == nil {
 				edit.LiveImages = map[string]string{}
 			}
@@ -771,7 +833,7 @@ func (s *Server) untrack(r *http.Request, u auth.User) (int, any, *apiError) {
 	edit := gitops.Edit{Untrack: true}
 	for _, c := range append(append([]string{}, sub.names.regular...), sub.names.init...) {
 		edit.Markers = append(edit.Markers, gitops.MarkerChange{
-			Container: c, Policy: sub.w.PolicyName(c), Present: false,
+			Container: c, Policy: sub.policyName(c), Present: false,
 		})
 	}
 	return s.run(r, u, one(sub, edit, "untrack "+sub.w.Label(), "untrack",

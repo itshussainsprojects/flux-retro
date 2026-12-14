@@ -31,13 +31,36 @@ with annotations.
 - **CTL-4** *Live equals Git.* Before setting a marker the controller requires
   that the image name and tag Git produces at the located site (LOC-10) equal
   the live container's image. Otherwise something the locator does not model
-  decides the image; it writes nothing and reports `ImageMismatch`.
+  decides the image; it writes nothing and reports `ImageMismatch`. For a
+  release that has failed, see CTL-17.
 - **CTL-5** *Sync guard.* The controller writes to Git for a workload only
   while its source is in sync (DSC-8) and the local clone's head is the synced
   revision. Otherwise the live annotations may not reflect Git yet; it waits
-  and reports `WaitingForSync`. The guard also holds at commit time: the
+  and reports `WaitingForSync`, except for a release that has failed
+  (CTL-17). The guard also holds at commit time: the
   commit is made only as a child of the synced revision, so if the branch
   moved after the check nothing is pushed and the controller waits again.
+- **CTL-17** *A release that has failed is not waited for.* Where the
+  Kustomization has applied the GitRepository's revision and the HelmRelease
+  has failed (DSC-16), the controller does not report `WaitingForSync` and
+  does not come back on a timer: the wait would not end, and what is held
+  back may be the marker that lets the release recover. It reports
+  `ReleaseFailed` with helm-controller's message and converges the markers
+  as for a workload in sync, with one difference: the tag is left out of
+  the comparison of CTL-4, because after a failed upgrade Git is ahead of
+  what runs, or what runs is what Helm rolled back to. The image's name is
+  still the one the values name (LOC-13). A marker set through the API
+  (GIT-10, GIT-15) for a workload whose release has failed is compared the
+  same way, whether or not the Kustomization has caught up. Nothing is
+  written in a loop while the release stays failed. The controller writes
+  markers and never a tag. A marker that is in Git is not written again
+  (YML-2), so a reconcile that finds it makes no commit (GIT-2). A commit is
+  made only on the revision the Kustomization has applied (CTL-5), so after
+  its one commit the controller waits for that commit to be applied,
+  whatever the release does. The tag that repairs the release is written
+  once for each version the policy selects, by Flux's automation at the
+  marker, or by a person (WEB-6). The controller asks no HelmRelease to
+  reconcile.
 - **CTL-6** When a marker is confirmed present in Git for a container, the
   controller records that on the `ImagePolicy` with the annotation
   `P/marked: "true"`. The record is cleared once the marker is confirmed
@@ -57,7 +80,12 @@ with annotations.
 - **CTL-10** Per-workload results (state, reasons, last commit) are kept in an
   in-memory status store read by the web layer, and each change of reason is
   emitted as a Kubernetes Event on the Deployment (`Warning` for refusals,
-  `Normal` for commits).
+  `Normal` for commits). Each distinct message is an Event of its own,
+  also where the reason is the same as before, so that the newest message
+  is in `kubectl get events`. The same message again is not a new Event:
+  it is counted on the one that carries it. They are core `v1` Events: the
+  recorder for `events.k8s.io` folds a changed message into the first Event
+  of its reason, which keeps the old message.
 - **CTL-11** After pushing a commit the controller requests a reconcile of the
   GitRepository by setting `reconcile.fluxcd.io/requestedAt`, so the change is
   picked up without waiting for the source interval.
@@ -70,6 +98,19 @@ with annotations.
   are applied from: the automation's `P/applied-from` annotation where it
   has one (FLX-10), its `spec.sourceRef` otherwise. An
   `ImageUpdateAutomation` flux-retro does not manage is left alone.
+- **CTL-18** *The automation is woken.* When the controller records a
+  marker as present (CTL-6) for a workload whose `ImageUpdateAutomation`
+  existed before that reconcile, it asks image-automation-controller for a
+  run of that automation by setting `reconcile.fluxcd.io/requestedAt` on
+  it. The policy of a workload that was already tracked does not change
+  when it is automated, so nothing else runs the automation before its
+  interval. It asks once for each marker that becomes present, since the
+  record is written once, and once for the automation however many markers
+  are new in a reconcile. An automation that is created in the same
+  reconcile is not asked: it runs when it is created. The controller asks,
+  not the web layer, so that it happens with no page open and when the
+  annotation was pushed to Git by hand. Failing to ask costs only the wait
+  and does not fail the reconcile.
 
 ## Charts and FluxInstances
 
@@ -100,7 +141,20 @@ with annotations.
 - **CTL-14** When a Git operation fails (clone, fetch, push, credentials) the
   failure is reported on the workload as `GitError` and the namespace is
   reconciled again after 30 seconds. A failed Git operation changes nothing
-  in the cluster, so no watch event would otherwise retry it.
+  in the cluster, so no watch event would otherwise retry it. A push
+  refused by a branch rule is not such a failure (CTL-19).
+- **CTL-19** *Refused by a branch rule.* A commit of the controller that
+  the Git host refuses for the branch (GIT-19) is not a failed Git
+  operation: the host is there, and it would refuse again. It is reported
+  on the workload as `PushRefused`, with the host's words and what to do,
+  and is not retried after 30 seconds. The same commit is held back for ten
+  minutes, however often the namespace is reconciled in between, and then
+  tried once more: nothing in the cluster says that the rule was removed.
+  It is tried at once when Flux has applied another revision of the branch
+  or the markers wanted for the workload have changed. Setup's verdict for
+  the repository and branch is `refused`, as for a change made in the
+  dashboard (WEB-23), because the refusal is remembered by the writer both
+  share (GIT-21).
 
 ## Setup mode
 

@@ -74,6 +74,19 @@ import {
   releaseChoice,
   releaseDetail,
   oneWayNote,
+  releaseFailure,
+  syncWord,
+  writeBlock,
+  MAX_TRACK,
+  trackOffer,
+  trackCandidates,
+  trackLabel,
+  trackConfirmation,
+  trackRequest,
+  rowPicks,
+  leftOut,
+  releaseLeftOut,
+  pushBlock,
 } from "./static/logic.js";
 
 function workload(over = {}) {
@@ -250,7 +263,7 @@ test("UI-4 a row that can never be changed offers no control, a row the user may
   assert.ok(ro.reason);
 });
 
-test("UI-10 only a row with an update that can be released by hand gets a checkbox", () => {
+test("UI-10 a row with an update that can be released by hand can be selected for it", () => {
   assert.equal(canPick(workload()), true);
   assert.equal(canPick(current()), false);
   assert.equal(canPick(workload({ source: { writable: false, reason: "HelmManaged" } })), false);
@@ -1440,4 +1453,412 @@ test("UI-25 Setup says whose credentials were checked, not which branch", () => 
   const d = detailView(workload({ source: { ...workload().source, pushWith: "flux-system/fleet-push" } }));
   assert.equal(d.source.pushWith, "flux-system/fleet-push");
   assert.equal(detailView(workload()).source.pushWith, "");
+});
+
+// ---- UI-27: track all ----
+
+// A workload nobody tracks.
+const untracked = (over = {}) =>
+  workload({ tracked: false, containers: [{ name: "app", image: "ghcr.io/acme/api", tag: "1.0.0", selected: false, status: "untracked" }], ...over });
+
+// The verdict of Setup's push step on a row's repository (WEB-26).
+const verdict = (state, over = {}) => ({
+  ...workload().source,
+  gitRepository: "flux-system/fleet",
+  push: { state, ...(state === "ok" ? {} : { message: "said by the Git host" }), checkedAt: "2026-01-01T00:00:00Z" },
+  ...over,
+});
+
+test("UI-27 track all offers every row nobody tracks that the user may change", () => {
+  const list = rows([
+    untracked({ name: "a" }),
+    untracked({ name: "b", namespace: "prod", source: { ...workload().source, url: "https://github.com/acme/prod.git", branch: "release" } }),
+    workload({ name: "followed" }),
+    chart({ name: "ranged", usedBy: [], tracked: false, follows: "6.x" }),
+    chart({ name: "lone", usedBy: [], tracked: false }),
+    untracked({ name: "theirs", canWrite: false }),
+    untracked({ name: "helm", source: { writable: false, reason: "HelmManaged" } }),
+    untracked({ name: "busy", pending: { action: "lock", commit: "a" } }),
+    untracked({ name: "wrong", invalid: "policy: unknown kind" }),
+    untracked({ name: "frozen", locked: true, lockedBy: "jane" }),
+  ]);
+  const got = trackCandidates(list);
+  assert.deepEqual(got.items.map(({ w }) => workloadId(w).text), ["default:deployment/a", "default:chart/lone", "prod:deployment/b"]);
+  assert.equal(got.more, 0);
+  // A row that something follows is neither tracked nor counted as left out.
+  assert.deepEqual(got.left.map((l) => [l.w.name, l.label]), [
+    ["busy", "A change is on its way"],
+    ["frozen", "Locked"],
+    ["helm", "Rendered by a Helm release that is not a HelmRelease on this cluster"],
+    ["theirs", "Read-only for you"],
+    ["wrong", "Invalid annotations"],
+  ]);
+  assert.equal(trackOffer(workload({ name: "followed" })), null);
+  assert.equal(trackOffer(chart({ usedBy: [], tracked: false, follows: "6.x" })), null);
+
+  assert.deepEqual(trackLabel(list), { label: "Track all… (3)", enabled: true, count: 3 });
+  assert.deepEqual(trackLabel([workload()]), { label: "Track all…", enabled: false, count: 0 });
+  // The button follows what is selected, and only the selected count.
+  const selected = new Set(["prod/b", "default/followed"]);
+  assert.deepEqual(trackCandidates(list, selected).items.map(({ w }) => w.name), ["b"]);
+  assert.deepEqual(trackCandidates(list, selected).left, [], "a row that cannot be tracked cannot be selected");
+  assert.deepEqual(trackLabel(list, selected), { label: "Track selected… (1)", enabled: true, count: 1 });
+  assert.deepEqual(trackLabel(list, new Set(["default/followed"])), { label: "Track selected…", enabled: false, count: 0 });
+
+  // One request for all of them, a row that is not a Deployment by its kind.
+  assert.deepEqual(trackRequest(got.items), {
+    method: "POST",
+    path: "/api/v1/tracks",
+    body: {
+      workloads: [
+        { namespace: "default", name: "a" },
+        { kind: "OCIRepository", namespace: "default", name: "lone" },
+        { namespace: "prod", name: "b" },
+      ],
+    },
+  });
+  assert.deepEqual(dryRun(trackRequest(got.items)).path, "/api/v1/tracks?dryRun=true");
+});
+
+test("UI-27 a row that can be tracked gets a checkbox, as a row with an update has", () => {
+  assert.deepEqual(rowPicks(untracked()), ["default/podinfo"]);
+  assert.deepEqual(rowPicks(workload()), ["default/podinfo"], "UI-10: an update to release by hand");
+  assert.deepEqual(rowPicks(current()), []);
+  assert.deepEqual(rowPicks(untracked({ canWrite: false })), []);
+  assert.deepEqual(rowPicks(untracked({ locked: true })), []);
+  assert.deepEqual(rowPicks(untracked({ invalid: "policy: unknown kind" })), []);
+  assert.deepEqual(rowPicks(untracked({ source: { writable: false, reason: "Unmanaged" } })), []);
+  // A HelmRelease is selected by the one line that would be tracked.
+  const [rel] = rows([relChart(), rendered()]);
+  assert.deepEqual(rowPicks(rel), ["default/chart:podinfo-chart"]);
+  // With its chart tracked, the row is selected for the chart's update only.
+  const [led] = rows([relChart({ tracked: true, containers: chart().containers }), rendered()]);
+  assert.deepEqual(rowPicks(led), ["default/chart:podinfo-chart"]);
+  assert.equal(trackOffer(led), null);
+});
+
+test("UI-27 a HelmRelease is tracked one way: by its chart, otherwise by the image tag in its values", () => {
+  const [byChart] = rows([relChart(), rendered()]);
+  const offer = trackOffer(byChart);
+  assert.equal(workloadKey(offer.w), "default/chart:podinfo-chart");
+  assert.equal(offer.way, "by its chart");
+  assert.equal(offer.left, null);
+  // That is the way "Automate" recommends (UI-22).
+  assert.equal(releaseWays(byChart).find((w) => w.recommended).w, offer.w);
+
+  // No chart from an OCIRepository: the image tag in the values.
+  const [byImage] = rows([rendered({}, undefined)].map((w) => ({ ...w, chart: undefined })));
+  const image = trackOffer(byImage);
+  assert.equal(workloadKey(image.w), "default/podinfo-app");
+  assert.equal(image.way, "by the image tag in its values");
+  assert.equal(image.left, null);
+  assert.deepEqual(trackRequest(trackCandidates([byImage]).items).body, { workloads: [{ namespace: "default", name: "podinfo-app" }] });
+
+  // Neither a chart nor a tag in the values: nothing in Git to follow.
+  const bare = rendered({ containers: [{ ...rendered().containers[0], pin: undefined, chartDefault: true }] });
+  const [nothing] = rows([{ ...bare, chart: undefined }]);
+  assert.equal(trackOffer(nothing).left.label, "No version in Git to follow");
+  assert.deepEqual(rowPicks(nothing), []);
+
+  // Something follows the release already: its chart follows a range, or a
+  // line of it is tracked.
+  const [ranged] = rows([relChart({ follows: "6.x" }), rendered({}, { follows: "6.x" })]);
+  assert.equal(trackOffer(ranged), null);
+  const [half] = rows([relChart(), rendered({ tracked: true, containers: [tracked(rendered().containers[0])] })]);
+  assert.equal(trackOffer(half), null);
+  assert.deepEqual(trackCandidates([ranged, half]), { items: [], left: [], more: 0 });
+
+  // A chart the user may not change leaves the release out; the image is
+  // not tracked in its place.
+  const [denied] = rows([relChart({ canWrite: false }), rendered()]);
+  assert.equal(trackOffer(denied).left.label, "Read-only for you");
+  // A lock on any line is for a person to look at.
+  const [frozen] = rows([relChart(), rendered({ locked: true })]);
+  assert.equal(trackOffer(frozen).left.label, "Locked");
+
+  // A chart two releases install is tracked once.
+  const shared = rows([
+    relChart({ usedBy: ["default/a", "default/b"] }),
+    rendered({ name: "a", source: { ...workload().source, helmRelease: "default/a" } }),
+  ]);
+  assert.equal(shared.length, 2);
+  assert.deepEqual(trackCandidates(shared).items.map(({ w }) => workloadKey(w)), ["default/chart:podinfo-chart"]);
+});
+
+test("UI-27 the dialog says what tracking does, where it commits and what is left out", () => {
+  const list = rows([
+    untracked({ name: "a" }),
+    untracked({ name: "b", source: { ...workload().source, url: "https://github.com/acme/prod.git", branch: "release" } }),
+    untracked({ name: "theirs", canWrite: false }),
+    untracked({ name: "also-theirs", canWrite: false }),
+    untracked({ name: "frozen", locked: true, lockedBy: "jane", lockedMessage: "incident 42" }),
+    relChart({ source: verdict("denied") }),
+    rendered(),
+  ]);
+  const c = trackConfirmation(trackCandidates(list), me);
+  assert.equal(c.title, "Track 2 workloads?");
+  assert.match(c.lines[0], /github\.com\/acme\/fleet \(branch main\) and github\.com\/acme\/prod \(branch release\) as Jane Doe/);
+  assert.match(c.lines[1], /^One commit per repository adds the annotation that makes Flux scan/);
+  assert.match(c.lines[1], /Tracking only starts the scanning: nothing is automated, and nothing is released\.$/);
+  assert.equal(c.lines.length, 2);
+  assert.equal(c.confirm, "Commit and track 2");
+
+  // How many are left out, counted by reason, and each with its reason.
+  assert.equal(c.leftOut.count, 4);
+  assert.equal(c.leftOut.title, "4 workloads are left out");
+  assert.deepEqual(c.leftOut.reasons, [
+    { label: "Read-only for you", count: 2 },
+    { label: "Locked", count: 1 },
+    { label: "Cannot push: read-only key", count: 1 },
+  ]);
+  assert.deepEqual(c.leftOut.each.map((e) => e.id), [
+    "default:deployment/also-theirs",
+    "default:deployment/frozen",
+    "default:helmrelease/podinfo-release",
+    "default:deployment/theirs",
+  ]);
+  assert.match(c.leftOut.each[1].text, /^Locked by jane: incident 42\. Track it by itself/);
+  assert.match(c.leftOut.each[2].text, /GitRepository flux-system\/fleet has a read-only key/);
+
+  const one = trackConfirmation(trackCandidates([untracked()]), null);
+  assert.equal(one.title, "Track 1 workload?");
+  assert.match(one.lines[0], /^This commits to github\.com\/acme\/fleet \(branch main\)\.$/);
+  assert.match(one.lines[1], /^One commit adds the annotation that makes Flux scan for new versions\. Tracking only/);
+  assert.equal(one.confirm, "Commit and track");
+  assert.equal(one.leftOut, null);
+  assert.equal(leftOut([]), null);
+  assert.equal(leftOut([{ w: untracked(), label: "Locked", text: "Locked" }]).title, "1 workload is left out");
+});
+
+test("UI-27 one request takes 200 workloads, and the dialog says how many are left", () => {
+  const many = Array.from({ length: MAX_TRACK + 7 }, (_, i) => untracked({ name: "app-" + String(i).padStart(3, "0") }));
+  const got = trackCandidates(rows(many));
+  assert.equal(MAX_TRACK, 200);
+  assert.equal(got.items.length, 200);
+  assert.equal(got.more, 7);
+  assert.deepEqual(trackLabel(rows(many)), { label: "Track all… (200)", enabled: true, count: 200 });
+  assert.equal(trackRequest(got.items).body.workloads.length, 200);
+  const c = trackConfirmation(got, me);
+  assert.equal(c.title, "Track 200 workloads?");
+  assert.equal(c.lines[2], "One request takes 200 workloads. 7 more can be tracked after this one.");
+});
+
+// ---- UI-28: a repository that cannot be pushed to ----
+
+test("UI-28 a row whose repository cannot be pushed to offers nothing that would fail", () => {
+  const cases = [
+    ["no-credentials", /^Cannot push: GitRepository flux-system\/fleet has no credentials, so a commit would fail\. Setup says how to put that right\.$/],
+    ["no-access", /GitRepository flux-system\/fleet keeps its credentials in a secret flux-retro cannot read/],
+    ["denied", /GitRepository flux-system\/fleet has a read-only key/],
+  ];
+  for (const [state, text] of cases) {
+    const w = workload({ source: verdict(state) });
+    const ctl = controls(w);
+    for (const c of [ctl.automate, ctl.policy, ctl.track, ctl.untrack, ctl.lock, ctl.update.app]) {
+      assert.equal(c.enabled, false, state);
+      assert.match(c.reason, text, state);
+    }
+    assert.match(pushBlock(w).text, text);
+    assert.equal(pushBlock(w).label, "Cannot push: " + SOURCE_STATES[state]);
+    // The row's own controls, and the detail's.
+    assert.deepEqual([automateCell(w).enabled, updateCell(w, w.containers[0]).enabled], [false, false]);
+    assert.match(automateCell(w).title, text);
+    assert.match(updateCell(w, w.containers[0]).reason, text);
+    const unset = workload({ tracked: false, source: verdict(state), containers: untracked().containers });
+    assert.deepEqual([updateCell(unset, unset.containers[0]).kind, updateCell(unset, unset.containers[0]).enabled], ["choose", false]);
+    const d = detailView(w);
+    assert.match(d.block, text);
+    for (const a of Object.values(d.actions)) assert.equal(a.enabled, false, state);
+    assert.equal(d.containers[0].update.enabled, false);
+    // No checkbox: neither an update nor tracking can be asked for.
+    assert.equal(canPick(w), false);
+    assert.deepEqual(rowPicks(w), []);
+    assert.deepEqual(rowPicks(unset), []);
+  }
+
+  // The GitRepository named is the one that is pushed with (DSC-15).
+  const sibling = workload({ source: verdict("denied", { pushWith: "flux-system/fleet-push" }) });
+  assert.match(pushBlock(sibling).text, /GitRepository flux-system\/fleet-push has a read-only key/);
+
+  // A check that failed, a verdict of ok and no verdict disable nothing.
+  for (const source of [verdict("error"), verdict("ok"), workload().source]) {
+    const w = workload({ source });
+    assert.equal(pushBlock(w), null);
+    assert.equal(controls(w).update.app.enabled, true);
+    assert.equal(canPick(w), true);
+  }
+  // What the user may not do anyway is said as that, not as the key's fault.
+  assert.equal(pushBlock(workload({ canWrite: false, source: verdict("denied") })), null);
+  assert.equal(pushBlock(workload({ source: { writable: false, reason: "Unmanaged", push: { state: "denied" } } })), null);
+
+  // A HelmRelease: neither way of automating it can be chosen.
+  const [rel] = rows([relChart({ source: verdict("denied") }), rendered({ source: { ...verdict("denied"), helmRelease: "default/podinfo-release" } })]);
+  assert.deepEqual(releaseWays(rel).map((w) => w.enabled), [false, false]);
+  assert.match(releaseWays(rel)[0].reason, /has a read-only key/);
+  assert.equal(releaseAutomateCell(rel).enabled, false);
+  assert.match(releaseAutomateCell(rel).title, /has a read-only key/);
+});
+
+test("UI-28 update all and track all leave such rows out, and count them", () => {
+  const list = [
+    workload(),
+    workload({ name: "no-key", source: verdict("no-credentials") }),
+    workload({ name: "read-only", source: verdict("denied") }),
+    workload({ name: "unreachable", source: verdict("error") }),
+    workload({ name: "theirs", canWrite: false }),
+    workload({ name: "frozen", locked: true }),
+    workload({ name: "auto", automated: true }),
+    current({ name: "redis", source: verdict("denied") }),
+    untracked({ name: "new", source: verdict("denied") }),
+    untracked({ name: "newer" }),
+  ];
+  assert.deepEqual(releaseCandidates(list).map(({ w }) => w.name), ["podinfo", "unreachable"]);
+  const left = releaseLeftOut(list);
+  assert.deepEqual(left.map((l) => [l.w.name, l.label]), [
+    ["no-key", "Cannot push: no credentials"],
+    ["read-only", "Cannot push: read-only key"],
+    ["theirs", "Read-only for you"],
+    ["frozen", "Locked"],
+    ["auto", "Automated"],
+  ]);
+  assert.deepEqual(releaseLeftOut(list, new Set(["default/podinfo"])), [], "a selection leaves nothing out");
+
+  const c = releaseConfirmation(releaseCandidates(list), me, left);
+  assert.equal(c.title, "Release 2 updates?");
+  assert.equal(c.leftOut.title, "5 updates are left out");
+  assert.deepEqual(c.leftOut.reasons.map((r) => `${r.count} ${r.label}`), [
+    "1 Cannot push: no credentials",
+    "1 Cannot push: read-only key",
+    "1 Read-only for you",
+    "1 Locked",
+    "1 Automated",
+  ]);
+  assert.equal(c.leftOut.each[0].id, "default:deployment/no-key (app)");
+  assert.match(c.leftOut.each[0].text, /GitRepository flux-system\/fleet has no credentials/);
+  assert.equal(releaseConfirmation(releaseCandidates([workload()]), me).leftOut, null);
+
+  // An image that comes with its chart has no update of its own to leave out.
+  assert.deepEqual(releaseLeftOut([rendered({ tracked: true, containers: [tracked(rendered().containers[0])] }, { automated: true })]), []);
+
+  // Track all: the row is left out and counted, with the verdict as the reason.
+  const t = trackCandidates(rows(list));
+  assert.deepEqual(t.items.map(({ w }) => w.name), ["newer"]);
+  assert.deepEqual(t.left.map((l) => [l.w.name, l.label]), [["new", "Cannot push: read-only key"]]);
+  assert.match(trackConfirmation(t, me).leftOut.each[0].text, /Setup says how to put that right\.$/);
+});
+
+// ---- DSC-16, FLX-21 ----
+
+test("DSC-16 a release that has failed says so, and a pending change does not disable its controls", () => {
+  const source = { ...workload().source, helmRelease: "releases/podinfo" };
+  const failed = (over = {}) =>
+    workload({ inSync: false, source: { ...source, releaseFailed: "Helm upgrade failed for release default/podinfo: context deadline exceeded" }, ...over });
+  const w = failed({
+    pending: { action: "update", commit: "abc" },
+    reasons: [{ reason: "ReleaseFailed", message: "HelmRelease releases/podinfo failed: what the controller saw before" }],
+  });
+  assert.equal(releaseFailure(w), "HelmRelease releases/podinfo failed: Helm upgrade failed for release default/podinfo: context deadline exceeded");
+  // Said once, as the list saw it.
+  assert.deepEqual(notices(w), [{ level: "error", text: releaseFailure(w) }]);
+  assert.ok(workloadKinds(failed()).has("problems"));
+  // The change that is waited for may be the one that failed.
+  assert.equal(writeBlock(w), "");
+  const ctl = controls(w);
+  assert.ok(ctl.update.app.enabled && ctl.automate.enabled && ctl.lock.enabled);
+  assert.equal(updateCell(w, w.containers[0]).enabled, true);
+
+  // A release that is still being upgraded waits as before, and is no problem.
+  const busy = workload({ inSync: false, source, pending: { action: "update", commit: "abc" } });
+  assert.equal(releaseFailure(busy), "");
+  assert.deepEqual([syncWord(w), syncWord(busy), syncWord(workload({ source }))], ["the release failed", "not in sync yet", "in sync"]);
+  assert.match(writeBlock(busy), /waiting for Flux/);
+  assert.equal(updateCell(busy, busy.containers[0]).enabled, false);
+  assert.ok(!workloadKinds(busy).has("problems"));
+  assert.equal(releaseFailure(workload()), "");
+});
+
+test("FLX-21 a line that shares its place in the values names the line it is updated with, and is no problem", () => {
+  const source = { ...workload().source, helmRelease: "releases/podinfo" };
+  const message = "updated together with container app of Deployment default/podinfo: both run ghcr.io/stefanprodan/podinfo:6.5.0";
+  const holder = workload({ source });
+  const sharer = workload({
+    name: "podinfo-worker",
+    source,
+    reasons: [{ reason: "SharedLine", container: "app", message, info: true }],
+    containers: [{ ...workload().containers[0], sharedWith: "podinfo/app" }],
+  });
+  // The detail shows the reason; it is not an error, and the row keeps quiet about it.
+  assert.deepEqual(notices(sharer), [{ level: "info", text: `SharedLine (app): ${message}`, quiet: true }]);
+  assert.ok(!workloadKinds(sharer).has("problems"));
+  const [row] = rows([holder, sharer]);
+  assert.ok(!workloadKinds(row).has("problems"));
+  assert.deepEqual(
+    rowLines(row).map((l) => l.label),
+    ["image · podinfo/app", "image · podinfo-worker/app · updated with podinfo/app"],
+  );
+  assert.equal(detailView(sharer).containers[0].shared, "Updated together with podinfo/app, by its policy");
+  assert.equal(detailView(holder).containers[0].shared, "");
+  // What waits still shows on the row; what is refused is still a problem.
+  assert.equal(notices(workload({ reasons: [{ reason: "WaitingForSync", message: "not applied yet", waiting: true }] }))[0].quiet, undefined);
+  assert.ok(workloadKinds(workload({ reasons: [{ reason: "ForeignMarker", container: "app", message: "already marked" }] })).has("problems"));
+});
+
+test("UI-30 values in a shape that is not read are not said to come with the chart", () => {
+  const hint =
+    "The values of the HelmRelease name this image at spec.values.image.tag, in a shape flux-retro does not read, so it cannot change the tag there. " +
+    "To automate or update it here, write `repository: ghcr.io/stefanprodan/podinfo` and `tag: 6.5.0` into the values to hand it over.";
+  const unread = { name: "app", image: "ghcr.io/stefanprodan/podinfo", tag: "6.5.0", latest: "6.7.1", selected: false, status: "update-available", valuesHint: hint };
+  const w = rendered({ containers: [unread] });
+
+  // On the row: its own words, with the way out, and nothing to click.
+  const cell = updateCell(w, unread);
+  assert.deepEqual([cell.kind, cell.label, cell.title], ["text", "Values not read", hint]);
+  assert.ok(!workloadKinds(w).has("updates"), "an update that cannot be made here is not counted");
+  const ctl = controls(w);
+  assert.ok(!ctl.automate.enabled);
+  assert.equal(ctl.automate.reason, hint);
+  assert.equal(ctl.update.app.reason, hint);
+
+  // The image tag's way of the release says the same, and the chart's is chosen.
+  const rel = rows([relChart(), w])[0];
+  const [byChart, byImage] = releaseWays(rel);
+  assert.ok(byChart.enabled);
+  assert.ok(!byImage.enabled);
+  assert.equal(byImage.reason, hint);
+  assert.doesNotMatch(byImage.reason, /set no tag for this image/);
+
+  // In the detail.
+  const d = releaseDetail(rel, []);
+  const line = d.members.map((m) => m.view.containers[0]).find((c) => c.name === "app");
+  assert.equal(line.led, hint);
+
+  // The other side: values that say nothing about the image keep "With the chart".
+  const own = rendered({ containers: [{ ...unread, valuesHint: undefined, chartDefault: true }] });
+  assert.equal(updateCell(own, own.containers[0]).label, "With the chart");
+  assert.match(controls(own).automate.reason, /set no tag for this image/);
+
+  // A release whose chart already upgrades it says that first: it is why nothing is offered.
+  const led = rendered({ containers: [unread] }, { automated: true });
+  assert.equal(updateCell(led, unread).label, "With the chart");
+
+  // One image unread and one the chart's own: the one that can be mended is named.
+  const mixed = rendered({ containers: [{ ...unread, name: "side", valuesHint: undefined, chartDefault: true }, unread] });
+  assert.equal(controls(mixed).automate.reason, hint);
+});
+
+test("UI-27 UI-30 an image the values name in a shape that is not read is no tag to follow, and no update left out", () => {
+  const hint = "The values of the HelmRelease name this image at spec.values.image.tag, in a shape flux-retro does not read.";
+  const unread = { name: "app", image: "ghcr.io/stefanprodan/podinfo", tag: "6.5.0", latest: "6.7.1", selected: false, status: "update-available", valuesHint: hint };
+  const w = rendered({ tracked: false, containers: [unread] });
+
+  // A release with no chart and no tag that can be followed is left out of
+  // "Track all", with the hint as the reason.
+  const rel = rows([w])[0];
+  const offer = trackOffer(rel);
+  assert.ok(offer.left, "offered although nothing in Git can be followed");
+  assert.equal(offer.left.text, hint);
+  assert.deepEqual(trackCandidates([rel]).items, []);
+
+  // An update that is not offered at all is not among those "Update all" leaves out.
+  assert.deepEqual(releaseLeftOut([w]), []);
 });

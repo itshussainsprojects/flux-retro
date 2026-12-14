@@ -179,6 +179,22 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   when it is part of one `image: name:tag` string (LOC-13). With neither,
   `chartDefault` is set: the values set no tag for the image, so the tag
   is the chart's own and moves with the chart.
+- **WEB-27** *Values in a shape that is not read.* `chartDefault` says
+  that the values say nothing about the image. It is not set where they
+  name the image in a shape flux-retro does not read. That is the case when
+  no site is found for the image (LOC-13) and yet the values hold a string
+  that is the image's name, with or without a tag, or a `tag` that is the
+  running tag in a mapping with no `repository`. A name of one word with
+  no tag or digest, such as `nginx`, is not evidence: it is also the class
+  of an ingress. The container then
+  carries `valuesHint`: where in the values that is, that flux-retro does
+  not read it and so cannot change the tag there, and the way out, which
+  is to write `repository` and `tag` for the image into the inline values.
+  A change that needs the site is refused as before with
+  `ValuesImageNotFound`, in the same words and not with the chart's
+  defaults as the cause. The running tag under any other key, the tag of
+  another image and a longer string that contains the reference are not
+  evidence: `chartDefault` stays.
 - **WEB-20** A HelmRelease is upgraded one way: through its chart, or
   through an image tag in its values, not both from here. Turning
   automation on for a Deployment a HelmRelease renders is refused with
@@ -259,7 +275,8 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   repository could not be reached. A workload's
   `source` carries `pushWith` too. A commit refused by a branch rule
   (GIT-19) is answered `409 PushRefused` with that message, and remembered
-  for its repository and branch until a commit to it goes through: its
+  for its repository and branch until a commit to it goes through (GIT-21),
+  as is a commit of the controller that was refused (CTL-19): its
   entry is then `refused`, says when and in the host's words why, and
   offers one way out, removing the rule, with where to find it on GitHub
   and GitLab. A `refused` entry does not keep the step from being `done`,
@@ -296,6 +313,49 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   view the workload, and is held in memory only. It follows one commit of
   Flux's automation: a later one that the first makes possible is in the
   history (WEB-14).
+- **WEB-25** *Track many.* `POST /api/v1/tracks` with
+  `{"workloads": [{"kind", "namespace", "name"}]}` starts tracking every
+  workload it names, as `{"automated": false}` does for one (WEB-4): one
+  commit per repository and branch, authored by the user, whose body names
+  each workload. `kind` is as in WEB-17. Tracking only starts the scanning:
+  the commit sets no marker and no tag, so nothing is automated and nothing
+  is released, and the plan's `rollout` (WEB-16) is empty. No request
+  automates many. Between 1 and 200 workloads are taken. Each is validated
+  as in WEB-7 first, and the whole request is refused, with nothing
+  committed, if one of them is refused there, is listed twice, is tracked
+  already (`409` and `AlreadyTracked`: writing `"false"` over its
+  annotation would end an automation), is locked (`409` and `Locked`) or
+  has invalid annotations (`409` and `InvalidAnnotations`). A lock and a
+  mistake made by hand are for a person to look at, one workload at a time.
+  A workload whose manifest the Git layers cannot edit (GIT-12) does not
+  stop the others: it is left out of the commit, and the plan's `notes`
+  name it with the reason. A dry run (WEB-12) and the request itself leave
+  out the same. Only when no workload is left is the request refused, with
+  `422` and every reason. It answers `202` with the commits, and every
+  workload tracked has its pending change (WEB-9) and its trail (WEB-24).
+- **WEB-26** *Whether a workload's repository can be pushed to.* A
+  workload's `source` carries `push`: the verdict of WEB-23 on the
+  credentials its commits are pushed with (DSC-15), as `state` (`ok`,
+  `no-credentials`, `no-access`, `denied` or `error`), the `message` of a
+  verdict that is not `ok`, and `checkedAt`, the time of the check. A
+  verdict is about a repository, a branch and the secret that is pushed
+  with, so two GitRepositories of one repository with different keys have
+  a verdict each, and each is an entry of Setup's push step. Listing
+  workloads asks the Git host nothing and reads no secret: it carries the
+  verdict of the last check. The checks are Setup's (WEB-15) and those of
+  writes. They ask the Git host at most once in five minutes while the
+  answer is `ok`, and once in twenty seconds while it is not, so that a
+  fix shows soon. The page asks for Setup with every refresh, so the
+  verdict a row shows is at most that old, and one refresh more. Only
+  credentials that were never checked are checked by the list itself,
+  once. A write to a workload whose
+  verdict is `no-credentials`, `no-access` or `denied` is refused before
+  any Git work, a dry run included, with `409` and `CannotPush`. The
+  message names the GitRepository that is pushed with, says which of the
+  three it is, and points to Setup. A write is judged by a check made as
+  Setup makes it, not by what a list carried. `error`, a repository that
+  could not be reached, refuses nothing: the write is tried. `refused`
+  (GIT-19) is no verdict on credentials and is not carried.
 
 ## UI
 
@@ -330,8 +390,9 @@ three views: Deploy, History and Setup.
   (WEB-12): the files and lines that will change. The commit button appears
   only for a plan that changes something.
 - **UI-10** A row can be selected when it has an update that can be released
-  by hand; no other row has a checkbox, and when no row can be selected the
-  selection column is absent. "Update all" offers every container with an
+  by hand, or when it can be tracked (UI-27); no other row has a checkbox,
+  and when no row can be selected the selection column is absent. "Update
+  all" offers every container with an
   available update that the user may change, among the workloads the search
   and filter show — or only the selected ones — and releases them together
   with WEB-13.
@@ -427,6 +488,14 @@ three views: Deploy, History and Setup.
   that it will come from the chart, and that the version is the chart's to
   decide and is not known here. A tag written as part of one `image:`
   string is not offered: the way says it has to be taken out by hand.
+- **UI-30** An image that the values of its HelmRelease name in a shape
+  flux-retro does not read (WEB-27) is not said to come with the chart.
+  Its row says "Values not read" where it would say "With the chart", with
+  `valuesHint` as the reason. The same sentence is the reason that
+  "Automate" by image tag and "Update" are not offered, in the row's
+  choice and in the detail, and such an image is not counted as an update.
+  Where the release's chart is automated or follows a range, that is said
+  instead, as for any other image of the release (UI-23).
 - **UI-25** Setup shows each entry of the push step (WEB-23) with its
   state in words ("can push", "no credentials", "secret not readable",
   "read-only key", "last commit refused", "check failed") and one sentence saying whose
@@ -444,6 +513,40 @@ three views: Deploy, History and Setup.
   was not seen to finish says so, and which step it was waiting for. A
   length of time is written to the tenth of a second below ten seconds
   and in whole seconds above, and is measured against the server's clock.
+- **UI-27** "Track all…" stands beside "Update all…", and reads "Track
+  selected…" while rows are selected. A row that can be tracked can be
+  selected, like a row with an update (UI-10). It offers every row nobody
+  tracks that the user may change, among the rows the search and filter
+  show, or only the selected ones, and tracks them together with WEB-25. A
+  HelmRelease is one row and is tracked one way, the way its "Automate"
+  recommends (UI-22): by its chart where it takes one from an
+  OCIRepository, otherwise by the image tag in its values. A row that
+  follows a range (UI-19), and a HelmRelease whose chart follows a range
+  or of which a line is tracked already, are not offered: something
+  follows them. The dialog names every workload, says that tracking only
+  starts the scanning and that nothing is automated or released, and shows
+  the plan (UI-9), one commit for each repository and branch, before
+  anything is committed. Rows nobody tracks that cannot be tracked from
+  here are left out: no writable source, read-only for the user, a
+  repository that cannot be pushed to (UI-28), a change on its way,
+  invalid annotations, a lock, and a HelmRelease with neither a chart nor
+  a tag in Git to follow. The dialog says how many are left out, counted
+  by reason, and names each with its reason. What the Git layers
+  leave out is in the plan's notes (WEB-25). One request takes 200
+  workloads; where more can be tracked the dialog says how many are left
+  for the next. There is no "Automate all": automating is decided one
+  workload at a time.
+- **UI-28** A row whose repository cannot be pushed to (WEB-26: no
+  credentials, a secret that cannot be read, a read-only key) offers
+  nothing that would fail at the commit. "Automate", "Update", "Set tag…"
+  and every control of its detail are disabled, and the reason is the
+  verdict: which GitRepository is pushed with, what is wrong with its
+  credentials, and that Setup says how to put it right. The row says so
+  once under its name, with a link to Setup, and so does its detail. It
+  has no checkbox. "Update all" and "Track all" leave such rows out, and
+  their dialogs count them among what is left out (UI-27); "Update all"
+  says the same of an update it leaves out for any other reason. A
+  verdict of `error`, and a row without a verdict, disable nothing.
 - **UI-13** When there is no sign-in the page says so next to the user's name
   on every view, `LAN mode` (AUTH-10) or `auth disabled` (AUTH-9), with what
   that means, and offers no sign-out.
