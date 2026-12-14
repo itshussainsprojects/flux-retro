@@ -168,12 +168,14 @@ image to `ghcr.io/kingdonb/flux-retro` for `linux/amd64` and `linux/arm64`:
 
 | Built from | Image tag | Chart version | Example |
 | --- | --- | --- | --- |
-| a Git tag `vX.Y.Z` | `X.Y.Z` | `X.Y.Z` | `0.0.1` |
+| a Git tag `vX.Y.Z` | `X.Y.Z` | `X.Y.Z` | `0.3.0` |
 | every commit on `main` (the canary) | `main-<sha8>-<unix time>` | none | `main-1a2b3c4d-1797132276` |
 
 A chart installs the image of the same version. To run a canary,
 set `image.tag` to one of the `main-…` tags. Tags are never moved; there is no
-`latest`. [docs/releasing.md](docs/releasing.md) says how a release is made.
+`latest`. [docs/releasing.md](docs/releasing.md) says how a release is made,
+and [Releases](https://github.com/kingdonb/flux-retro/releases) what is in
+each one from 0.2.0 on.
 
 The canary tags follow Flux's
 [sortable image tags](https://fluxcd.io/flux/guides/sortable-image-tags/)
@@ -189,7 +191,7 @@ metadata:
     image-automation.fluxcd.io/extract: '$ts'
 ```
 
-For releases, `semver:*` or a range such as `semver:^0.0.1` is enough.
+For releases, `semver:*` or a range such as `semver:^0.3.0` is enough.
 
 To look at it without setting up OIDC, `--set insecureNoAuth=true` disables
 login. The listener is then bound to loopback inside the pod, so the only way

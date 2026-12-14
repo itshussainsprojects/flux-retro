@@ -75,5 +75,5 @@ Git credentials cannot be read from any Secret: write-back will fail.
 {{- end }}
 The Flux deploy key or token of each GitRepository needs write access.
 
-To automate a Deployment, annotate it in Git:
+To automate a Deployment, StatefulSet, DaemonSet or CronJob, annotate it in Git:
   {{ .Values.annotationPrefix }}/automated: "true"

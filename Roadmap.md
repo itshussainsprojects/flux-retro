@@ -10,8 +10,8 @@ cluster; each section says what that check is.
 | [0.0.2](#002) | Reachable on a home network: Gateway API, LAN mode | Released |
 | [0.1.0](#010) | Automate HelmReleases | Released; [how it was checked](#before-it-is-released) |
 | [0.1.1](#011) | Track all, and the rough edges 0.1.0 leaves | Released |
-| [0.2.0](#020) | Sign-in with Pocket ID, over TLS; what this project is | In candidates |
-| [0.3.0](#030) | StatefulSets, DaemonSets and CronJobs | In candidates |
+| [0.2.0](#020) | Sign-in with Pocket ID, over TLS; what this project is | Released; [notes](https://github.com/kingdonb/flux-retro/releases/tag/v0.2.0) |
+| [0.3.0](#030) | StatefulSets, DaemonSets and CronJobs | Released; [notes](https://github.com/kingdonb/flux-retro/releases/tag/v0.3.0) |
 | [0.4.0](#040) | From `flux bootstrap` to the Flux Operator; push to a review branch | Planned |
 
 The cluster these are checked on is a single-node k3s with Flux, Traefik as the
@@ -42,6 +42,8 @@ From 0.1.0 on.
   would search for.
 - **Patch releases** (0.1.1) are small, come from what the last check
   showed, and do not wait for a theme.
+- **A release has notes**, written by hand, as a GitHub Release on its
+  tag. From 0.2.0 on; a candidate has none.
 
 ## 0.0.1
 
@@ -245,7 +247,8 @@ spec:
 
 ### C. Flux itself: the Flux Operator's release and the FluxInstance
 
-Wanted before 0.2.0, and tried before 0.1.0 if there is time. What was found,
+Wanted before 0.2.0, and made in 0.1.0, except writing the suggested
+manifests to Git. What was found,
 on the test cluster and with the operator's own tools:
 
 - **The Flux Operator's release is part B, exactly.** It is a HelmRelease
@@ -752,7 +755,7 @@ OIDC sign-in flux-retro already has, against a Pocket ID issuer.
   refuses HTTPS, so the two cannot overlap: the route moves to HTTPS and the
   install moves from `lanMode` to `oidc` in one step.
 - **Pocket ID differences** to check against a real issuer and fix where they
-  bite. flux-retro has only been run against a pretend issuer in tests. Known
+  bite. Until 0.2.0 flux-retro had been run only against a pretend issuer in tests. Known
   so far: the claims that carry the user name and groups are not the ones the
   defaults assume, and Pocket ID refuses a plain-HTTP callback unless it is
   told to allow one. The install guide gains a Pocket ID section with the
@@ -830,6 +833,15 @@ that signing out ends both sessions rest on `make e2e-oidc`, which signs
 two people in through Pocket ID 3.0.0; signing out was not tried on the
 cluster.
 
+**What the candidates showed.** On the cluster, in LAN mode, an open page
+refused every change once flux-retro's own chart was automated and the
+release moved under it: the CSRF token lives in the process. In
+`0.2.0-rc.2` a change refused for its token takes the current one and is
+sent once more (UI-32). The check on the cluster above was made before
+`0.2.0-rc.3`, and what it found is in that candidate; `make e2e-oidc` also
+checks the sign-in log line through a real Pocket ID. 0.2.0 is that
+candidate with only its version changed, and one sentence of this file.
+
 ## 0.3.0
 
 **StatefulSets, DaemonSets and CronJobs.** Up to 0.2.0 flux-retro handled
@@ -887,7 +899,13 @@ cites all 233 requirements, with 0.2.0's last candidate merged in.
 each kind and sees each updated; on the cluster, the kinds that are there
 are listed, each traced to where it is declared or said not to be.
 
-After 0.3.0, in this order, each a release of its own: images and charts
+**What 0.3.0-rc.3 showed.** It holds the reason mended and the locks tested
+above, and 0.2.0's last candidate. The test cluster installed it from its
+own automation of the chart, and then 0.3.0 the same way, with no restarts
+and no errors. 0.3.0 is that candidate with only its version changed, and
+0.2.0 merged in.
+
+Next, in this order, each a release of its own: images and charts
 that need credentials, with one kind of workload identity and not all of
 them; and writing new files to Git, which [0.4.0](#040) needs first.
 
