@@ -887,7 +887,9 @@ A row can be changed when all of this is true:
   strategic-merge patch file of an overlay; `spec.ref.tag` of the
   `OCIRepository`; or `spec.distribution.version` of the `FluxInstance`.
 
-Everything else is still listed, read-only, with the reason.
+A row of one of these kinds that fails another of these conditions is still
+listed, read-only, with the reason. Jobs, bare Pods and kinds of other API
+groups (Argo Rollouts, Knative) are not rows at all.
 
 A `HelmRelease` is one row, holding its chart and the images it renders, and
 it is upgraded one way. **Automate** on the row asks which:
