@@ -70,6 +70,19 @@ with annotations.
   are applied from: the automation's `P/applied-from` annotation where it
   has one (FLX-10), its `spec.sourceRef` otherwise. An
   `ImageUpdateAutomation` flux-retro does not manage is left alone.
+- **CTL-18** *The automation is woken.* When the controller records a
+  marker as present (CTL-6) for a workload whose `ImageUpdateAutomation`
+  existed before that reconcile, it asks image-automation-controller for a
+  run of that automation by setting `reconcile.fluxcd.io/requestedAt` on
+  it. The policy of a workload that was already tracked does not change
+  when it is automated, so nothing else runs the automation before its
+  interval. It asks once for each marker that becomes present, since the
+  record is written once, and once for the automation however many markers
+  are new in a reconcile. An automation that is created in the same
+  reconcile is not asked: it runs when it is created. The controller asks,
+  not the web layer, so that it happens with no page open and when the
+  annotation was pushed to Git by hand. Failing to ask costs only the wait
+  and does not fail the reconcile.
 
 ## Charts and FluxInstances
 

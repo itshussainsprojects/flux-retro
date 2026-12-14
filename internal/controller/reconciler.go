@@ -110,6 +110,8 @@ type workload struct {
 	source    *flux.Source // set once discovered
 	report    status.Workload
 	committed string
+	// newlyMarked: a marker was recorded as present in this reconcile (CTL-18).
+	newlyMarked bool
 }
 
 // pass is the state of one reconcile.
@@ -599,6 +601,7 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		if err := r.Client.Patch(ctx, pol, patch); err != nil {
 			return err
 		}
+		w.newlyMarked = w.newlyMarked || ch.Present
 	}
 	return nil
 }
@@ -723,6 +726,7 @@ func (r *Reconciler) applyAutomations(ctx context.Context, p *pass, workloads []
 			}
 			p.autos[name] = upd
 		}
+		r.wake(ctx, p, workloads, name)
 	}
 	return nil
 }
