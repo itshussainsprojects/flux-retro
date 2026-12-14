@@ -53,6 +53,19 @@ func (t Target) workload() locate.Workload {
 	}
 }
 
+// Label names the target among the workloads of one change, in a Problem.
+// A Deployment is "<namespace>/<name>", as are a chart and a FluxInstance; a
+// StatefulSet, DaemonSet or CronJob has its kind in the middle
+// ("default/StatefulSet/web"), so that it is told from a Deployment of the
+// same name in the same commit (GIT-14).
+func (t Target) Label() string {
+	switch t.Kind {
+	case locate.KindStatefulSet, locate.KindDaemonSet, locate.KindCronJob:
+		return t.Namespace + "/" + t.Kind + "/" + t.Name
+	}
+	return t.Namespace + "/" + t.Name
+}
+
 // MarkerChange asks for a container's setter marker to be present or absent.
 type MarkerChange struct {
 	Container string
@@ -85,7 +98,7 @@ type Edit struct {
 
 // Problem is a reason an Edit could not be carried out.
 type Problem struct {
-	Workload  string `json:"workload,omitempty"`  // namespace/name, set when several workloads are edited together
+	Workload  string `json:"workload,omitempty"`  // Target.Label, set when several workloads are edited together
 	Container string `json:"container,omitempty"` // "" when it concerns the whole workload
 	Reason    string `json:"reason"`
 	Message   string `json:"message"`
@@ -158,7 +171,7 @@ func (w *Writer) planAll(tree *Tree, steps []Step) []Problem {
 		}
 		for _, p := range w.plan(tree, st.Target, st.Edit) {
 			if len(steps) > 1 {
-				p.Workload = st.Target.Namespace + "/" + st.Target.Name
+				p.Workload = st.Target.Label()
 			}
 			problems = append(problems, p)
 		}

@@ -32,7 +32,8 @@ type PodKind struct {
 }
 
 // podKinds is the table every "has containers" question is answered from.
-// Its order is the order workloads of one name are taken in.
+// Its order is the order workloads of one name are taken in (DSC-19,
+// CTL-21).
 var podKinds = []PodKind{
 	{
 		Kind: KindDeployment, GVK: appsv1.SchemeGroupVersion.WithKind(KindDeployment),

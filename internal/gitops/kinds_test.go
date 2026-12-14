@@ -101,3 +101,53 @@ func TestCronJobManifest(t *testing.T) {
 		}
 	})
 }
+
+// Spec: GIT-14 LOC-4 — in a change of several workloads, a problem names the
+// one it is about, also where two of them share a name.
+func TestProblemsNameTheKind(t *testing.T) {
+	ctx := context.Background()
+	// Git declares the Deployment and not the CronJob's container "job".
+	r := newRemote(t, map[string]string{"apps/nightly.yaml": cronManifest, "apps/deployment.yaml": cronNamesake})
+	w := newWriter(t)
+	deployment := Target{Repo: ref(r), Source: locate.Source{Path: "./apps"}, Namespace: "default", Name: "nightly"}
+	cron := deployment
+	cron.Kind = locate.KindCronJob
+	if deployment.Label() != "default/nightly" || cron.Label() != "default/CronJob/nightly" {
+		t.Fatalf("labels: %q, %q", deployment.Label(), cron.Label())
+	}
+	for kind, want := range map[string]string{
+		locate.KindDeployment: "default/nightly", locate.KindStatefulSet: "default/StatefulSet/nightly",
+		locate.KindDaemonSet: "default/DaemonSet/nightly", locate.KindOCIRepository: "default/nightly", locate.KindFluxInstance: "default/nightly",
+	} {
+		named := deployment
+		named.Kind = kind
+		if named.Label() != want {
+			t.Errorf("%s: label %q, want %q", kind, named.Label(), want)
+		}
+	}
+
+	ch := annotations.Config{}.Render(false, nil)
+	steps := []Step{
+		{Target: deployment, Edit: Edit{Annotations: &ch}},
+		{Target: cron, Edit: Edit{Annotations: &ch, Markers: []MarkerChange{{Container: "job", Policy: "nightly-job.cronjob", Present: true}}}},
+	}
+	out, err := w.CheckAll(ctx, steps, "")
+	if err != nil || len(out.Problems) != 1 {
+		t.Fatalf("out = %+v, err = %v", out, err)
+	}
+	if p := out.Problems[0]; p.Workload != "default/CronJob/nightly" || p.Reason != locate.ReasonContainerNotFound {
+		t.Fatalf("problem = %+v", p)
+	}
+	// Without the one that cannot be edited, the other is: both in one commit
+	// when both can.
+	steps[1].Edit.Markers = nil
+	res, err := w.ApplyAll(ctx, steps, Commit{Subject: "track 2 workloads"})
+	if err != nil || !res.Changed || len(res.Problems) != 0 {
+		t.Fatalf("res = %+v, err = %v", res, err)
+	}
+	for _, file := range []string{"apps/nightly.yaml", "apps/deployment.yaml"} {
+		if !strings.Contains(r.File(file), `image-automation.fluxcd.io/automated: "false"`) {
+			t.Errorf("%s was not annotated:\n%s", file, r.File(file))
+		}
+	}
+}

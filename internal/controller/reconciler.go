@@ -1,5 +1,6 @@
 // Package controller reconciles namespaces: it derives Flux image objects
-// from the annotations of workloads (Deployments, charts, FluxInstances) and
+// from the annotations of workloads (Deployments, StatefulSets, DaemonSets,
+// CronJobs, charts, FluxInstances) and
 // converges setter markers in Git (docs/spec/04-controller.md).
 package controller
 
@@ -16,7 +17,6 @@ import (
 	autov1 "github.com/fluxcd/image-automation-controller/api/v1"
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
-	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -94,7 +94,7 @@ type Reconciler struct {
 	// Helm says the cluster serves HelmReleases, so they can be watched.
 	Helm bool
 	// Charts and Instances say the cluster serves OCIRepositories and the
-	// Flux Operator's FluxInstances: the workloads that are not Deployments
+	// Flux Operator's FluxInstances: the workloads that have no pod template
 	// (CTL-16).
 	Charts, Instances bool
 
@@ -164,21 +164,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 	r.followPushes(ctx, p)
 
-	var deps appsv1.DeploymentList
-	if err := r.Client.List(ctx, &deps, client.InNamespace(ns)); err != nil {
+	// CTL-21: every pod kind, by name and then by kind, so that the first
+	// workload, which decides shared credentials (FLX-4), is the same one at
+	// every reconcile.
+	pods, err := flux.ListPods(ctx, r.Client, ns, nil)
+	if err != nil {
 		return reconcile.Result{}, err
 	}
-	sort.Slice(deps.Items, func(i, j int) bool { return deps.Items[i].Name < deps.Items[j].Name })
-
 	var found []*flux.Workload
-	for i := range deps.Items {
-		d := &deps.Items[i]
+	for _, wl := range pods {
 		// What a FluxInstance's operator installs is not a workload of its
 		// own: its version is the FluxInstance's (DSC-12).
-		if d.DeletionTimestamp != nil || (r.Instances && flux.PartOfInstance(d.Labels).Name != "") {
+		if r.Instances && flux.PartOfInstance(wl.Object.GetLabels()).Name != "" {
 			continue
 		}
-		found = append(found, flux.ForDeployment(d))
+		found = append(found, wl)
 	}
 	others, _, err := flux.Others(ctx, r.Client, flux.APIs{Helm: r.Helm, Charts: r.Charts, Instances: r.Instances}, ns)
 	if err != nil {
@@ -258,7 +258,7 @@ func (r *Reconciler) load(ctx context.Context, p *pass) error {
 }
 
 // desire works out which lines of one workload call for a policy. What is
-// wanted is read from the workload's annotations, or for a Deployment a
+// wanted is read from the workload's annotations, or for a pod workload a
 // chart renders, from those of its HelmRelease. The returned error is for
 // cluster API failures only.
 func (r *Reconciler) desire(ctx context.Context, p *pass, wl *flux.Workload) (*workload, error) {
@@ -521,7 +521,7 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		case src.AppliedSHA != src.SHA:
 		case src.HelmRelease.Name != "":
 			waitingOn = fmt.Sprintf("HelmRelease %s has not yet finished upgrading to %s", src.HelmRelease, orUnknown(src.Revision))
-		case w.Kind != flux.KindDeployment:
+		case !flux.IsPodKind(w.Kind):
 			// DSC-13: applied, but its controller has not finished with it.
 			waitingOn = fmt.Sprintf("%s is not ready yet at %s", w, orUnknown(src.Revision))
 		}

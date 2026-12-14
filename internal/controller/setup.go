@@ -8,7 +8,6 @@ import (
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
-	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -22,23 +21,30 @@ import (
 	"github.com/kingdonb/flux-retro/internal/flux"
 )
 
+// meaningful lets through a change of an object's spec, annotations or
+// labels. Status-only updates (replica counts, the pods a DaemonSet has
+// scheduled, a CronJob's last run, scan results) change nothing the
+// controller derives its output from.
+var meaningful = predicate.Or(
+	predicate.GenerationChangedPredicate{},
+	predicate.AnnotationChangedPredicate{},
+	predicate.LabelChangedPredicate{},
+)
+
 // SetupWithManager registers the triggers of CTL-1.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	sameNamespace := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
 		return r.requestsFor(o.GetNamespace())
 	})
 	managed := predicate.NewPredicateFuncs(func(o client.Object) bool { return flux.IsManaged(o.GetLabels()) })
-	// Status-only updates (replica counts, scan results) change nothing the
-	// controller derives its output from.
-	meaningful := predicate.Or(
-		predicate.GenerationChangedPredicate{},
-		predicate.AnnotationChangedPredicate{},
-		predicate.LabelChangedPredicate{},
-	)
-	b := ctrl.NewControllerManagedBy(mgr).
-		Named("flux-retro").
-		Watches(&appsv1.Deployment{}, sameNamespace, builder.WithPredicates(meaningful)).
-		Watches(&imagev1.ImagePolicy{}, sameNamespace, builder.WithPredicates(managed, meaningful)).
+	b := ctrl.NewControllerManagedBy(mgr).Named("flux-retro")
+	// CTL-1, CTL-21: a pod workload of any kind, when what flux-retro reads
+	// of it changes.
+	for _, kind := range flux.PodKinds {
+		k, _ := flux.PodKindOf(kind)
+		b = b.Watches(k.New(), sameNamespace, builder.WithPredicates(meaningful))
+	}
+	b = b.Watches(&imagev1.ImagePolicy{}, sameNamespace, builder.WithPredicates(managed, meaningful)).
 		Watches(&imagev1.ImageRepository{}, sameNamespace, builder.WithPredicates(managed, meaningful)).
 		// For an automation one status change does matter: a push (CTL-15).
 		Watches(&autov1.ImageUpdateAutomation{}, sameNamespace,
@@ -87,20 +93,20 @@ func (r *Reconciler) requestsFor(namespaces ...string) []reconcile.Request {
 	return reqs
 }
 
-// forKustomization maps a Kustomization to the namespaces of the Deployments
+// forKustomization maps a Kustomization to the namespaces of the workloads
 // it applies, itself or by way of a HelmRelease.
 func (r *Reconciler) forKustomization(ctx context.Context, o client.Object) []reconcile.Request {
 	applied := client.MatchingLabels{
 		flux.KustomizeNameLabel:      o.GetName(),
 		flux.KustomizeNamespaceLabel: o.GetNamespace(),
 	}
-	var deps appsv1.DeploymentList
-	if err := r.Client.List(ctx, &deps, applied); err != nil {
+	pods, err := flux.ListPods(ctx, r.Client, "", applied)
+	if err != nil {
 		return nil
 	}
-	namespaces := make([]string, 0, len(deps.Items))
-	for i := range deps.Items {
-		namespaces = append(namespaces, deps.Items[i].Namespace)
+	namespaces := make([]string, 0, len(pods))
+	for _, wl := range pods {
+		namespaces = append(namespaces, wl.Namespace())
 	}
 	if r.Helm {
 		var releases helmv2.HelmReleaseList
@@ -130,8 +136,8 @@ func (r *Reconciler) forKustomization(ctx context.Context, o client.Object) []re
 	return r.requestsFor(namespaces...)
 }
 
-// forHelmRelease maps a HelmRelease to the namespaces of the Deployments its
-// chart renders, and to that of the OCIRepository it takes its chart from:
+// forHelmRelease maps a HelmRelease to the namespaces of the pod workloads
+// its chart renders, and to that of the OCIRepository it takes its chart from:
 // being used by a HelmRelease is what makes that a chart (DSC-10).
 func (r *Reconciler) forHelmRelease(ctx context.Context, o client.Object) []reconcile.Request {
 	namespaces := r.renderedBy(ctx, o)
@@ -146,16 +152,16 @@ func (r *Reconciler) forHelmRelease(ctx context.Context, o client.Object) []reco
 }
 
 func (r *Reconciler) renderedBy(ctx context.Context, release client.Object) []string {
-	var deps appsv1.DeploymentList
-	if err := r.Client.List(ctx, &deps, client.MatchingLabels{
+	pods, err := flux.ListPods(ctx, r.Client, "", client.MatchingLabels{
 		flux.HelmNameLabel:      release.GetName(),
 		flux.HelmNamespaceLabel: release.GetNamespace(),
-	}); err != nil {
+	})
+	if err != nil {
 		return nil
 	}
-	namespaces := make([]string, 0, len(deps.Items))
-	for i := range deps.Items {
-		namespaces = append(namespaces, deps.Items[i].Namespace)
+	namespaces := make([]string, 0, len(pods))
+	for _, wl := range pods {
+		namespaces = append(namespaces, wl.Namespace())
 	}
 	return namespaces
 }

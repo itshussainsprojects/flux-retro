@@ -209,13 +209,16 @@ Built from the three layers; each is one commit.
   numbers.
 - **GIT-14** *Release many.* Tag changes for several workloads declared in the
   same repository and branch land in a single commit whose body names every
-  workload — or, if any of them is refused, not at all.
+  workload — or, if any of them is refused, not at all. A refusal names the
+  workload it is about as `<namespace>/<name>`, and a StatefulSet, DaemonSet
+  or CronJob as `<namespace>/<Kind>/<name>`, apart from a Deployment of the
+  same name in the same change.
 - **GIT-15** *Set lock* (UI): write the annotations of ANN-17 into the matched
   manifest document. Locking removes the workload's markers in the same
   commit; unlocking an automated workload sets them again, under the guard of
   CTL-4.
 - **GIT-18** *Hand an image to its chart* (UI): for a container of a
-  Deployment that a HelmRelease renders, remove the `tag` entry of its
+  pod workload that a HelmRelease renders, remove the `tag` entry of its
   tag-only site in the values (LOC-13), marker and all, in the same commit
   as the rest of the operation. The `repository` beside it stays. Where the
   values name the image without a tag (`ValuesTagUnset`) or do not name it
