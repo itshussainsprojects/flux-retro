@@ -464,6 +464,14 @@ for pair in alice:team-a:alice@example.com bob:team-b:; do
     and .name == ($who + " Example") and .authMode == "oidc" and (.authDisabled | not) and (.csrfToken | length > 20)' >/dev/null \
     || fail "$who is not who Pocket ID says"
 done
+kubectl -n flux-retro logs deploy/flux-retro | grep '^{' | jq -c 'select(.msg == "signed in") | del(.ts)' | tee "$TMP/signins"
+for pair in alice:team-a bob:team-b; do
+  IFS=: read -r who group <<<"$pair"
+  jq -e -s --arg who "$who" --arg group "$group" \
+    'map(select(.username == $who)) | length == 1 and (.[0] | .groups == [$group] and (keys - ["level", "logger", "msg", "username", "groups", "caller"] | length == 0))' \
+    "$TMP/signins" >/dev/null || fail "the sign-in of $who is not logged once, with the user name and groups and nothing else (AUTH-16)"
+done
+echo "ok: each sign-in is logged with the user name and groups (AUTH-16)"
 
 say "5. each sees the namespace their group is bound to, and no other (AUTHZ-1)"
 for pair in alice:team-a bob:team-b; do
