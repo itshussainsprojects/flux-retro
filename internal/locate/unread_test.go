@@ -52,6 +52,18 @@ func TestValuesUnread(t *testing.T) {
 			t.Errorf("%s: hint = %q", name, hint)
 		}
 	}
+	// A name of one word: with a tag it is a reference, alone it is a word.
+	for values, want := range map[string]string{
+		`{"ingress":{"className":"nginx"}}`:                                       "",
+		`{"cache":{"kind":"nginx"},"replicaCount":2}`:                             "",
+		`{"proxy":{"ref":"nginx:1.27"}}`:                                          "spec.values.proxy.ref",
+		`{"proxy":{"ref":"nginx@sha256:abc"}}`:                                    "spec.values.proxy.ref",
+		`{"ingress":{"className":"nginx"},"proxy":{"name":"nginx","tag":"1.27"}}`: "spec.values.proxy.tag",
+	} {
+		if where, _ := ValuesUnread([]byte(values), "nginx:1.27"); where != want {
+			t.Errorf("%s: where = %q, want %q", values, where, want)
+		}
+	}
 	if where, _ := ValuesUnread([]byte(`{"image":{"tag":"6.5.0"}}`), ""); where != "" {
 		t.Errorf("a container that runs no image: %q", where)
 	}

@@ -184,7 +184,9 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   name the image in a shape flux-retro does not read. That is the case when
   no site is found for the image (LOC-13) and yet the values hold a string
   that is the image's name, with or without a tag, or a `tag` that is the
-  running tag in a mapping with no `repository`. The container then
+  running tag in a mapping with no `repository`. A name of one word with
+  no tag or digest, such as `nginx`, is not evidence: it is also the class
+  of an ingress. The container then
   carries `valuesHint`: where in the values that is, that flux-retro does
   not read it and so cannot change the tag there, and the way out, which
   is to write `repository` and `tag` for the image into the inline values.

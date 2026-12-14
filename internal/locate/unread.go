@@ -2,6 +2,7 @@ package locate
 
 import (
 	"fmt"
+	"strings"
 
 	yaml "go.yaml.in/yaml/v3"
 
@@ -13,7 +14,8 @@ import (
 // container runs in a shape that is not read (WEB-27): no site is found for
 // it (LOC-13), and yet the values hold a string that is the image's name,
 // with or without a tag, or a `tag` that is the running tag in a mapping
-// with no `repository`. where is the place, dotted; hint is the way out, as
+// with no `repository`. A name of one word with no tag is not evidence:
+// `nginx` is also the class of an ingress. where is the place, dotted; hint is the way out, as
 // the refusal of a change gives it. Both are "" when the values name the
 // image in a shape that is read, or say nothing about it. values is the
 // document as the cluster holds it, JSON or YAML.
@@ -51,7 +53,13 @@ func unread(n *yaml.Node, live imageref.Ref, where string, depth int) string {
 	}
 	switch n.Kind {
 	case yaml.ScalarNode:
-		if n.Tag != "!!null" && imageref.Parse(n.Value).Name == live.Name {
+		if n.Tag == "!!null" {
+			return ""
+		}
+		// A name of one word and no tag is a word like any other: `nginx`
+		// is the class of an ingress, `redis` a kind of cache.
+		ref := imageref.Parse(n.Value)
+		if ref.Name == live.Name && (ref.Tag != "" || ref.Digest != "" || strings.Contains(ref.Name, "/")) {
 			return where
 		}
 	case yaml.MappingNode:
