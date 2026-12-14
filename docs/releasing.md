@@ -137,6 +137,15 @@ image `X.Y.Z`.
    helm show chart oci://ghcr.io/kingdonb/flux-retro/chart --version X.Y.Z
    ```
 
+6. Write the GitHub Release for the tag by hand: the "vibe coded" label,
+   what the release adds, how to upgrade to it, and a link to the Roadmap's
+   section on how it was checked. CI does not make it, and candidates get
+   none.
+
+   ```bash
+   gh release create vX.Y.Z --title 'flux-retro X.Y.Z: <theme>' --notes-file notes.md
+   ```
+
 CI refuses the tag, before building anything, when
 
 - it is not `vMAJOR.MINOR.PATCH` (a pre-release such as `v1.2.3-rc.1` is
@@ -159,8 +168,10 @@ touched.
 
 ### Release candidates
 
-A release that has to be tried on a real cluster first gets a candidate:
-`vX.Y.Z-rc.N`. It is made the same way, with two differences.
+Every release from 0.1.0 on is tried on a real cluster first, as a
+candidate: `vX.Y.Z-rc.N`. The release is the last candidate with its
+version line changed. A candidate is made the same way as a release, with
+two differences.
 
 - It may be tagged on a pull request's branch, before anything merges: set
   `version` and `appVersion` to `X.Y.Z-rc.N` on the branch, push, and tag
@@ -185,8 +196,8 @@ push to them.
 
 ## What a release does not include
 
-- **No GitHub Release is created.** The Git tag, the image and the chart are
-  the release.
+- **No GitHub Release for a candidate**, or for a release before 0.2.0. The
+  tag, the image and the chart are what is published for those.
 - **No chart for `main`.** Canary images are published; a canary chart is
   not. To run `main`, install a released chart, or the chart from a checkout,
   with `image.tag` set to a canary.

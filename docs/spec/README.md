@@ -69,8 +69,9 @@ the marker.
 
 - Jobs, bare Pods, and workload kinds of other API groups (Argo Rollouts,
   Knative).
-- Chart versions of a `HelmRelease`, and image tags that its values do not
-  name (the chart's defaults, `valuesFrom`).
+- Chart versions from a `HelmRepository` or `HelmChart`, and image tags
+  that a `HelmRelease`'s values do not name (the chart's defaults,
+  `valuesFrom`).
 - Sources other than `GitRepository` with a branch ref (OCI, Bucket, tags).
 - Pull-request write-back; commits go straight to the tracked branch.
 - Git commit signing, GitHub App and cloud-provider Git authentication.

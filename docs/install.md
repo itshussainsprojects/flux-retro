@@ -429,7 +429,7 @@ spec:
 ```
 
 `ref.semver` decides which releases Flux moves to by itself: `"0.x"` follows
-every `0` release, `"0.0.1"` stays on one. Keep a `Namespace` named
+every `0` release, `"0.3.0"` stays on one. Keep a `Namespace` named
 `flux-retro` in Git next to these, and create the Secret from step 2 in it.
 
 ### 5. Check it
@@ -453,7 +453,9 @@ values that work for it, behind a Gateway. It was checked against Pocket ID
 3.0.0 by `make e2e-oidc`, which builds all of it in a throwaway cluster,
 moves an installation from LAN mode to sign-in and signs two people in;
 [`hack/e2e/oidc.sh`](../hack/e2e/oidc.sh) is a worked example of every step
-here, done through Pocket ID's API.
+here, done through Pocket ID's API. On a real cluster, a person signed in
+with a passkey and saw every row once their binding named the group's
+Name ([step 1](#1-in-pocket-id-groups-and-the-client)).
 
 What Pocket ID does that matters:
 
@@ -995,9 +997,18 @@ With Flux, a new release that matches `ref.semver` is installed by itself.
 What flux-retro knows is in Git and in the cluster, so an upgrade or a
 restart only costs the few seconds it takes to read them again. The one thing
 the pod keeps is the list of sessions that signed out, which a restart
-forgets ([Signing out](#8-signing-out)). Upgrading from 0.1 to 0.2 signs
-everyone out once: sessions from before carry no ID, and a session without
-one is no session.
+forgets ([Signing out](#8-signing-out)).
+
+From 0.1 to 0.2: `insecureCookies` is no longer a setting, and the chart
+fails while it is set. Everyone is signed out once: sessions from before
+carry no ID, and a session without one is no session.
+
+From 0.2 to 0.3: the chart's ClusterRole may now read StatefulSets,
+DaemonSets and CronJobs. Upgrade the chart and the image together, and do
+not set `image.tag` alone.
+
+Each release from 0.2.0 on has notes, with how to upgrade, under
+[Releases](https://github.com/kingdonb/flux-retro/releases).
 
 Published tags are never moved, and there is no `latest`. Besides releases,
 every commit on `main` is published as an image tagged
