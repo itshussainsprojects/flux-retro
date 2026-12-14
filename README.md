@@ -191,7 +191,10 @@ metadata:
     image-automation.fluxcd.io/extract: '$ts'
 ```
 
-For releases, `semver:*` or a range such as `semver:^0.3.0` is enough.
+For releases, `semver:0.x` follows every release before 1.0.0, and
+`semver:0.x-0` takes the candidates (`-rc.N`) as well. `semver:*` would also
+follow 1.0.0 when it comes. A caret range is narrower than it looks below
+1.0.0: `^0.3.0` stops before 0.4.0, and `^0.0.1` matches 0.0.1 alone.
 
 To look at it without setting up OIDC, `--set insecureNoAuth=true` disables
 login. The listener is then bound to loopback inside the pod, so the only way
