@@ -619,8 +619,9 @@ A row can be changed when all of this is true:
   the Flux Operator's sync writes);
 - its version is one line in Git: an image tag in a manifest, a kustomize
   overlay, a strategic-merge patch file, an `images:` entry or the inline
-  values of a `HelmRelease`; `spec.ref.tag` of the `OCIRepository`; or
-  `spec.distribution.version` of the `FluxInstance`.
+  values of a `HelmRelease`, in the HelmRelease itself or in a
+  strategic-merge patch file of an overlay; `spec.ref.tag` of the
+  `OCIRepository`; or `spec.distribution.version` of the `FluxInstance`.
 
 Everything else is still listed, read-only, with the reason.
 
@@ -786,6 +787,7 @@ Deployment (`kubectl describe deploy <name>`).
 | Setup shows one repository twice, with different verdicts | Two `GitRepository` objects follow it with different Secrets. Each entry says which one, and which Secret. |
 | An SSH repository fails with a message about `known_hosts` | The Secret needs a `known_hosts` entry for the Git host. `flux create secret git` writes one. |
 | Git fails for a `GitRepository` outside `flux-system`, or Setup says "secret not readable" | Its Secret is not in `gitSecrets`, and its namespace is not in `gitSecretNamespaces`, so flux-retro may not read it. Setup shows the value to add for either. Naming the Secret lets flux-retro read that one; listing the namespace lets it read any Secret there whose name it knows. |
+| A workload shows `UnsupportedPatch` | A kustomize overlay changes the workload, or the values of its HelmRelease, in a way flux-retro does not follow: a JSON patch, a patch addressed by a label selector, a tag set by an inline patch, or an image inside a list that a patch also sets. The message says which. Set the tag in the HelmRelease itself or in a strategic-merge patch file. |
 | A workload shows `ImageMismatch` | The image in the cluster is not the image in Git, so someone changed it by hand or Flux has not caught up. flux-retro waits rather than guess. |
 | An `ImageUpdateAutomation` is not ready, with a message about cross-namespace references | Flux runs with `--no-cross-namespace-refs`. flux-retro's automation refers to the `GitRepository` from the workload's namespace, which that setting forbids. |
 | A change stays pending | Flux has not applied the commit yet. A Kustomization applies a commit as soon as its `GitRepository` has fetched it, and flux-retro asks for that fetch after each commit, so this is normally seconds. If it lasts, the source cannot fetch or the Kustomization cannot apply: `flux get sources git` and `flux get kustomizations` say which. |

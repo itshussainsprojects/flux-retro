@@ -47,6 +47,39 @@ How a Deployment is traced back to the Git repository that declares it.
   HelmRelease's `status.observedGeneration` equals its `metadata.generation`
   and its `Ready` condition is `True`. Until then the running image may still
   be the one from before the commit.
+- **DSC-18** *Values that an overlay patches.* A repository may keep a
+  HelmRelease in a base and set values for each cluster in a kustomize
+  overlay. The values LOC-13 searches are the ones kustomize leaves: the
+  document's `spec.values` with the `spec.values` of every strategic-merge
+  patch on the way out that is addressed to the HelmRelease laid over them,
+  the innermost kustomization first, and within one `patchesStrategicMerge`
+  before `patches`. A mapping in a patch is merged into the mapping under
+  it, key by key; any other value replaces what is under it; a `null` takes
+  it away. Each value keeps the file, document and line it was written in,
+  so the site is the line that decides: where a patch file sets the tag, the
+  marker and a tag change go into the patch file, as LOC-7 has it for a
+  Deployment, and the base is not touched. A `repository` in the base and
+  its `tag` in a patch are one place. Refused with `UnsupportedPatch`, each
+  with what it is and why:
+  - a JSON6902 patch addressed to the HelmRelease with an operation on
+    `/spec`, `/spec/values` or anything below: it addresses values by path
+    and list index, and what it leaves in force is not worked out here;
+  - a patch that sets values and is addressed by a label or annotation
+    selector: whether it applies to this HelmRelease is not known, so more
+    than one file could decide;
+  - a patch whose values use a directive, a key that starts with `$`;
+  - a tag set by an inline patch: there is no line of a file to mark. An
+    inline patch that sets other values is laid over like a file;
+  - an image named inside a list that a patch and what is under it both
+    set: kustomize merges some lists element by element and replaces
+    others, and which element is left is not worked out here.
+
+  A HelmRelease declared in a remote base is not found (LOC-2, LOC-5): a
+  patch for it in the overlay is not its document, and the message names
+  the remote entries that were not read. Taking a tag out (GIT-18) is
+  refused with `UnsupportedPatch` where the tag's line in a patch stands
+  over another one: removing it would leave that one in force, not the
+  chart's.
 
 ### Charts and FluxInstances
 

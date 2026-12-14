@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -116,6 +117,10 @@ type Site struct {
 	TagOnly bool   // a kustomize newTag or a values tag, not a full image reference
 	Image   string // image name Git produces (LOC-10)
 	Tag     string // tag Git produces
+	// Over is set when the site is in a patch whose value replaced another
+	// one: the file that one is in. Taking the site's line out would leave
+	// that value in force (DSC-18).
+	Over string
 }
 
 // Result is the located workload.
@@ -167,7 +172,13 @@ func Find(fsys fs.FS, src Source, w Workload) (*Result, *Error) {
 	}
 	switch len(matches) {
 	case 0:
-		return nil, errf(ReasonManifestNotFound, "no %s %s/%s is declared under %q", kind, w.Namespace, w.Name, src.Path)
+		e := errf(ReasonManifestNotFound, "no %s %s/%s is declared under %q", kind, w.Namespace, w.Name, src.Path)
+		if len(wk.remote) > 0 {
+			// LOC-2, DSC-18: say what was not looked into.
+			e.Message += fmt.Sprintf(". Remote bases are not read (%s): what one declares cannot be changed from here, and a patch for it in this repository is not its document",
+				strings.Join(wk.remote, ", "))
+		}
+		return nil, e
 	case 1:
 	default:
 		var files []string
@@ -275,6 +286,9 @@ type walker struct {
 	stack  []*frame // outermost first
 	onPath map[string]bool
 	found  []candidate
+	// remote lists the entries that were skipped because they are not in
+	// the repository (LOC-2).
+	remote []string
 }
 
 func (w *walker) kustomizationFile(dir string) string {
@@ -319,6 +333,9 @@ func (w *walker) kustomization(dir, file string, depth int) {
 	for _, entry := range entries {
 		p, ok := localPath(dir, entry)
 		if !ok {
+			if isRemote(entry) && !slices.Contains(w.remote, withoutUser(entry)) {
+				w.remote = append(w.remote, withoutUser(entry))
+			}
 			continue
 		}
 		info, err := fs.Stat(w.fsys, p)
@@ -384,11 +401,36 @@ func (w *walker) manifest(file string) {
 	}
 }
 
+// isRemote reports whether a kustomization entry names something outside
+// the repository: a URL or a remote base.
+func isRemote(entry string) bool {
+	entry = strings.TrimSpace(entry)
+	return strings.Contains(entry, "://") || strings.HasPrefix(entry, "git@") ||
+		strings.Contains(entry, "?ref=") || strings.HasPrefix(entry, "github.com/")
+}
+
+// withoutUser is a remote entry as a message may show it: without the user
+// and password a URL can carry.
+func withoutUser(entry string) string {
+	entry = strings.TrimSpace(entry)
+	scheme, rest, ok := strings.Cut(entry, "://")
+	if !ok {
+		return entry
+	}
+	host, tail, _ := strings.Cut(rest, "/")
+	if i := strings.LastIndex(host, "@"); i >= 0 {
+		host = host[i+1:]
+	}
+	if tail != "" {
+		host += "/" + tail
+	}
+	return scheme + "://" + host
+}
+
 // localPath resolves a kustomization entry to a path inside the repository.
 func localPath(dir, entry string) (string, bool) {
 	entry = strings.TrimSpace(entry)
-	if entry == "" || strings.Contains(entry, "://") || strings.HasPrefix(entry, "git@") ||
-		strings.Contains(entry, "?ref=") || strings.HasPrefix(entry, "github.com/") || path.IsAbs(entry) {
+	if entry == "" || isRemote(entry) || path.IsAbs(entry) {
 		return "", false
 	}
 	p := path.Clean(path.Join(dir, entry))
