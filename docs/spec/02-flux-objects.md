@@ -166,10 +166,11 @@ flux-retro follows.
   version that is not one exact version (`2.x`, `2.6`) is a range as in
   DSC-11; no version is `VersionUnset`; a registry other than
   `ghcr.io/fluxcd` is `UnsupportedRegistry`, since flux-retro follows Flux's
-  public releases only. The Deployments its operator installed, which carry
-  `fluxcd.controlplane.io/name` and `fluxcd.controlplane.io/namespace`, are
+  public releases only. The pod workloads its operator installed, which
+  carry `fluxcd.controlplane.io/name` and `fluxcd.controlplane.io/namespace`
+  and are Deployments as Flux stands, are
   not workloads: their version is the FluxInstance's. Where the cluster does
-  not serve `FluxInstance`, there are none, and those Deployments are
+  not serve `FluxInstance`, there are none, and those objects are
   workloads like any other.
 - **DSC-13** For a chart, *in sync* (DSC-8) also requires that
   source-controller is done with the OCIRepository as it now stands:
