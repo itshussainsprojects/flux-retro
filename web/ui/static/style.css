@@ -103,6 +103,25 @@ code, .mono { font-family: var(--mono); font-size: 0.86em; }
 
 .brand { display: flex; align-items: center; gap: 0.55rem; color: inherit; text-decoration: none; }
 .wordmark { font-weight: 600; font-size: 1.1rem; letter-spacing: 0.01em; white-space: nowrap; }
+/* What flux-retro is (UI-29): a tag on the name, as "beta" would be. */
+.name { display: flex; align-items: center; gap: 0.6rem; }
+.about {
+  padding: 0.05rem 0.45rem;
+  border: 1px solid var(--top-muted);
+  border-radius: 3px;
+  color: var(--top-ink);
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.about:hover, .about:focus-visible { background: rgba(255, 255, 255, 0.16); }
+/* Where the top bar is short of room the tag goes under the name, and takes no width. */
+@media (max-width: 70rem) {
+  .name { flex-direction: column; align-items: flex-start; gap: 0; }
+  .about { margin-left: calc(24px + 0.55rem); padding: 0 0.3rem; font-size: 0.6rem; line-height: 1.3; }
+}
 
 .nav { display: flex; gap: 0.25rem; align-self: stretch; align-items: center; }
 .nav a {

@@ -878,6 +878,21 @@ test("UI-7 UI-11 UI-12 views and the open workload live in the address", () => {
   assert.deepEqual(parseRoute(routeTo("deploy", "a b/c")), { view: "deploy", workload: "a b/c" });
 });
 
+// ---- UI-29: what this is ----
+
+import { ABOUT } from "./static/logic.js";
+
+test("UI-29 the page says what flux-retro is, and links to doing it without", () => {
+  assert.equal(ABOUT.label, "vibe coded");
+  // What the label means is on it: a prop, not a product, for what Flux has.
+  for (const said of [/theatrical prop/, /training wheels/, /ships inside Flux/, /not offered as a product/, /best effort/, /maintained/]) {
+    assert.match(ABOUT.title, said);
+  }
+  assert.equal(ABOUT.link, "https://github.com/kingdonb/flux-retro/blob/main/docs/without-flux-retro.md");
+  // It is the same whoever is signed in, and before anyone is: it takes nothing.
+  assert.ok(Object.isFrozen(ABOUT));
+});
+
 test("UI-13 with no sign-in the page says which mode it is in", () => {
   assert.equal(authBadge({ authMode: "oidc", authDisabled: false }), null);
   assert.equal(authBadge({ authDisabled: false }), null);

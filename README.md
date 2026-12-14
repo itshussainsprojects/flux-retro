@@ -1,5 +1,20 @@
 # flux-retro
 
+> **Vibe coded. A theatrical prop. Training wheels.** flux-retro is not
+> offered as a product to depend on. You may use it, and you will get
+> best-effort help. Do not plan around it being maintained.
+
+Image update automation already ships inside Flux. It is three objects
+(`ImageRepository`, `ImagePolicy`, `ImageUpdateAutomation`), a marker on one
+line of YAML, and a deploy key that may write. That is like riding a bike,
+and flux-retro is the training wheels: its dashboard lets you see that the
+automation is useful before you know how it works. No dashboard at all is
+better. This project exists to get you to open the box you already have and
+read [Flux's documentation](https://fluxcd.io/flux/), where there is a good
+deal more than image automation.
+**[Doing it without flux-retro](docs/without-flux-retro.md)** shows the
+objects and the line, and how to remove flux-retro and keep the automation.
+
 **Flux v1-style image automation for Flux v2.** Annotate a Deployment, or tick a
 checkbox in a web UI, and the things Flux v2 makes you write by hand are
 produced for you: the `ImageRepository`, the `ImagePolicy`, the
