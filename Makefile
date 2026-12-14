@@ -43,6 +43,10 @@ helm-lint:
 e2e: ## Full run against real Flux in a throwaway kind cluster (KEEP=1 to keep it).
 	hack/e2e/run.sh
 
+.PHONY: e2e-oidc
+e2e-oidc: ## Sign-in end to end: an HTTPS Gateway and a real Pocket ID in a kind cluster of its own (KEEP=1 to keep it).
+	hack/e2e/oidc.sh
+
 .PHONY: help
 help:
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z0-9-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
