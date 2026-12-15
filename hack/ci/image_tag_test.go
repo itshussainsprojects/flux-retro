@@ -463,13 +463,14 @@ func TestWorkflowRunsEndToEndBeforeARelease(t *testing.T) {
 	if e2e.If != release+" || "+byHand {
 		t.Errorf("e2e runs if %q: for a tag and by hand, and not for every pull request", e2e.If)
 	}
-	// The run takes about 15 minutes and its longest wait is 7; GitHub's
+	// The run takes about 8 minutes and its longest wait is 7; GitHub's
 	// own limit is 360.
 	if e2e.Timeout < 30 || e2e.Timeout > 90 {
 		t.Errorf("e2e timeout-minutes = %d", e2e.Timeout)
 	}
-	if len(e2e.Permissions) != 0 || len(e2e.Needs) != 0 {
-		t.Errorf("e2e permissions %v, needs %v: it needs neither", e2e.Permissions, e2e.Needs)
+	// It pushes nothing; it reads the code, and the runs of main (DEP-17).
+	if len(e2e.Needs) != 0 || e2e.Permissions["packages"] != "" || e2e.Permissions["contents"] != "read" || len(e2e.Permissions) > 2 {
+		t.Errorf("e2e permissions %v, needs %v: it needs nothing and may only read", e2e.Permissions, e2e.Needs)
 	}
 	run := e2e.Steps[e2e.find(t, "runs hack/e2e/run.sh", func(s step) bool { return s.Run == "hack/e2e/run.sh" })]
 	if run.If != "" || len(run.Env) != 0 {
@@ -537,8 +538,8 @@ func TestWorkflowStopsWhenAScriptRefuses(t *testing.T) {
 			}
 		}
 	}
-	if found != 3 {
-		t.Errorf("%d steps run a script from hack/ci, want 3", found)
+	if found != 4 {
+		t.Errorf("%d steps run a script from hack/ci, want 4", found)
 	}
 }
 

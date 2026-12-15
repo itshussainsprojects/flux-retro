@@ -101,3 +101,9 @@
   the issuer's can resolve, for flux-retro alone, to an address the pod can
   reach: on a home network a public name often resolves to an address that
   cannot be reached from inside it. Nothing is set by default.
+- **DEP-17** A release tag is refused, before the end-to-end run and so
+  before anything is published, unless its commit is one that `main` built:
+  a run of the workflow, started by a push to `main`, for that exact commit,
+  which has finished and passed. A commit `main` never built, one whose
+  run on `main` is still going, and one whose run failed or was cancelled
+  are each refused with a message that says which.

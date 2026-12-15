@@ -31,7 +31,7 @@ by its kind's own rule; the CronJob's ends once it holds the version, and no
 run is waited for. It proves that the commit installs and works against real
 Flux, which the checks cannot. It builds its own image and pushes nothing.
 
-It takes about a quarter of an hour, and pulls images from ghcr.io and Docker
+It takes about eight minutes, and pulls images from ghcr.io and Docker
 Hub, so it does not run for a pull request or on `main`. The job is stopped
 after 45 minutes. On a tag the image job waits for it, and the chart job for
 the image, so a release or a candidate cannot be published from a commit that
@@ -98,9 +98,8 @@ GitHub decides who can read a cache:
   already built is quick.
 - A tag saves nothing. No other run can read what a tag saved: not the next
   tag, and not the branch it was cut from.
-- A tag cut from a branch that is not `main`, as a release candidate may be,
-  cannot read that branch's caches either. It starts from the closest cache
-  `main` has, and compiles what the branch changed.
+- A release tag is always on a commit that `main` has built, so its
+  build starts from what `main` saved for that commit.
 
 The two Go caches are saved once per `go.sum`: they hold compiled
 dependencies, and flux-retro's own packages are compiled each time. A run
@@ -108,6 +107,29 @@ with a new `go.sum` starts from the newest cache it may read and saves its
 own. GitHub
 drops caches unused for a week, and the oldest once a repository holds more
 than 10 GB.
+
+## How work reaches `main`
+
+`main` can always be released as a patch. That decides what merges when.
+
+- **A bug fix** merges when it is ready, and goes out as the next patch of
+  the series that has the bug: 0.3.1, 0.3.2. It does not wait for the next
+  minor release.
+- **A feature, or a change that breaks something**, is a pull request of its
+  own, and merges only when its minor release is due. Until then it waits,
+  checked by its pull request's CI and rebased as `main` moves. Two features
+  are two pull requests.
+- **Docs, tests, and CI** merge when they are ready, like a fix.
+
+When a minor release is due, its pull requests merge one at a time, each
+after the one before it has passed on `main`; then the candidates are
+tagged. A branch such as `release/0.4` is made only if a release needs many
+merges that each wait on review, or if a fix is needed for a series that
+`main` has moved past; it starts from that series' last tag.
+
+Everything that merges is running on the test cluster minutes later
+(see [Running `main` on a cluster](#running-main-on-a-cluster)), which is
+where a merge is seen working before it is released.
 
 ## Making a release
 
@@ -118,7 +140,9 @@ image `X.Y.Z`.
 1. Open a pull request that sets `version` and `appVersion` in
    [Chart.yaml](../charts/flux-retro/Chart.yaml) to the new version.
    `make check` fails if the two differ.
-2. Merge it. `main` publishes a canary of that commit.
+2. Merge it, and **wait for `main`'s run of the workflow to pass**. It
+   publishes a canary of that commit. Do not tag before it has finished: CI
+   refuses the tag.
 3. Tag the merged commit and push the tag:
 
    ```bash
@@ -127,10 +151,11 @@ image `X.Y.Z`.
    git push origin vX.Y.Z
    ```
 
-4. CI runs the checks again and the end-to-end run, then builds and pushes
-   the image `ghcr.io/kingdonb/flux-retro:X.Y.Z`, then the chart
-   `oci://ghcr.io/kingdonb/flux-retro/chart` version `X.Y.Z`. Allow about
-   half an hour.
+4. CI checks that `main` passed this commit, runs the checks again and the
+   end-to-end run, then builds and pushes the image
+   `ghcr.io/kingdonb/flux-retro:X.Y.Z`, then the chart
+   `oci://ghcr.io/kingdonb/flux-retro/chart` version `X.Y.Z`. Allow about ten
+   minutes, eight of them the end-to-end run.
 5. Check it the way a user would:
 
    ```bash
@@ -146,16 +171,37 @@ image `X.Y.Z`.
    gh release create vX.Y.Z --title 'flux-retro X.Y.Z: <theme>' --notes-file notes.md
    ```
 
+The end-to-end run is on the tag on purpose. A pull request's checks should
+be enough that nobody worries a release is at risk; the end-to-end run is the
+last safeguard, for what is too slow to check on every change and must not
+break. It costs a release about ten minutes, and a release is the only thing
+that pays it. Speed comes from the other side: a merge is running on the test
+cluster within minutes, without a release.
+
 CI refuses the tag, before building anything, when
 
 - it is not `vMAJOR.MINOR.PATCH` (a pre-release such as `v1.2.3-rc.1` is
-  allowed), or
-- the chart at that commit has a different `version` or `appVersion`.
+  allowed),
+- the chart at that commit has a different `version` or `appVersion`, or
+- `main` did not build and pass that commit: the commit is not one `main`
+  was pushed to (a commit on a pull request's branch, for instance), or
+  `main`'s run for it is still going, failed, or was cancelled because a
+  newer push queued behind it.
+  [tag-from-main.sh](../hack/ci/tag-from-main.sh) asks GitHub for `main`'s
+  runs of the commit and says which.
 
-When that happens nothing was published, so the tag can be deleted
-(`git push origin :refs/tags/vX.Y.Z`), the chart fixed on `main`, and the tag
-made again. Once an image is published its tag is final: fix a bad release
-with a new version.
+When that happens nothing was published. If `main` was only still building,
+run the failed job again from the tag's run once `main` has passed; nothing
+else has to change. If `main` cancelled its run for a newer push, delete the
+tag and tag that newer commit once it has passed; do not run the cancelled
+run again, which would publish an older commit as the newest canary.
+Otherwise delete the tag
+(`git push origin :refs/tags/vX.Y.Z`), fix `main`, and tag the commit that
+passes. Once an image is published its tag is final: fix a bad release with
+a new version.
+
+GitHub can be asked to enforce some of this as well; see
+[What GitHub enforces](#what-github-enforces).
 
 If the end-to-end run fails, nothing was published either. When the commit
 is at fault, delete the tag, fix `main` and tag again. When the run is at
@@ -168,24 +214,25 @@ touched.
 
 ### Release candidates
 
-Every release from 0.1.0 on is tried on a real cluster first, as a
+Every minor release from 0.1.0 on is tried on a real cluster first, as a
 candidate: `vX.Y.Z-rc.N`. The release is the last candidate with its
-version line changed. A candidate is made the same way as a release, with
-two differences.
+version line changed. A candidate is made the same way as a release:
+a pull request sets the chart to `X.Y.Z-rc.N`, it merges, `main` passes it,
+and that commit is tagged. A fix found in a candidate merges to `main` and
+makes the next one, `rc.N+1`. A published candidate is final like any other
+version.
 
-- It may be tagged on a pull request's branch, before anything merges: set
-  `version` and `appVersion` to `X.Y.Z-rc.N` on the branch, push, and tag
-  that commit. The next candidate is `rc.N+1`; a published one is final like
-  any other version.
-- Nobody gets it by accident. A semver range such as `>=0.0.1`, in Helm or
-  in a Flux `OCIRepository` or `ImagePolicy`, does not select a pre-release;
-  it has to be asked for by its exact version.
+Nobody gets a candidate by accident. A semver range such as `>=0.0.1`, in
+Helm or in a Flux `OCIRepository` or `ImagePolicy`, does not select a
+pre-release; it has to be asked for by its exact version, or with a range
+that allows pre-releases, such as `semver:0.x-0`.
 
-Before the release itself, set the chart back to `X.Y.Z`.
+Before the release itself, set the chart back to `X.Y.Z`. A patch release
+may skip the candidate when its fixes have run on the test cluster from
+`main`: the release is built from the same source.
 
 Between releases, the chart on `main` names the last release. To run `main`
-itself, set `image.tag` to a canary tag, or let Flux follow the canaries; the
-[README](../README.md#install) has the annotations.
+itself, see the next section.
 
 ### The packages
 
@@ -194,10 +241,75 @@ There are two packages on GHCR: `flux-retro`, the image, and
 assumes, and both are linked to this repository, whose workflow is what may
 push to them.
 
+## Running `main` on a cluster
+
+A cluster that should show what was merged, minutes after it merged, follows
+the canaries instead of the releases. That is a staging cluster: fast, and
+never where a release is decided. The test cluster runs this way.
+
+Install a released chart and let Flux move the image tag to each new build
+of `main`. With flux-retro's own annotations on its HelmRelease:
+
+```yaml
+metadata:
+  annotations:
+    image-automation.fluxcd.io/automated: "true"
+    image-automation.fluxcd.io/policy: numerical:asc
+    image-automation.fluxcd.io/filter: '^main-[a-f0-9]+-(?P<ts>[0-9]+)'
+    image-automation.fluxcd.io/extract: '$ts'
+spec:
+  values:
+    image:
+      repository: ghcr.io/kingdonb/flux-retro
+      tag: main-c19e093b-1797297038
+```
+
+The filter keeps only tags built from `main` and captures the number at the
+end, the build's time, under the name `ts` (`(?P<name>…)` is a named group);
+`extract` makes that number what is compared, and `numerical:asc` picks the
+highest. The commit in the middle says what is in the image but is not
+compared: commit ids do not sort. flux-retro automates an image in a
+HelmRelease's values only when `repository` and `tag` are written there
+together. The first time, set `tag` to any canary;
+flux-retro adds the marker, and Flux's image automation keeps the line
+current.
+
+Keep the chart itself on a release: stop automating its OCIRepository and
+pin it to the last release. The chart on `main` is not published, and a
+chart from one release with an image from a later `main` works only while
+the chart has what the image needs. When a release changes the chart (its
+ClusterRole, for instance, as 0.3.0 did), pin the chart to that release
+before the canaries that need it arrive.
+
+How long it takes, from the merge: `main`'s run builds and publishes the
+image (3 to 7 minutes); the ImageRepository finds it at its next scan (the
+chart's `scanInterval`, 5 minutes unless set); the ImageUpdateAutomation
+commits the new tag; and the HelmRelease upgrades once its GitRepository has
+fetched that commit, at the GitRepository's own interval. A shorter `scanInterval`
+makes it quicker, and asks the registry more often.
+
+To go back to releases, remove the four annotations, set `tag` back to a
+release or delete it so the chart's own version is used, and pin or
+automate the chart again.
+
+## What GitHub enforces
+
+Less than the rule asks. A tag ruleset, which a public repository on the
+free plan can have, can stop anyone not on its bypass list from creating,
+moving or deleting `v*` tags. Nothing in GitHub's documentation lets a ruleset
+require that a tagged commit is on `main`, or that a run on `main` passed it,
+when the tag is pushed. (Rulesets replaced "protected tags" in 2024.)
+
+So the rule is kept in two places: here, and in the tag's own run, which
+refuses the tag before the end-to-end run and before anything is published.
+A tag that is refused is a tag pushed too early, not a release. This
+repository has no tag ruleset; with one maintainer, it would only list who
+may already push.
+
 ## What a release does not include
 
 - **No GitHub Release for a candidate**, or for a release before 0.2.0. The
   tag, the image and the chart are what is published for those.
 - **No chart for `main`.** Canary images are published; a canary chart is
-  not. To run `main`, install a released chart, or the chart from a checkout,
-  with `image.tag` set to a canary.
+  not. To run `main`, install a released chart with `image.tag` set to a
+  canary, as [above](#running-main-on-a-cluster).
