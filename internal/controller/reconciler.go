@@ -43,6 +43,9 @@ const (
 	// ReasonReleaseFailed: the HelmRelease that renders the workload has
 	// failed. It is reported and not waited for (CTL-17).
 	ReasonReleaseFailed = "ReleaseFailed"
+	// ReasonFailed: the chart's OCIRepository or the FluxInstance has
+	// failed. It is reported and not waited for (CTL-17, DSC-22).
+	ReasonFailed = "Failed"
 	// ReasonSharedLine: the container's tag is decided on a line of values
 	// that another container's policy follows (FLX-21). Not a refusal.
 	ReasonSharedLine = "SharedLine"
@@ -523,10 +526,14 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		w.report.Add("", src.Reason, src.Message)
 		return nil
 	}
-	// CTL-17: a release that has failed is reported and not waited for.
-	failed := !src.InSync && src.Applied() && src.ReleaseFailed != ""
-	if failed {
+	// CTL-17: a release, chart or FluxInstance that has failed is reported
+	// and not waited for.
+	failed := !src.InSync && src.Applied() && (src.ReleaseFailed != "" || src.Failed != "")
+	switch {
+	case failed && src.ReleaseFailed != "":
 		w.report.Add("", ReasonReleaseFailed, fmt.Sprintf("HelmRelease %s failed: %s", src.HelmRelease, src.ReleaseFailed))
+	case failed:
+		w.report.Add("", ReasonFailed, fmt.Sprintf("%s failed: %s", w, src.Failed))
 	}
 	if !src.InSync && !failed {
 		waitingOn := fmt.Sprintf("Kustomization %s has not yet applied %s", src.Kustomization, orUnknown(src.Revision))

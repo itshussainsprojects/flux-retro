@@ -252,6 +252,33 @@ func TestChartRow(t *testing.T) {
 	})
 }
 
+// Spec: DSC-22 WEB-2 — a chart that cannot fetch its tag carries the
+// failure and source-controller's message; one still fetching does not.
+func TestFailedChartRow(t *testing.T) {
+	chart := podinfoChart(`tag: "9.9.9"`)
+	e := newChartEnv(t, chart)
+	set := func(c metav1.Condition) {
+		o := fluxtest.Chart(t, chart)
+		if err := e.c.Get(t.Context(), client.ObjectKeyFromObject(o), o); err != nil {
+			t.Fatal(err)
+		}
+		c.Type, c.ObservedGeneration = "Ready", o.Generation
+		o.Status.Conditions = []metav1.Condition{c}
+		if err := e.c.Update(t.Context(), o); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	set(metav1.Condition{Status: metav1.ConditionUnknown, Reason: "Progressing", Message: "reconciliation in progress"})
+	if w, ok := e.row("jane", flux.KindChart, "default", "podinfo"); !ok || w.InSync || w.Source.Failed != "" {
+		t.Fatalf("workload = %+v", w)
+	}
+	set(metav1.Condition{Status: metav1.ConditionFalse, Reason: "OCIArtifactPullFailed", Message: "MANIFEST_UNKNOWN: 9.9.9"})
+	if w, ok := e.row("jane", flux.KindChart, "default", "podinfo"); !ok || w.InSync || w.Source.Failed != "MANIFEST_UNKNOWN: 9.9.9" || w.Source.ReleaseFailed != "" {
+		t.Fatalf("workload = %+v", w)
+	}
+}
+
 // Spec: DSC-11 WEB-17 — a chart that follows a range is shown as what Flux
 // already automates; nothing about it is written.
 func TestChartWithoutPinRow(t *testing.T) {

@@ -77,6 +77,7 @@ import {
   releaseDetail,
   oneWayNote,
   releaseFailure,
+  failure,
   syncWord,
   writeBlock,
   MAX_TRACK,
@@ -1849,6 +1850,41 @@ test("DSC-16 a release that has failed says so, and a pending change does not di
   assert.equal(updateCell(busy, busy.containers[0]).enabled, false);
   assert.ok(!workloadKinds(busy).has("problems"));
   assert.equal(releaseFailure(workload()), "");
+});
+
+test("DSC-22 UI-26 a chart or FluxInstance that has failed says so, on the row and in the trail", () => {
+  const chart = (over = {}) =>
+    workload({ kind: "OCIRepository", name: "podinfo", inSync: false, source: { ...workload().source, failed: "MANIFEST_UNKNOWN: 9.9.9" }, ...over });
+  const t = trail(8);
+  const now = Date.parse(t.at(40));
+  const w = chart({
+    pending: { action: "update", commit: t.commit },
+    trail: t,
+    reasons: [{ reason: "Failed", message: "OCIRepository default/podinfo failed: what the controller saw before" }],
+  });
+  assert.equal(failure(w), "OCIRepository default/podinfo failed: MANIFEST_UNKNOWN: 9.9.9");
+  assert.equal(releaseFailure(w), "");
+  // Said once, as the list saw it.
+  assert.deepEqual(notices(w), [{ level: "error", text: failure(w) }]);
+  assert.ok(workloadKinds(chart()).has("problems"));
+  assert.equal(syncWord(w), "failed");
+  assert.equal(writeBlock(w), "");
+  // The rollout under way says that it failed, and not how long it waits.
+  const step = trailView(t, now, failure(w)).steps[8];
+  assert.deepEqual([step.label, step.took, step.failed], [failure(w), "", true]);
+  assert.equal(changeLabel(w, now), `Updating · 0a1b2c3 · ${failure(w)}`);
+  const instance = workload({ kind: "FluxInstance", name: "flux", inSync: false, source: { ...workload().source, failed: "no match found for 2.99.x" } });
+  assert.equal(failure(instance), "FluxInstance default/flux failed: no match found for 2.99.x");
+
+  // One still on its way waits as before, and is no problem.
+  const busy = chart({ source: workload().source, pending: { action: "update", commit: t.commit }, trail: t });
+  assert.equal(failure(busy), "");
+  assert.equal(syncWord(busy), "not in sync yet");
+  assert.match(writeBlock(busy), /waiting for Flux/);
+  assert.ok(!workloadKinds(busy).has("problems"));
+  assert.equal(trailView(t, now, failure(busy)).steps[8].label, "Waiting for the version to run");
+  // A failure is said only of the rollout: an earlier step is waited for as before.
+  assert.equal(trailView(trail(2), now, failure(w)).steps[2].label, "Waiting for Flux to apply it");
 });
 
 test("FLX-21 a line that shares its place in the values names the line it is updated with, and is no problem", () => {

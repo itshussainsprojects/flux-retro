@@ -244,6 +244,58 @@ func TestChartWaitsForItsController(t *testing.T) {
 	}
 }
 
+// Spec: CTL-17 DSC-22 — a chart or FluxInstance that has failed is reported
+// with its controller's message, not waited for, and its marker is written.
+func TestFailedChartOrInstanceIsNotWaitedFor(t *testing.T) {
+	t.Run("CTL-17 DSC-22 a chart whose tag cannot be fetched", func(t *testing.T) {
+		manifest := chart(`tag: "9.9.9"`, automated)
+		e := newChartEnv(t, manifest)
+		var o sourcev1.OCIRepository
+		if err := e.c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "podinfo"}, &o); err != nil {
+			t.Fatal(err)
+		}
+		o.Status.Conditions = []metav1.Condition{{
+			Type: "Ready", Status: metav1.ConditionFalse, Reason: "OCIArtifactPullFailed", Message: "MANIFEST_UNKNOWN: 9.9.9", ObservedGeneration: 1,
+		}}
+		if err := e.c.Update(context.Background(), &o); err != nil {
+			t.Fatal(err)
+		}
+
+		res := e.reconcile()
+		st := e.status("OCIRepository/podinfo")
+		if len(st.Reasons) != 1 || st.Reasons[0].Reason != ReasonFailed || st.Reasons[0].Waiting ||
+			st.Reasons[0].Message != "OCIRepository default/podinfo failed: MANIFEST_UNKNOWN: 9.9.9" {
+			t.Fatalf("reasons = %+v", st.Reasons)
+		}
+		if res.RequeueAfter != 0 {
+			t.Errorf("comes back on a timer: %v", res.RequeueAfter)
+		}
+		if got := e.remote.File(chartFile); e.remote.Commits() != 2 || !strings.Contains(got, `tag: "9.9.9" # {"$imagepolicy": "default:podinfo.chart:tag"}`) {
+			t.Fatalf("commits = %d, file:\n%s", e.remote.Commits(), got)
+		}
+	})
+
+	t.Run("CTL-17 DSC-22 a FluxInstance asked for a version its operator does not ship", func(t *testing.T) {
+		manifest := instance(pinned261, automated)
+		u := fluxtest.Instance(t, manifest, "v2.6.0")
+		u.Object["status"].(map[string]any)["conditions"] = []any{map[string]any{
+			"type": "Ready", "status": "False", "reason": "ReconciliationFailed", "message": "no match found for 2.6.1", "observedGeneration": int64(1),
+		}}
+		e := newEnv(t, map[string]string{fluxFile: manifest}, u)
+		e.r.Instances = true
+
+		e.reconcile()
+		st := e.status("FluxInstance/flux")
+		if len(st.Reasons) != 1 || st.Reasons[0].Reason != ReasonFailed || st.Reasons[0].Waiting ||
+			st.Reasons[0].Message != "FluxInstance default/flux failed: no match found for 2.6.1" {
+			t.Fatalf("reasons = %+v", st.Reasons)
+		}
+		if e.remote.Commits() != 2 {
+			t.Fatalf("commits = %d", e.remote.Commits())
+		}
+	})
+}
+
 // instance is a FluxInstance default/flux. distribution is the body of
 // spec.distribution.
 func instance(distribution string, ann ...string) string {

@@ -194,6 +194,24 @@ flux-retro follows.
   `status.observedGeneration` equals `metadata.generation` and the `Ready`
   condition is `True`. For a FluxInstance it requires a `Ready` condition
   that is `True` for the current generation.
+- **DSC-22** *A chart or FluxInstance that has failed.* A chart or
+  FluxInstance that is not in sync (DSC-13) is either still on its way or
+  has *failed*, and its controller (source-controller, the Flux Operator)
+  says which, the way helm-controller does for a HelmRelease (DSC-16): it
+  has failed when its `Ready` condition for the current generation is
+  `False` for a reason that is neither progress (`Progressing`) nor a wait
+  (a reason ending in `NotReady`). That is the case of an OCIRepository
+  that cannot fetch (the registry refuses the credentials, the tag does
+  not exist), stalled or to be tried again, and of a FluxInstance asked for
+  a version its operator does not ship. A `Ready` condition that is
+  `Unknown`, or of an earlier generation, says it is still on its way. The
+  failure's message is that of `Ready`, or its reason when it has none.
+  The resolved source carries it; a workload's `source` in WEB-2 reports
+  it as `failed`. Then, as for a release that has failed: the controller
+  does not wait for it (CTL-17); the row says that it failed, with the
+  message, ahead of a change that is on its way; the workload counts among
+  those with problems; and a change that is still pending does not disable
+  its controls.
 - **DSC-14** The Flux Operator is found as a Deployment labelled
   `app.kubernetes.io/name: flux-operator`, and its version is its image's
   tag. It was *installed by a HelmRelease* when DSC-2 finds one for it, and

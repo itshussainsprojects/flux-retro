@@ -364,13 +364,13 @@ function deployTable(shown) {
 // subLine is the one line of context under a workload's name: a change on
 // its way, a problem, or why it cannot be changed.
 function subLine(w) {
-  // A release that has failed says so first: the change that is waited
-  // for may be the one that failed (DSC-16).
+  // A release, chart or FluxInstance that has failed says so first: the
+  // change that is waited for may be the one that failed (DSC-16, DSC-22).
   // The key cannot push: said first, with the way to Setup, since it is why
   // every control on the row is off (UI-28).
   const push = L.pushBlock(w);
   if (push) return h("div", { class: "sub problem", title: push.text }, push.label, " · ", h("a", { href: L.routeTo("setup") }, "Setup"));
-  const failed = L.releaseFailure(w);
+  const failed = L.failure(w);
   if (failed) return h("div", { class: "sub problem", title: failed }, failed);
   const change = L.changeLabel(w, serverNow());
   if (change) return h("div", { class: "sub pending" }, change);
@@ -413,9 +413,9 @@ function tableRows(r, picking) {
   }
 
   // One line of context under the name: the first of its lines that has
-  // something to say. A release that has failed says so whichever line was
-  // changed (DSC-16).
-  const failed = parts.find((m) => L.releaseFailure(m));
+  // something to say. A release or chart that has failed says so whichever
+  // line was changed (DSC-16, DSC-22).
+  const failed = parts.find((m) => L.failure(m));
   let sub = failed ? subLine(failed) : "";
   for (const m of parts) if (!sub) sub = subLine(m);
   const locked = parts.find((m) => m.locked);
@@ -694,7 +694,7 @@ function changeBox(w) {
 // trailBox shows how the workload's last change went: each step and how
 // long it took, with its parts (UI-26).
 function trailBox(w) {
-  const v = L.trailView(w.trail, serverNow());
+  const v = L.trailView(w.trail, serverNow(), L.failure(w));
   if (!v) return "";
   const time = (x) => h("span", { class: "took" }, x.took);
   return h(
