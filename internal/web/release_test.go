@@ -5,6 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kingdonb/flux-retro/internal/auth"
@@ -53,6 +56,7 @@ func newReleaseEnv(t *testing.T, chart, release string) *env {
 		hr, fluxtest.Chart(t, chart),
 		fluxtest.Rendered(t, hr, manifest("chart", "default", "ghcr.io/stefanprodan/podinfo:6.5.0")),
 		fluxtest.Rendered(t, hr, manifest("sidecar", "default", "ghcr.io/acme/proxy:1.0.0")),
+		madeFrom(t, hr),
 	} {
 		if err := e.c.Create(t.Context(), o); err != nil {
 			t.Fatal(err)
@@ -60,6 +64,17 @@ func newReleaseEnv(t *testing.T, chart, release string) *env {
 	}
 	fluxtest.Sync(t, e.c, e.remote.SHA())
 	return e
+}
+
+// madeFrom is what an operator makes from a custom resource the release
+// renders: it carries the release's labels and runs the chart's image, and
+// sorts first, but the release did not render it (DSC-20).
+func madeFrom(t *testing.T, hr *helmv2.HelmRelease) client.Object {
+	t.Helper()
+	controller := true
+	d := fluxtest.Rendered(t, hr, manifest("alertmanager", "default", "ghcr.io/stefanprodan/podinfo:6.5.0"))
+	d.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "monitoring.example.com/v1", Kind: "Alertmanager", Name: "main", UID: "uid-am", Controller: &controller}})
+	return d
 }
 
 func (e *env) syncReleaseAndChart() {

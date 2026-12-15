@@ -398,7 +398,9 @@ func (inv *Inventory) build(ctx context.Context, wl *flux.Workload,
 	if err != nil {
 		w.Invalid = err.Error()
 	} else {
-		w.Tracked, w.Automated = intent.Tracked, intent.Automated
+		// What an operator made is never written, so nothing releases a
+		// tag to it, whatever its own annotations say (DSC-20).
+		w.Tracked, w.Automated = intent.Tracked, intent.Automated && metav1.GetControllerOf(d) == nil
 		w.Locked, w.LockedBy, w.LockedMsg = intent.Locked, intent.LockedUser, intent.LockedMessage
 	}
 

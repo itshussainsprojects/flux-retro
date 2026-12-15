@@ -152,9 +152,17 @@ func (s *Server) leadReleases(ctx context.Context, u auth.User, sub *subject, ch
 				fmt.Sprintf(format, args...)+" New versions of the chart will not change this image until that tag is taken out.")
 		}
 		// By name, and those of one name by kind (DSC-19).
-		rendered, err := flux.ListPods(ctx, s.Reader, "", client.MatchingLabels{
+		labelled, err := flux.ListPods(ctx, s.Reader, "", client.MatchingLabels{
 			flux.HelmNameLabel: release.Name, flux.HelmNamespaceLabel: release.Namespace,
 		})
+		// What an operator made carries the labels it copied, but the
+		// release did not render it (DSC-20).
+		var rendered []*flux.Workload
+		for _, wl := range labelled {
+			if wl.Release() == release {
+				rendered = append(rendered, wl)
+			}
+		}
 		if err != nil || len(rendered) == 0 {
 			if automated {
 				still("flux-retro finds no workload that it renders.")

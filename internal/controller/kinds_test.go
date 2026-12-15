@@ -512,6 +512,34 @@ func TestSharedLineAcrossKinds(t *testing.T) {
 	})
 }
 
+// Spec: DSC-17 DSC-20 FLX-21 — a workload an operator made from a custom
+// resource a release renders carries the release's labels, but takes
+// neither its intent nor its place in the values.
+func TestOwnedWorkloadWithReleaseLabels(t *testing.T) {
+	release := helmRelease(podinfoValues, automated)
+	hr := fluxtest.HelmRelease(t, release)
+	// "alertmanager" sorts before "podinfo" and runs the same image.
+	made := fluxtest.RenderedObject(t, hr, kindManifest("StatefulSet", "alertmanager", podinfoImage))
+	owner := true
+	made.SetOwnerReferences([]metav1.OwnerReference{ownerRef("monitoring.example.com/v1", "Alertmanager", "main", &owner)})
+	e := newEnv(t, map[string]string{releaseFile: release}, hr, made,
+		fluxtest.RenderedObject(t, hr, manifest("podinfo", podinfoImage)))
+	e.reconcile()
+
+	if got := keys(e.policies()); !reflect.DeepEqual(got, []string{"podinfo-app"}) {
+		t.Fatalf("policies = %v", got)
+	}
+	if r := e.reasons("StatefulSet/alertmanager"); len(r) != 0 {
+		t.Fatalf("DSC-20 the made StatefulSet has reasons %v", r)
+	}
+	if r := e.reasons("podinfo"); len(r) != 0 {
+		t.Fatalf("DSC-17 the rendered Deployment has reasons %v", r)
+	}
+	if !strings.Contains(e.remote.File(releaseFile), `"default:podinfo-app:tag"`) {
+		t.Fatalf("FLX-21 remote file:\n%s", e.remote.File(releaseFile))
+	}
+}
+
 // Spec: CTL-18 CTL-19 CTL-21 — the automation is woken, and a refused
 // commit held back, for a StatefulSet as for a Deployment; a StatefulSet's
 // refusal is held under its own key, apart from a Deployment of its name.

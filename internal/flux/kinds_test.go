@@ -289,6 +289,34 @@ func TestDiscoverByKind(t *testing.T) {
 			t.Fatalf("src = %+v", src)
 		}
 	})
+	t.Run("DSC-20 copied Helm labels give no release and no release intent", func(t *testing.T) {
+		// The HelmRelease is automated; what an operator made from a custom
+		// resource it renders is not, unless its own annotations say so.
+		obj := fluxtest.RenderedObject(t, hr, podManifest("StatefulSet", "default", "prometheus-main"))
+		obj.SetOwnerReferences([]metav1.OwnerReference{cluster})
+		w := flux.ForPods(obj)
+		if w.Release().Name != "" {
+			t.Fatalf("release = %v", w.Release())
+		}
+		intent, err := w.Intent(ctx, c)
+		if err != nil || intent["flux-retro.dev/automated"] != "" {
+			t.Fatalf("intent = %v, %v", intent, err)
+		}
+		obj.SetAnnotations(map[string]string{"flux-retro.dev/automated": "false"})
+		if intent, err := flux.ForPods(obj).Intent(ctx, c); err != nil || intent["flux-retro.dev/automated"] != "false" {
+			t.Fatalf("own intent = %v, %v", intent, err)
+		}
+	})
+	t.Run("DSC-20 a Canary's primary takes none of the annotations Flagger copied", func(t *testing.T) {
+		canary := metav1.OwnerReference{APIVersion: "flagger.app/v1beta1", Kind: "Canary", Name: "web", UID: "uid-canary", Controller: ptr.To(true)}
+		obj := owned("Deployment", canary)
+		obj.SetName("web-primary")
+		obj.SetAnnotations(map[string]string{"flux-retro.dev/automated": "true"})
+		intent, err := flux.ForPods(obj).Intent(ctx, c)
+		if err != nil || len(intent) != 0 {
+			t.Fatalf("intent = %v, %v", intent, err)
+		}
+	})
 	t.Run("DSC-20 its annotations are still read", func(t *testing.T) {
 		// As for any workload without a source: tracked, never written (DSC-1).
 		obj := owned("StatefulSet", cluster)
@@ -389,6 +417,22 @@ func TestSharedLinesByKind(t *testing.T) {
 			t.Errorf("policy %s, newest %s, string %q", h.PolicyName(), h.NewestPolicyName(), h.String())
 		}
 	})
+}
+
+// Spec: DSC-17 DSC-20 — a workload an operator made holds no place in a
+// release's values and shares none, whatever labels it carries.
+func TestSharedLinesSkipOwned(t *testing.T) {
+	hr := fluxtest.HelmRelease(t, releaseManifest)
+	regular := func(w *flux.Workload) []string { return w.Regular }
+	// "entity-operator" sorts before "operator", and runs the same image.
+	madeObj := fluxtest.RenderedObject(t, hr, podManifest("Deployment", "default", "entity-operator"))
+	madeObj.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "kafka.example.com/v1", Kind: "Kafka", Name: "events", UID: "uid-kafka", Controller: ptr.To(true)}})
+	made := flux.ForPods(madeObj)
+	operator := flux.ForPods(fluxtest.RenderedObject(t, hr, podManifest("Deployment", "default", "operator")))
+	got := flux.SharedLines([]*flux.Workload{made, operator}, regular)
+	if got[operator] != nil || got[made] != nil {
+		t.Fatalf("shared: %v", got)
+	}
 }
 
 func testFS(files map[string]string) fstest.MapFS {
