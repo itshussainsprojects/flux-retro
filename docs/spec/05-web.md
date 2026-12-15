@@ -442,6 +442,24 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   ends are the time flux-retro saw them. A `rollout` entry of the plan
   (WEB-16) for a CronJob says `nextRun: true`.
 
+- **WEB-29** *Read-only.* A read-only server (CTL-23) says
+  `readOnly: true` in `GET /api/v1/me`; any other says `false`. It refuses
+  every request that would change something (WEB-4, WEB-5, WEB-6, WEB-11,
+  WEB-13, WEB-25), a dry run included, with `403` and the code `ReadOnly`,
+  before the CSRF token is compared and before the body is read. No request
+  makes it read a Secret or contact a Git host. So: every workload it lists
+  has `canWrite: false`, whatever Kubernetes would answer, while what a
+  user may see is decided as ever (AUTHZ-1); no workload carries a `push`
+  verdict (WEB-26); the `git-write` step of `GET /api/v1/setup` is `done`
+  with the title `Git credentials are not checked here`, no `sources`, and
+  a `detail` that says the instance is read-only; and `GET /api/v1/history`
+  answers `200` with no entries and, in `unavailable`, that the history is
+  not available on a read-only instance. A workload's `reasons` and
+  `lastCommit` are what the store of findings holds (CTL-10), which in a
+  read-only instance is nothing (CTL-23). The refusal does not rest on one check: a
+  server that was given no reader of Secrets loads no credentials, whether
+  or not it is read-only.
+
 ## UI
 
 A single embedded page with no build step and no third-party requests. It has
@@ -678,3 +696,12 @@ three views: Deploy, History and Setup.
 - **UI-13** When there is no sign-in the page says so next to the user's name
   on every view, `LAN mode` (AUTH-10) or `auth disabled` (AUTH-9), with what
   that means, and offers no sign-out.
+- **UI-34** On a read-only instance (WEB-29) the page says so on every
+  view for as long as it is open: `read-only` next to the user's name, and
+  under the header that nothing can be changed here and that the
+  controller's reasons, the last commit, the push checks and the History
+  are shown only by the instance that makes the changes. Every control of
+  every row is disabled with the reason that the instance is read-only,
+  whatever the row says of itself, and "Update all" (UI-10) and "Track all"
+  (UI-27) find nothing to offer. An empty History says what the server
+  gives as the reason, in the view and in a workload's detail.

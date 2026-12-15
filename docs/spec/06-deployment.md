@@ -107,3 +107,14 @@
   which has finished and passed. A commit `main` never built, one whose
   run on `main` is still going, and one whose run failed or was cancelled
   are each refused with a message that says which.
+- **DEP-18** `readOnly: true` installs a read-only instance (CTL-23): the
+  chart passes `--read-only`. Its `ClusterRole` is the kinds of DEP-2 with
+  `get`, `list` and `watch` and no other verb, without `events`, and with
+  `create` on `subjectaccessreviews` only when people sign in (not with
+  `insecureNoAuth` or `lanMode`). No `Role` or `RoleBinding` for Secrets
+  (DEP-3) is rendered, whatever `gitSecretNamespaces` lists, so no rule
+  anywhere lets the instance read a Secret; rendering fails when
+  `gitSecrets` names one. `readOnly` is `false` by default, and does not
+  change how people get in (DEP-7). A read-only release under another
+  release name shares no `ClusterRole`, `ClusterRoleBinding`, `Role` or
+  `RoleBinding` name with the release beside it.

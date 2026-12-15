@@ -594,6 +594,7 @@ const PUSH_BLOCKS = {
 // count rows by when a bulk action leaves them out (UI-27). null when it
 // can be changed.
 function block(w) {
+  if (w.readOnly) return { label: "Read-only instance", text: READ_ONLY_BLOCK };
   if (w.blocked) return { label: "Setup is not finished", text: w.blocked };
   if (!w.source.writable) {
     // What an operator made names its maker (DSC-20): it may well carry
@@ -1633,6 +1634,37 @@ export function withSetup(workloads, setup) {
   return workloads.map((w) => ({ ...w, blocked: "Finish setup first: Flux's image controllers are not installed" }));
 }
 
+// ---- a read-only instance (UI-34) ----
+
+const READ_ONLY_BLOCK = "This instance is read-only: nothing can be changed here";
+
+// readOnlyNotice is what the page says, on every view and for as long as it
+// is open, when the server is a read-only instance (UI-34): `label` beside
+// the user's name, `text` under the header. null for any other server.
+export function readOnlyNotice(me) {
+  if (!me || !me.readOnly) return null;
+  return {
+    label: "read-only",
+    text:
+      "This is a read-only instance of flux-retro: it shows what runs and what is new, and nothing can be changed here. " +
+      "The controller's reasons, the last commit, the push checks and the History are shown only by the instance that makes the changes.",
+  };
+}
+
+// withReadOnly marks every workload of a read-only instance as unchangeable
+// (UI-34), so that each control says why it is off. The server refuses the
+// writes whether or not the page offers them.
+export function withReadOnly(workloads, me) {
+  if (!readOnlyNotice(me)) return workloads;
+  return workloads.map((w) => ({ ...w, canWrite: false, readOnly: true }));
+}
+
+// historyEmpty is what the History says when it has no entries: why the
+// server has none to give, when it says so (UI-34), and `otherwise` if not.
+export function historyEmpty(unavailable, otherwise) {
+  return unavailable || otherwise;
+}
+
 // ---- sign-in ----
 
 // authBadge is what the page shows next to the user's name when there is no
@@ -1644,7 +1676,7 @@ export function authBadge(me) {
     return {
       mode,
       label: "LAN mode",
-      title: "Started with --lan-mode: there is no sign-in. Everyone who can reach this address is this user, with full access.",
+      title: `Started with --lan-mode: there is no sign-in. Everyone who can reach this address is this user, ${me.readOnly ? "and can change nothing here" : "with full access"}.`,
     };
   }
   if (mode === "none") {

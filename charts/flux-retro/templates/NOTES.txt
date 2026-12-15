@@ -1,5 +1,14 @@
 flux-retro {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
 
+{{- if .Values.readOnly }}
+
+READ-ONLY (readOnly=true): this instance shows the dashboard and changes
+nothing. It runs no controller, refuses every change, reads no Secret and
+contacts no Git host, so "access" below means seeing, never changing. It shows
+no reasons, last commits, push checks or History: the instance that makes the
+changes has those.
+{{- end }}
+
 {{- if .Values.insecureNoAuth }}
 
 !! AUTHENTICATION IS DISABLED (insecureNoAuth=true) !!
@@ -63,6 +72,9 @@ or, for everyone in a group:
   kubectl create rolebinding retro-edit -n <namespace> --clusterrole=edit --group=<{{ .Values.oidc.groupsPrefix }}group>
 {{- end }}
 
+{{- if .Values.readOnly }}
+{{- /* Nothing to say about Git credentials or annotations: it uses neither. */ -}}
+{{- else }}
 {{- if or .Values.gitSecretNamespaces .Values.gitSecrets }}
 {{- with .Values.gitSecretNamespaces }}
 Git credentials are read from any Secret in: {{ join ", " . }}
@@ -77,3 +89,4 @@ The Flux deploy key or token of each GitRepository needs write access.
 
 To automate a Deployment, StatefulSet, DaemonSet or CronJob, annotate it in Git:
   {{ .Values.annotationPrefix }}/automated: "true"
+{{- end }}

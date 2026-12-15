@@ -57,6 +57,10 @@ type Server struct {
 	// FluxInstances lists the flux-operator instances, to tailor setup
 	// instructions. nil means none.
 	FluxInstances func(ctx context.Context) []FluxInstance
+	// ReadOnly makes this a server that shows and never changes (WEB-29):
+	// every write is refused, no Secret is read and no Git host is asked
+	// anything. Such a server is given no Writer, Client or APIReader.
+	ReadOnly bool
 	// CanPush overrides the push check (GIT-17); nil uses gitops.CanPush.
 	CanPush func(ctx context.Context, url string, creds gitops.Credentials) gitops.PushCheck
 
@@ -86,8 +90,22 @@ func (s *Server) apis(ctx context.Context) APIs {
 	return s.APIs(ctx)
 }
 
+// controllerRunning is about the cluster's controller. A read-only server
+// has none of its own and waits for none: the instance beside it has it.
 func (s *Server) controllerRunning() bool {
-	return s.ControllerRunning == nil || s.ControllerRunning()
+	return s.ReadOnly || s.ControllerRunning == nil || s.ControllerRunning()
+}
+
+// errReadOnly is why a read-only server reads no Git credentials (WEB-29).
+var errReadOnly = errors.New("this instance of flux-retro is read-only: it reads no Git credentials")
+
+// credentials reads the Git credentials of a source. A read-only server has
+// nothing to read them with, and does not try (WEB-29).
+func (s *Server) credentials(ctx context.Context, src flux.Source) (gitops.Credentials, error) {
+	if s.ReadOnly || s.APIReader == nil {
+		return gitops.Credentials{}, errReadOnly
+	}
+	return flux.LoadCredentials(ctx, s.APIReader, src)
 }
 
 type pendingChange struct {
@@ -187,6 +205,11 @@ func (s *Server) api(mutating bool, h apiHandler) http.Handler {
 			writeError(w, fail(http.StatusUnauthorized, "Unauthenticated", "sign in at /auth/login"))
 			return
 		}
+		if mutating && s.ReadOnly {
+			// WEB-29: refused before anything is read, planned or cloned.
+			writeError(w, fail(http.StatusForbidden, "ReadOnly", "This instance of flux-retro is read-only: it changes nothing. Make the change in the instance that is not read-only."))
+			return
+		}
 		if mutating {
 			// AUTH-7
 			if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(sess.CSRF)) != 1 {
@@ -263,6 +286,9 @@ func (s *Server) visible(ctx context.Context, u auth.User) ([]Workload, error) {
 // canWrite reports whether the user may patch the workload's own object: a
 // Deployment (AUTHZ-2), or an object of any other kind (AUTHZ-6, AUTHZ-7).
 func (s *Server) canWrite(ctx context.Context, u auth.User, kind string, key types.NamespacedName) bool {
+	if s.ReadOnly {
+		return false // WEB-29: whatever the authorizer says
+	}
 	if kind == flux.KindDeployment {
 		return s.Authz.CanWrite(ctx, u, key.Namespace, key.Name)
 	}
@@ -287,6 +313,7 @@ func (s *Server) me(r *http.Request, u auth.User) (int, any, *apiError) {
 		"csrfToken":    sessionFrom(r.Context()).CSRF,
 		"authDisabled": s.Authn.Disabled(),
 		"authMode":     s.authMode(),
+		"readOnly":     s.ReadOnly,
 		"prefix":       s.Annotations.Key(""),
 	}, nil
 }
@@ -300,7 +327,9 @@ func (s *Server) listWorkloads(r *http.Request, u auth.User) (int, any, *apiErro
 	if list == nil {
 		list = []Workload{}
 	}
-	s.pushVerdicts(ctx, list)
+	if !s.ReadOnly {
+		s.pushVerdicts(ctx, list)
+	}
 	return http.StatusOK, map[string]any{"workloads": list, "generatedAt": s.clock()}, nil
 }
 

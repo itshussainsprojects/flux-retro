@@ -63,6 +63,8 @@ type options struct {
 	lanMode        bool
 	lanUser        string
 	lanHosts       string
+
+	readOnly bool
 }
 
 func main() {
@@ -99,6 +101,8 @@ func main() {
 	flag.BoolVar(&o.lanMode, "lan-mode", false, "No sign-in, for a network you trust: everyone who can reach the UI is one user with full access. Plain HTTP only. Requires --lan-hosts.")
 	flag.StringVar(&o.lanUser, "lan-user", "lan@localhost", "Identity used with --lan-mode, and the author of commits made in the UI.")
 	flag.StringVar(&o.lanHosts, "lan-hosts", "", "Comma-separated host names the UI is reached by in --lan-mode. Requests for any other name are refused.")
+
+	flag.BoolVar(&o.readOnly, "read-only", false, "Show the dashboard and change nothing: no controller runs, every write is refused, no Secret is read and no Git host is contacted. For a second instance beside the one that makes the changes.")
 
 	zapOpts := zap.Options{}
 	zapOpts.BindFlags(flag.CommandLine)
@@ -140,8 +144,10 @@ func run(o options) error {
 	if err != nil {
 		return err
 	}
-	if err := prepareWorkDir(o.workDir); err != nil {
-		return err
+	if !o.readOnly {
+		if err := prepareWorkDir(o.workDir); err != nil {
+			return err
+		}
 	}
 
 	scheme := runtime.NewScheme()
@@ -183,7 +189,6 @@ func run(o options) error {
 
 	ann := annotations.Config{Prefix: o.annotationPrefix, Legacy: o.legacyAnnotations}
 	bot := gitops.Identity{Name: o.gitAuthorName, Email: o.gitAuthorEmail}
-	writer := &gitops.Writer{Repos: &gitops.Repos{WorkDir: o.workDir, Bot: bot}, Annotations: ann}
 	store := &status.Store{}
 	cfg := controller.Config{
 		ScanAll:           o.scanMode == "all",
@@ -191,24 +196,43 @@ func run(o options) error {
 		ExcludeNamespaces: splitList(o.excludeNamespaces),
 	}
 
-	reconciler := &controller.Reconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Builder: flux.Builder{
-			Annotations: ann, ScanInterval: o.scanInterval, AutomationInterval: o.automationInterval, Bot: bot,
-		},
-		Config: cfg,
-		Writer: writer,
-		Status: store,
-		Events: eventSink{mgr.GetEventRecorderFor("flux-retro")},
+	server := &web.Server{
+		Reader:      mgr.GetClient(),
+		Annotations: ann,
+		Watches:     cfg.Watches,
+		Status:      store,
+		UI:          ui.FS(),
+		Log:         ctrl.Log.WithName("web"),
+
+		APIs:          cachedAPIs(apis, detect),
+		FluxInstances: fluxInstances(mgr.GetAPIReader()),
 	}
+
 	// CTL-13: without the Flux kinds there is nothing to watch. Serve the UI,
 	// which explains what is missing, and leave once the kinds appear so the
 	// process is restarted with its controller.
 	ctx, stop := context.WithCancel(ctrl.SetupSignalHandler())
 	defer stop()
-	controllerRunning := apis.Complete()
-	if controllerRunning {
+	controllerRunning := o.reconciles(apis)
+	writer := o.wire(server, mgr.GetClient(), mgr.GetAPIReader(), ann, bot)
+	server.ControllerRunning = func() bool { return controllerRunning }
+	switch {
+	case o.readOnly:
+		// CTL-23: no controller, no Git writer, and nothing that restarts
+		// the process for a controller it will never run.
+		log.Info("READ-ONLY: this instance shows the dashboard and changes nothing. No controller runs, no Secret is read and no Git host is contacted")
+	case controllerRunning:
+		reconciler := &controller.Reconciler{
+			Client:    mgr.GetClient(),
+			APIReader: mgr.GetAPIReader(),
+			Builder: flux.Builder{
+				Annotations: ann, ScanInterval: o.scanInterval, AutomationInterval: o.automationInterval, Bot: bot,
+			},
+			Config: cfg,
+			Writer: writer,
+			Status: store,
+			Events: eventSink{mgr.GetEventRecorderFor("flux-retro")},
+		}
 		reconciler.Helm, reconciler.Charts, reconciler.Instances = apis.Helm, apis.Charts, apis.Instances
 		if err := reconciler.SetupWithManager(mgr); err != nil {
 			return err
@@ -226,7 +250,7 @@ func run(o options) error {
 		if err != nil {
 			return err
 		}
-	} else {
+	default:
 		log.Info("SETUP MODE: Flux's image controllers are not installed; serving the setup guide only", "flux", apis.Flux, "images", apis.Images)
 		err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 			if flux.WaitForAPIs(ctx, detect, apiPollInterval) {
@@ -240,29 +264,14 @@ func run(o options) error {
 		}
 	}
 
-	server := &web.Server{
-		Reader:      mgr.GetClient(),
-		Client:      mgr.GetClient(),
-		APIReader:   mgr.GetAPIReader(),
-		Annotations: ann,
-		Watches:     cfg.Watches,
-		Status:      store,
-		Writer:      writer,
-		UI:          ui.FS(),
-		Log:         ctrl.Log.WithName("web"),
-
-		APIs:              cachedAPIs(apis, detect),
-		ControllerRunning: func() bool { return controllerRunning },
-		FluxInstances:     fluxInstances(mgr.GetAPIReader()),
-	}
 	switch {
 	case lan != nil:
-		log.Info("LAN MODE: THERE IS NO SIGN-IN. Everyone who can reach "+strings.Join(lan.Hosts(), ", ")+" acts as "+o.lanUser+" with full access",
+		log.Info("LAN MODE: THERE IS NO SIGN-IN. Everyone who can reach "+strings.Join(lan.Hosts(), ", ")+" acts as "+o.lanUser+" with "+o.access(),
 			"hosts", lan.Hosts(), "user", o.lanUser)
 		server.Authn = lan
 		server.Authz = authz.AllowAll{}
 	case o.insecureNoAuth:
-		log.Info("AUTHENTICATION IS DISABLED: every request acts as " + o.devUser + " with full access")
+		log.Info("AUTHENTICATION IS DISABLED: every request acts as " + o.devUser + " with " + o.access())
 		server.Authn = auth.NewNoAuth(o.devUser)
 		server.Authz = authz.AllowAll{}
 	default:
@@ -294,6 +303,35 @@ func run(o options) error {
 }
 
 const apiPollInterval = 15 * time.Second
+
+// reconciles says whether this process runs the controller: never when it
+// is read-only (CTL-23), and otherwise when the kinds it needs are served
+// (CTL-13).
+func (o options) reconciles(apis flux.APIs) bool {
+	return !o.readOnly && apis.Complete()
+}
+
+// access is what everyone has where there is no sign-in.
+func (o options) access() string {
+	if o.readOnly {
+		return "access to see everything and change nothing"
+	}
+	return "full access"
+}
+
+// wire gives the web server what it changes things with: a client that may
+// write, a reader of Secrets and the Git writer, which it returns. A
+// read-only instance gets none of them (CTL-23): its server is marked
+// read-only and there is no writer.
+func (o options) wire(s *web.Server, c client.Client, secrets client.Reader, ann annotations.Config, bot gitops.Identity) *gitops.Writer {
+	if o.readOnly {
+		s.ReadOnly = true
+		return nil
+	}
+	w := &gitops.Writer{Repos: &gitops.Repos{WorkDir: o.workDir, Bot: bot}, Annotations: ann}
+	s.Client, s.APIReader, s.Writer = c, secrets, w
+	return w
+}
 
 // cachedAPIs re-detects the served kinds at most every few seconds while
 // something is missing, and rarely once everything is there.

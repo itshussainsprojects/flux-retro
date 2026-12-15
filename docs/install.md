@@ -746,6 +746,72 @@ from your router or route it from a gateway that faces outside.
 
 `kubectl port-forward` keeps working in LAN mode.
 
+## A read-only instance
+
+A second flux-retro beside the first, on the same cluster, that shows the
+dashboard and cannot change anything. It is for looking: a view to leave
+open, or to give to people and tools that have no business committing. It
+also limits the blast radius should that instance be broken into: there is
+nothing in it to commit with, and nothing in its permissions to change the
+cluster with.
+
+```bash
+helm install flux-retro-view oci://ghcr.io/kingdonb/flux-retro/chart \
+  --namespace flux-retro-view --create-namespace \
+  --set readOnly=true \
+  --set insecureNoAuth=true
+
+kubectl -n flux-retro-view port-forward deploy/flux-retro-view 9080:9080
+```
+
+Then open <http://localhost:9080>. Give it a release name of its own, as
+here: two releases of the same name would share one ClusterRole. It works
+with sign-in too: set the `oidc` values as in
+[A real installation](#a-real-installation), with a redirect URL of its own,
+and each person sees the namespaces Kubernetes lets them see. Make it a
+Secret of its own, with a session key of its own, and never copy the first
+instance's: a session is whatever that key seals, so whoever takes the key
+from this instance could sign in to the other one as anyone, and change
+things there. A separate client at your identity provider is better too.
+
+What it cannot do:
+
+- **Reconcile.** It runs no controller: it creates, changes and deletes no
+  Flux object, records no Event and patches no annotation.
+- **Change anything through the page or the API.** Every such request is
+  refused with `403`, a dry run included, before anything is read or cloned.
+  Every row says it cannot be changed, whoever is looking.
+- **Read a Secret.** The chart gives it no Role for Secrets, whatever
+  `gitSecretNamespaces` says, and refuses to install with `gitSecrets` set.
+  It never holds your Git credentials.
+- **Reach your Git host.** It clones nothing and checks no push.
+- **Write to the cluster at all.** Its ClusterRole is `get`, `list` and
+  `watch` on the workloads and the Flux objects the dashboard reads, and
+  with sign-in the SubjectAccessReviews that ask Kubernetes about the
+  person. Nothing else.
+
+What it does not show, and why:
+
+- **The controller's reasons** for a row (why something was refused or is
+  waiting) and **the last commit**. The controller finds those while it
+  reconciles and keeps them in its own memory, and this instance runs no
+  controller. The instance that makes the changes shows them.
+- **Whether a repository can be pushed to.** Finding out takes the
+  credentials. Setup says on its Git step that it was not checked.
+- **History.** It is read from the Git log, with the same credentials. The
+  History view is empty and says so.
+
+Everything else is there: what runs, what is tracked and automated, the
+latest tags Flux has found, locks, and whether what runs is what Git says.
+The page says `read-only` next to the user name, and under the header what
+is missing.
+
+It is no stricter about who gets in than any other instance. With
+`insecureNoAuth` the listener is bound to loopback in the pod, and with
+sign-in or `lanMode` the rules are the ones above. What it shows is the
+names, images and versions of what your cluster runs: decide who may see
+that as you would for the first instance.
+
 ## Give people access
 
 flux-retro has no users, roles or permissions of its own. It asks Kubernetes
@@ -980,6 +1046,7 @@ Set these with `--set`, in a values file, or under `values:` in a HelmRelease.
 | `hostAliases` | none | Fixed addresses for names, in the pod alone: for an issuer whose name resolves, inside the cluster, to an address the pod cannot reach. See [The values](#4-the-values). |
 | `lanMode.enabled`, `lanMode.user`, `lanMode.hosts` | off | No sign-in, served through the route or ingress, on a network you trust. See [LAN mode](#lan-mode). |
 | `insecureNoAuth`, `devUser` | `false` | No login; reachable by port-forward only. For a first look. |
+| `readOnly` | `false` | The dashboard and nothing else: no controller, no change, no Secret read, no Git host contacted. For a second release beside the first. See [A read-only instance](#a-read-only-instance). |
 | `extraArgs` | none | Extra command-line flags. |
 
 flux-retro runs one replica, on purpose. Do not scale it.

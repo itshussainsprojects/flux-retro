@@ -22,6 +22,10 @@ const (
 	defaultHistory = 50
 )
 
+// historyReadOnly is what a read-only instance says in place of a history
+// (WEB-29).
+const historyReadOnly = "History is not available on a read-only instance: it is read from Git, with credentials this instance does not hold. See it in the instance that makes the changes."
+
 // HistoryEntry is one of flux-retro's commits (WEB-14).
 type HistoryEntry struct {
 	Commit     string          `json:"commit"`
@@ -86,7 +90,7 @@ func (s *Server) log(ctx context.Context, src flux.Source) ([]gitops.LogEntry, e
 	if ok && s.clock().Sub(c.at) < logTTL {
 		return c.entries, c.err
 	}
-	creds, err := flux.LoadCredentials(ctx, s.APIReader, src)
+	creds, err := s.credentials(ctx, src)
 	var entries []gitops.LogEntry
 	if err == nil {
 		entries, err = s.Writer.Repos.Log(ctx, ref, creds, logDepth)
@@ -200,6 +204,11 @@ func (s *Server) history(r *http.Request, u auth.User) (int, any, *apiError) {
 			return 0, nil, fail(http.StatusBadRequest, "BadRequest", "limit must be between 1 and %d", logDepth)
 		}
 		limit = n
+	}
+	if s.ReadOnly {
+		// WEB-29: the history is the Git log, which is read with the
+		// credentials a read-only instance does not have.
+		return http.StatusOK, map[string]any{"entries": []HistoryEntry{}, "errors": []any{}, "unavailable": historyReadOnly}, nil
 	}
 	list, err := s.visible(ctx, u)
 	if err != nil {
