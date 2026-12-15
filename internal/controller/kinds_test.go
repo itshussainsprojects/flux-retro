@@ -581,3 +581,38 @@ func TestWakeAndRefusalByKind(t *testing.T) {
 
 	})
 }
+
+// Spec: DSC-21 — an annotation put by hand on a controller of a Flux that
+// `flux bootstrap` installed leads to no commit, and the status says why.
+func TestBootstrappedFluxIsNotWritten(t *testing.T) {
+	const file = "apps/gotk-components.yaml"
+	m := strings.Replace(kindManifest("Deployment", "source-controller", podinfoImage),
+		"metadata:\n", "metadata:\n  labels:\n    app.kubernetes.io/part-of: flux\n", 1)
+	e := newEnv(t, map[string]string{file: m})
+	var d appsv1.Deployment
+	key := client.ObjectKey{Namespace: "default", Name: "source-controller"}
+	if err := e.c.Get(context.Background(), key, &d); err != nil {
+		t.Fatal(err)
+	}
+	if d.Labels[flux.PartOfLabel] != "flux" {
+		t.Fatalf("labels = %v", d.Labels)
+	}
+	// kubectl annotate, not a commit.
+	d.Annotations = map[string]string{P + "automated": "true"}
+	if err := e.c.Update(context.Background(), &d); err != nil {
+		t.Fatal(err)
+	}
+	seed := e.remote.Commits()
+	e.reconcile()
+
+	st := e.status("source-controller")
+	if len(st.Reasons) != 1 || st.Reasons[0].Reason != flux.ReasonFluxBootstrap || !strings.Contains(st.Reasons[0].Message, "flux bootstrap") {
+		t.Fatalf("DSC-21 status = %+v", st)
+	}
+	if e.remote.Commits() != seed || strings.Contains(e.remote.File(file), "$imagepolicy") || len(e.automations()) != 0 {
+		t.Fatalf("DSC-21 Git was written: commits %d -> %d", seed, e.remote.Commits())
+	}
+	if e.cloned() {
+		t.Error("DSC-21 the repository was cloned")
+	}
+}

@@ -42,7 +42,12 @@ const (
 	ReasonUnsupportedSource   = "UnsupportedSource"
 	ReasonUnsupportedRef      = "UnsupportedRef"
 	ReasonUnsupportedProvider = "UnsupportedProvider"
+	ReasonFluxBootstrap       = "FluxBootstrap"
 )
+
+// PartOfLabel is the label `flux bootstrap` puts, with the value "flux", on
+// every controller in gotk-components.yaml (DSC-21).
+const PartOfLabel = "app.kubernetes.io/part-of"
 
 // Source is where a workload comes from.
 type Source struct {
@@ -184,6 +189,12 @@ func Discover(ctx context.Context, c client.Reader, obj client.Object) (Source, 
 		return refuse(s, ReasonUnmanaged, "made by %s %s, not declared in Git", owner.Kind, owner.Name), nil
 	}
 	labels := obj.GetLabels()
+	// DSC-21: Flux's own controllers, as `flux bootstrap` applies them, are
+	// upgraded together by bootstrapping again, not one image at a time.
+	if labels[PartOfLabel] == "flux" && labels[KustomizeNameLabel] != "" {
+		return refuse(s, ReasonFluxBootstrap,
+			"part of Flux, installed by flux bootstrap: run flux bootstrap again to upgrade it, with the other controllers and the CRDs"), nil
+	}
 	var hr *helmv2.HelmRelease
 	if name := labels[HelmNameLabel]; name != "" {
 		var err error

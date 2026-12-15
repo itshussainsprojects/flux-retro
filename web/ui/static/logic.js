@@ -36,6 +36,8 @@ const SOURCE_REASONS = {
   DigestPinned: "Pinned by digest: there is no version in Git to follow",
   VersionUnset: "No version is pinned in Git",
   UnsupportedRegistry: "Flux is installed from a registry whose releases flux-retro does not follow",
+  // DSC-21: one controller of a bootstrapped Flux is not upgraded alone.
+  FluxBootstrap: "Part of Flux, installed by flux bootstrap: run flux bootstrap again to upgrade it",
 };
 
 export function shortSHA(sha) {

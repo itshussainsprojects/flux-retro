@@ -1566,6 +1566,22 @@ test("UI-27 UI-4 DSC-20 a row an operator made is left out as made by it, not as
   assert.equal(writeBlock(made), "Made by Prometheus k8s, not declared in Git");
 });
 
+test("UI-27 UI-4 DSC-21 Flux's bootstrapped controllers are left out as one reason", () => {
+  const boot = (name) =>
+    untracked({
+      name,
+      namespace: "flux-system",
+      source: { writable: false, reason: "FluxBootstrap", message: "part of Flux, installed by flux bootstrap" },
+    });
+  const { items, left } = trackCandidates(rows([boot("source-controller"), boot("kustomize-controller"), untracked()]));
+  assert.deepEqual(items.map((i) => i.w.name), ["podinfo"]);
+  assert.deepEqual(leftOut(left).reasons, [
+    { label: "Part of Flux, installed by flux bootstrap: run flux bootstrap again to upgrade it", count: 2 },
+  ]);
+  assert.equal(writeBlock(boot("source-controller")), "Part of Flux, installed by flux bootstrap: run flux bootstrap again to upgrade it");
+  assert.equal(automateCell(boot("source-controller")).kind, "none");
+});
+
 test("UI-27 a row that can be tracked gets a checkbox, as a row with an update has", () => {
   assert.deepEqual(rowPicks(untracked()), ["default/podinfo"]);
   assert.deepEqual(rowPicks(workload()), ["default/podinfo"], "UI-10: an update to release by hand");

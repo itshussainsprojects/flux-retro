@@ -300,6 +300,63 @@ func TestDiscoverByKind(t *testing.T) {
 	})
 }
 
+// Spec: DSC-21 — a controller of a Flux that `flux bootstrap` installed is
+// not written back: Flux is upgraded by bootstrapping again.
+func TestBootstrappedFluxIsNotWritten(t *testing.T) {
+	ctx := context.Background()
+	gr := fluxtest.GitRepository("https://example.com/fleet.git", sha)
+	ks := fluxtest.Kustomization("./apps", sha)
+	hr := fluxtest.HelmRelease(t, releaseManifest)
+	c := fake.NewClientBuilder().WithScheme(fluxtest.Scheme()).WithObjects(gr, ks, hr).Build()
+	source := func(t *testing.T, obj client.Object) flux.Source {
+		t.Helper()
+		src, err := flux.ForPods(obj).Discover(ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return src
+	}
+	partOf := func(obj client.Object, value string) client.Object {
+		labels := obj.GetLabels()
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		labels[flux.PartOfLabel] = value
+		obj.SetLabels(labels)
+		return obj
+	}
+
+	t.Run("DSC-21 a controller from gotk-components.yaml has no source", func(t *testing.T) {
+		// As gotk-components.yaml labels it, applied by a Kustomization.
+		obj := partOf(fluxtest.Object(t, podManifest("Deployment", "flux-system", "source-controller")), "flux")
+		src := source(t, obj)
+		if src.Writable() || src.Reason != flux.ReasonFluxBootstrap || !strings.Contains(src.Message, "flux bootstrap") {
+			t.Fatalf("src = %+v", src)
+		}
+	})
+	t.Run("DSC-21 its annotations are still read", func(t *testing.T) {
+		obj := partOf(fluxtest.Object(t, podManifest("Deployment", "flux-system", "source-controller")), "flux")
+		obj.SetAnnotations(map[string]string{"flux-retro.dev/automated": "true"})
+		intent, err := flux.ForPods(obj).Intent(ctx, c)
+		if err != nil || intent["flux-retro.dev/automated"] != "true" {
+			t.Fatalf("intent = %v, %v", intent, err)
+		}
+	})
+	t.Run("DSC-21 part of something else is written back as ever", func(t *testing.T) {
+		if src := source(t, partOf(fluxtest.Object(t, podManifest("Deployment", "shop", "web")), "shop")); !src.Writable() {
+			t.Fatalf("src = %+v", src)
+		}
+	})
+	t.Run("DSC-21 not applied by a Kustomization, it is Unmanaged as before", func(t *testing.T) {
+		// `flux install`: nothing in Git applies it.
+		obj := fluxtest.Object(t, podManifest("Deployment", "flux-system", "source-controller"))
+		obj.SetLabels(map[string]string{flux.PartOfLabel: "flux"})
+		if src := source(t, obj); src.Reason != flux.ReasonUnmanaged {
+			t.Fatalf("src = %+v", src)
+		}
+	})
+}
+
 // Spec: DSC-17 — workloads of different kinds that one release renders share
 // a place in its values as two Deployments do.
 func TestSharedLinesByKind(t *testing.T) {

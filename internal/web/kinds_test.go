@@ -1006,3 +1006,48 @@ func TestReleaseRenderingKindsTheUserMayNotSee(t *testing.T) {
 		}
 	})
 }
+
+// Spec: DSC-21 WEB-25 UI-27 — a controller of a Flux that `flux bootstrap`
+// installed is a row that cannot be changed, and tracking many leaves it out.
+func TestBootstrappedFluxRow(t *testing.T) {
+	e := newEnv(t)
+	// As gotk-components.yaml declares it, committed and applied by a
+	// Kustomization.
+	m := strings.Replace(manifest("source-controller", "default", "ghcr.io/fluxcd/source-controller:v1.4.1"),
+		"metadata:\n", "metadata:\n  labels:\n    app.kubernetes.io/part-of: flux\n", 1)
+	e.remote.Push("add flux", map[string]string{"apps/gotk-components.yaml": m})
+	d := fluxtest.Deployment(t, m)
+	if d.Labels[flux.PartOfLabel] != "flux" {
+		t.Fatalf("labels = %v", d.Labels)
+	}
+	if err := e.c.Create(t.Context(), d); err != nil {
+		t.Fatal(err)
+	}
+	fluxtest.Sync(t, e.c, e.remote.SHA())
+
+	t.Run("DSC-21 the row says Flux was installed by flux bootstrap", func(t *testing.T) {
+		w, ok := e.row("jane", flux.KindDeployment, "default", "source-controller")
+		if !ok || w.Source.Writable || w.Source.Reason != flux.ReasonFluxBootstrap || !strings.Contains(w.Source.Message, "flux bootstrap") {
+			t.Fatalf("row = %+v", w.Source)
+		}
+	})
+	t.Run("DSC-21 it is not tracked or automated from here", func(t *testing.T) {
+		n := e.remote.Commits()
+		for _, automated := range []bool{false, true} {
+			r := e.do("PUT", auto("source-controller"), "jane", map[string]any{"automated": automated})
+			if r.status != http.StatusConflict || r.errorCode(t) != flux.ReasonFluxBootstrap {
+				t.Errorf("automated %v: %d %s", automated, r.status, r.body)
+			}
+		}
+		if e.remote.Commits() != n {
+			t.Fatal("a commit was made")
+		}
+	})
+	t.Run("DSC-21 WEB-25 tracking many refuses it", func(t *testing.T) {
+		n := e.remote.Commits()
+		r := e.do("POST", "/api/v1/tracks", "jane", tracks(named("default", "plain"), named("default", "source-controller")))
+		if r.status != http.StatusConflict || r.errorCode(t) != flux.ReasonFluxBootstrap || e.remote.Commits() != n {
+			t.Fatalf("%d %s", r.status, r.body)
+		}
+	})
+}
