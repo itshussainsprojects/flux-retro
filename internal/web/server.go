@@ -392,11 +392,17 @@ func kindOf(raw string) (string, *apiError) {
 // AUTHZ-2). Workloads the caller cannot see are indistinguishable from ones
 // that do not exist.
 func (s *Server) resolve(r *http.Request, u auth.User) (*subject, *apiError) {
+	return s.resolveFor(r, u, false)
+}
+
+// resolveFor is resolve. With undo, a workload whose annotations and markers
+// may only be taken out is found too (DSC-21).
+func (s *Server) resolveFor(r *http.Request, u auth.User, undo bool) (*subject, *apiError) {
 	kind, e := kindOf(r.URL.Query().Get("kind"))
 	if e != nil {
 		return nil, e
 	}
-	return s.lookup(r.Context(), u, kind, types.NamespacedName{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")})
+	return s.lookupFor(r.Context(), u, kind, types.NamespacedName{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}, undo)
 }
 
 // find reads the workload of a kind. It is nil when there is none: no such
@@ -425,6 +431,12 @@ func (s *Server) find(ctx context.Context, kind string, key types.NamespacedName
 }
 
 func (s *Server) lookup(ctx context.Context, u auth.User, kind string, key types.NamespacedName) (*subject, *apiError) {
+	return s.lookupFor(ctx, u, kind, key, false)
+}
+
+// lookupFor is lookup. With undo, a workload whose annotations and markers
+// may only be taken out is found too (DSC-21).
+func (s *Server) lookupFor(ctx context.Context, u auth.User, kind string, key types.NamespacedName, undo bool) (*subject, *apiError) {
 	notFound := fail(http.StatusNotFound, "NotFound", "no %s %s", kind, key)
 
 	if (s.Watches != nil && !s.Watches(key.Namespace)) || !s.Authz.CanViewKind(ctx, u, kind, key.Namespace) {
@@ -452,7 +464,7 @@ func (s *Server) lookup(ctx context.Context, u auth.User, kind string, key types
 		return nil, fail(http.StatusForbidden, "Forbidden",
 			"you may not change HelmRelease %s, which renders %s %s (needs permission to patch it)", hr, kind, key)
 	}
-	if !src.Writable() {
+	if !src.Writable() && !(undo && src.Undoable) {
 		return nil, fail(http.StatusConflict, src.Reason, "%s", src.Message)
 	}
 	// DSC-11: with no pinned version in Git there is nothing to change.
@@ -827,7 +839,9 @@ func isLocked(cfg annotations.Config, wanted map[string]string) bool {
 }
 
 func (s *Server) untrack(r *http.Request, u auth.User) (int, any, *apiError) {
-	sub, e := s.resolve(r, u)
+	// DSC-21: what an earlier release put on Flux's own controllers can
+	// still be taken out.
+	sub, e := s.resolveFor(r, u, true)
 	if e != nil {
 		return 0, nil, e
 	}

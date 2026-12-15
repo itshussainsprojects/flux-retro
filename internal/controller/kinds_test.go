@@ -616,3 +616,61 @@ func TestBootstrappedFluxIsNotWritten(t *testing.T) {
 		t.Error("DSC-21 the repository was cloned")
 	}
 }
+
+// Spec: DSC-21 FLX-14 — a marker a release before 0.3.1 committed on a
+// controller of a bootstrapped Flux is taken out once it is no longer
+// wanted, and its policy is then pruned. While it is wanted, nothing is
+// written.
+func TestBootstrappedFluxMarkerIsTakenOut(t *testing.T) {
+	const file = "apps/gotk-components.yaml"
+	const policy = "source-controller-app"
+	booted := func(image string, ann ...string) string {
+		return strings.Replace(manifest("source-controller", image, ann...),
+			"metadata:\n", "metadata:\n  labels:\n    app.kubernetes.io/part-of: flux\n", 1)
+	}
+	mark := ` # {"$imagepolicy": "default:` + policy + `"}`
+	// As 0.3.0 left it: automated, with a marker in Git and the policy
+	// marked.
+	e := newEnv(t, map[string]string{file: booted(podinfoImage+mark, automated)})
+	e.reconcile()
+	pol, ok := e.policies()[policy]
+	if !ok {
+		t.Fatalf("setup: policies = %v", e.policies())
+	}
+	patch := client.MergeFrom(pol.DeepCopy())
+	if pol.Annotations == nil {
+		pol.Annotations = map[string]string{}
+	}
+	pol.Annotations[e.r.Builder.MarkedKey()] = "true"
+	if err := e.c.Patch(context.Background(), &pol, patch); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("DSC-21 while it is automated, nothing is written", func(t *testing.T) {
+		seed := e.remote.Commits()
+		e.reconcile()
+		if e.remote.Commits() != seed || !strings.Contains(e.remote.File(file), "$imagepolicy") {
+			t.Fatalf("commits %d -> %d:\n%s", seed, e.remote.Commits(), e.remote.File(file))
+		}
+		if st := e.status("source-controller"); len(st.Reasons) != 1 || st.Reasons[0].Reason != flux.ReasonFluxBootstrap {
+			t.Fatalf("status = %+v", st)
+		}
+		if len(e.automations()) != 0 {
+			t.Error("an automation was made for it")
+		}
+	})
+	t.Run("DSC-21 FLX-14 once untracked, the marker is removed and the policy pruned", func(t *testing.T) {
+		// The annotation is taken out, the marker left behind.
+		e.push(map[string]string{file: booted(podinfoImage + mark)})
+		e.sync(file)
+		e.reconcile()
+		if strings.Contains(e.remote.File(file), "$imagepolicy") {
+			t.Fatalf("marker left behind:\n%s", e.remote.File(file))
+		}
+		e.sync(file)
+		e.reconcile()
+		if len(e.policies()) != 0 || len(e.repos()) != 0 || len(e.automations()) != 0 {
+			t.Fatalf("objects left behind: %v", e.policies())
+		}
+	})
+}

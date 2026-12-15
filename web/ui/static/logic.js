@@ -653,6 +653,13 @@ export function pushBlock(w) {
   return b && b.push ? { label: b.label, text: b.text } : null;
 }
 
+// undoOnly says that a row whose source cannot be written to was tracked by
+// an earlier release and can still be untracked (DSC-21): that only takes
+// out what flux-retro put in Git.
+function undoOnly(w) {
+  return !!w.source.undoable && !!w.tracked && !!w.canWrite && !w.blocked && !w.pending;
+}
+
 // controls decides which controls are usable for a workload, and when one is
 // not, why.
 export function controls(w) {
@@ -671,7 +678,7 @@ export function controls(w) {
     automate: { ...usable(unscannable || (w.automated ? "" : led || own)), checked: !!w.automated || (w.pending && w.pending.action === "automate") },
     policy: usable(w.tracked ? "" : "Track the workload first"),
     track: usable(w.tracked ? "" : led),
-    untrack: usable(),
+    untrack: undoOnly(w) ? { enabled: true, reason: "" } : usable(),
     lock: usable(),
     update: {},
   };

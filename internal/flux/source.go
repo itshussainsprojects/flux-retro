@@ -77,6 +77,10 @@ type Source struct {
 	// ReleaseFailed is helm-controller's message when the HelmRelease has
 	// failed: it is then not in sync, and not on its way there (DSC-16).
 	ReleaseFailed string
+	// Undoable is set on a FluxBootstrap source that could otherwise be
+	// written back: flux-retro's annotations and markers may still be taken
+	// out of it, and nothing else written (DSC-21).
+	Undoable bool
 }
 
 // Applied reports whether the Kustomization has applied the revision the
@@ -85,6 +89,10 @@ func (s Source) Applied() bool { return s.SHA != "" && s.AppliedSHA == s.SHA }
 
 // Writable reports whether the workload can be written back to Git.
 func (s Source) Writable() bool { return s.Reason == "" }
+
+// CanUndo reports whether flux-retro's annotations and markers can be taken
+// out of the workload's manifest in Git (DSC-21).
+func (s Source) CanUndo() bool { return s.Writable() || s.Undoable }
 
 // Pusher is the GitRepository whose URL and credentials commits are pushed
 // with: the one the workload is applied from, unless DSC-15 found another.
@@ -191,9 +199,18 @@ func Discover(ctx context.Context, c client.Reader, obj client.Object) (Source, 
 	labels := obj.GetLabels()
 	// DSC-21: Flux's own controllers, as `flux bootstrap` applies them, are
 	// upgraded together by bootstrapping again, not one image at a time.
+	// What a release before 0.3.1 put there can still be taken out, so the
+	// source is traced all the same.
 	if labels[PartOfLabel] == "flux" && labels[KustomizeNameLabel] != "" {
-		return refuse(s, ReasonFluxBootstrap,
-			"part of Flux, installed by flux bootstrap: run flux bootstrap again to upgrade it, with the other controllers and the CRDs"), nil
+		t, err := trace(ctx, c, s, labels, true)
+		if err != nil {
+			return t, err
+		}
+		undoable := t.Writable()
+		t = refuse(t, ReasonFluxBootstrap,
+			"part of Flux, installed by flux bootstrap: run flux bootstrap again to upgrade it, with the other controllers and the CRDs")
+		t.Undoable = undoable
+		return t, nil
 	}
 	var hr *helmv2.HelmRelease
 	if name := labels[HelmNameLabel]; name != "" {

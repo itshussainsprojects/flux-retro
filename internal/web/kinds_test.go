@@ -1050,4 +1050,39 @@ func TestBootstrappedFluxRow(t *testing.T) {
 			t.Fatalf("%d %s", r.status, r.body)
 		}
 	})
+
+	t.Run("DSC-21 WEB-5 what a release before 0.3.1 put on one can be taken out", func(t *testing.T) {
+		const file = "apps/notify.yaml"
+		boot := func(image string, ann ...string) string {
+			return strings.Replace(manifest("notify-controller", "default", image, ann...),
+				"metadata:\n", "metadata:\n  labels:\n    app.kubernetes.io/part-of: flux\n", 1)
+		}
+		plain := boot("ghcr.io/fluxcd/notification-controller:v1.4.0")
+		old := boot(`ghcr.io/fluxcd/notification-controller:v1.4.0 # {"$imagepolicy": "default:notify-controller-app"}`, P+`automated: "true"`)
+		e.remote.Push("as 0.3.0 left it", map[string]string{file: old})
+		d := fluxtest.Deployment(t, old)
+		if err := e.c.Create(t.Context(), d); err != nil {
+			t.Fatal(err)
+		}
+		fluxtest.Sync(t, e.c, e.remote.SHA())
+
+		w, ok := e.row("jane", flux.KindDeployment, "default", "notify-controller")
+		if !ok || w.Source.Writable || w.Source.Reason != flux.ReasonFluxBootstrap || !w.Source.Undoable {
+			t.Fatalf("row = %+v", w.Source)
+		}
+		n := e.remote.Commits()
+		if r := e.do("PUT", auto("notify-controller"), "jane", map[string]any{"automated": false}); r.status != http.StatusConflict {
+			t.Errorf("stop automating: %d %s", r.status, r.body)
+		}
+		if e.remote.Commits() != n {
+			t.Fatal("a commit was made")
+		}
+		r := e.do("DELETE", auto("notify-controller"), "jane", nil)
+		if r.status != http.StatusAccepted {
+			t.Fatalf("untrack: %d %s", r.status, r.body)
+		}
+		if got := e.remote.File(file); got != plain {
+			t.Fatalf("remote file:\n%s", got)
+		}
+	})
 }

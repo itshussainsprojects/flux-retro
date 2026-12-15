@@ -1582,6 +1582,18 @@ test("UI-27 UI-4 DSC-21 Flux's bootstrapped controllers are left out as one reas
   assert.equal(automateCell(boot("source-controller")).kind, "none");
 });
 
+test("UI-4 DSC-21 a controller of a bootstrapped Flux that an earlier release tracked can be untracked, and nothing else", () => {
+  const source = { writable: false, reason: "FluxBootstrap", message: "part of Flux, installed by flux bootstrap", undoable: true };
+  const old = workload({ name: "source-controller", namespace: "flux-system", automated: true, source });
+  const a = detailView(old).actions;
+  assert.equal(a.track.label, "Untrack");
+  assert.equal(a.track.enabled, true);
+  for (const k of ["automate", "lock", "policy"]) assert.equal(a[k].enabled, false, k);
+  assert.equal(controls({ ...old, canWrite: false }).untrack.enabled, false, "read-only for the user");
+  assert.equal(controls({ ...old, source: { ...source, undoable: false } }).untrack.enabled, false, "no source to push to");
+  assert.equal(controls({ ...old, tracked: false }).untrack.enabled, false, "nothing to take out");
+});
+
 test("UI-27 a row that can be tracked gets a checkbox, as a row with an update has", () => {
   assert.deepEqual(rowPicks(untracked()), ["default/podinfo"]);
   assert.deepEqual(rowPicks(workload()), ["default/podinfo"], "UI-10: an update to release by hand");

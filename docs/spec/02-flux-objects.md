@@ -42,7 +42,13 @@ How a workload is traced back to the Git repository that declares it.
   that moved one controller's image would set it apart from the rest, and
   the next bootstrap would write over it. Such a workload has no source,
   with reason `FluxBootstrap`, and a message that says so. It can be
-  tracked as DSC-1 says and is never written back. A FluxInstance's
+  tracked as DSC-1 says and is never written back, with one exception: a
+  release before 0.3.1 may have put flux-retro's annotations and markers
+  on it. Those can still be taken out, so that Flux's automation stops
+  moving its image and its policy can be pruned. The controller removes a
+  marker that is no longer wanted, and untracking it (WEB-5) commits as it
+  would for any workload whose source can be pushed to. Nothing else is
+  written for it: not tracking, not automating, not a marker. A FluxInstance's
   controllers are DSC-12's, and a controller that no Kustomization applies
   is `Unmanaged` as before.
 - **DSC-3** The Kustomization's `spec.sourceRef` must be a `GitRepository`
