@@ -431,7 +431,7 @@ branch, in 0.4.0.
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 234 numbered requirements, each cited by at least one test.
+of truth: 235 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests
