@@ -34,6 +34,23 @@ How a workload is traced back to the Git repository that declares it.
   the message names the owner's kind and name. It can be tracked as DSC-1
   says and is never written back. Flux and Helm set no owner reference on
   what they apply.
+- **DSC-21** A pod workload labelled `app.kubernetes.io/part-of: flux` that
+  carries the labels of DSC-1 is a controller of a Flux that `flux
+  bootstrap` installed: the Kustomization applies it from
+  `gotk-components.yaml`. Flux is upgraded by running `flux bootstrap`
+  again, which writes every controller and the CRDs together. A commit
+  that moved one controller's image would set it apart from the rest, and
+  the next bootstrap would write over it. Such a workload has no source,
+  with reason `FluxBootstrap`, and a message that says so. It can be
+  tracked as DSC-1 says and is never written back, with one exception: a
+  release before 0.3.1 may have put flux-retro's annotations and markers
+  on it. Those can still be taken out, so that Flux's automation stops
+  moving its image and its policy can be pruned. The controller removes a
+  marker that is no longer wanted, and untracking it (WEB-5) commits as it
+  would for any workload whose source can be pushed to. Nothing else is
+  written for it: not tracking, not automating, not a marker. A FluxInstance's
+  controllers are DSC-12's, and a controller that no Kustomization applies
+  is `Unmanaged` as before.
 - **DSC-3** The Kustomization's `spec.sourceRef` must be a `GitRepository`
   (namespace defaulting to the Kustomization's). Anything else is reason
   `UnsupportedSource`.

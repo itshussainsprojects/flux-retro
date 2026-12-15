@@ -517,7 +517,9 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		return err
 	}
 	w.source = &src
-	if !src.Writable() {
+	// DSC-21: a marker an earlier release put on Flux's own controller may
+	// still be taken out; nothing may be added.
+	if !src.Writable() && !(src.Undoable && onlyRemovals(changes)) {
 		w.report.Add("", src.Reason, src.Message)
 		return nil
 	}
@@ -648,6 +650,15 @@ func (r *Reconciler) converge(ctx context.Context, p *pass, w *workload) error {
 		w.newlyMarked = w.newlyMarked || ch.Present
 	}
 	return nil
+}
+
+func onlyRemovals(changes []gitops.MarkerChange) bool {
+	for _, ch := range changes {
+		if ch.Present {
+			return false
+		}
+	}
+	return true
 }
 
 // followPushes asks source-controller to fetch what Flux's automation has

@@ -71,9 +71,12 @@ type Workload struct {
 
 // Source is where a workload is declared.
 type Source struct {
-	Writable      bool   `json:"writable"`
-	Reason        string `json:"reason,omitempty"`
-	Message       string `json:"message,omitempty"`
+	Writable bool   `json:"writable"`
+	Reason   string `json:"reason,omitempty"`
+	Message  string `json:"message,omitempty"`
+	// Undoable says that, though nothing else can be written, flux-retro's
+	// annotations and markers can still be taken out (DSC-21).
+	Undoable      bool   `json:"undoable,omitempty"`
 	Kustomization string `json:"kustomization,omitempty"`
 	GitRepository string `json:"gitRepository,omitempty"`
 	// PushWith is the GitRepository whose credentials commits are pushed
@@ -347,7 +350,7 @@ func (inv *Inventory) build(ctx context.Context, wl *flux.Workload,
 	w := Workload{
 		Namespace: wl.Namespace(), Name: wl.Name(), Kind: wl.Kind, Follows: wl.Follows, InSync: src.InSync,
 		Source: Source{
-			Writable: src.Writable(), Reason: src.Reason, Message: src.Message,
+			Writable: src.Writable(), Reason: src.Reason, Message: src.Message, Undoable: src.Undoable,
 			URL: gitops.Redact(src.URL), Branch: src.Branch, Path: src.Locate.Path, Applied: src.AppliedSHA,
 			ReleaseFailed: src.ReleaseFailed, repo: src.RepoRef(), src: src,
 		},

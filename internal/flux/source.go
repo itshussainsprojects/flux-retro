@@ -42,7 +42,12 @@ const (
 	ReasonUnsupportedSource   = "UnsupportedSource"
 	ReasonUnsupportedRef      = "UnsupportedRef"
 	ReasonUnsupportedProvider = "UnsupportedProvider"
+	ReasonFluxBootstrap       = "FluxBootstrap"
 )
+
+// PartOfLabel is the label `flux bootstrap` puts, with the value "flux", on
+// every controller in gotk-components.yaml (DSC-21).
+const PartOfLabel = "app.kubernetes.io/part-of"
 
 // Source is where a workload comes from.
 type Source struct {
@@ -72,6 +77,10 @@ type Source struct {
 	// ReleaseFailed is helm-controller's message when the HelmRelease has
 	// failed: it is then not in sync, and not on its way there (DSC-16).
 	ReleaseFailed string
+	// Undoable is set on a FluxBootstrap source that could otherwise be
+	// written back: flux-retro's annotations and markers may still be taken
+	// out of it, and nothing else written (DSC-21).
+	Undoable bool
 }
 
 // Applied reports whether the Kustomization has applied the revision the
@@ -184,6 +193,21 @@ func Discover(ctx context.Context, c client.Reader, obj client.Object) (Source, 
 		return refuse(s, ReasonUnmanaged, "made by %s %s, not declared in Git", owner.Kind, owner.Name), nil
 	}
 	labels := obj.GetLabels()
+	// DSC-21: Flux's own controllers, as `flux bootstrap` applies them, are
+	// upgraded together by bootstrapping again, not one image at a time.
+	// What a release before 0.3.1 put there can still be taken out, so the
+	// source is traced all the same.
+	if labels[PartOfLabel] == "flux" && labels[KustomizeNameLabel] != "" {
+		t, err := trace(ctx, c, s, labels, true)
+		if err != nil {
+			return t, err
+		}
+		undoable := t.Writable()
+		t = refuse(t, ReasonFluxBootstrap,
+			"part of Flux, installed by flux bootstrap: run flux bootstrap again to upgrade it, with the other controllers and the CRDs")
+		t.Undoable = undoable
+		return t, nil
+	}
 	var hr *helmv2.HelmRelease
 	if name := labels[HelmNameLabel]; name != "" {
 		var err error

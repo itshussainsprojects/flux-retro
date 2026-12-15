@@ -715,13 +715,15 @@ func nothingToPush(list []Workload) (detail string, fixes []Fix) {
 	if len(list) == 0 {
 		return "No workload is visible to you yet, so there is nothing to check.", []Fix{manageable}
 	}
-	var helm, unmanaged, other int
+	var helm, unmanaged, boot, other int
 	for _, w := range list {
 		switch w.Source.Reason {
 		case flux.ReasonHelmManaged:
 			helm++
 		case flux.ReasonUnmanaged:
 			unmanaged++
+		case flux.ReasonFluxBootstrap:
+			boot++
 		default:
 			other++
 		}
@@ -732,6 +734,11 @@ func nothingToPush(list []Workload) (detail string, fixes []Fix) {
 	}
 	if unmanaged > 0 {
 		why = append(why, count(unmanaged, "is", "are")+" not applied by a Flux Kustomization")
+	}
+	if boot > 0 {
+		// DSC-21: their repository may well take a push; they are not
+		// changed one at a time.
+		why = append(why, count(boot, "is a controller of Flux", "are controllers of Flux")+", which flux bootstrap upgrades")
 	}
 	if other > 0 {
 		why = append(why, count(other, "comes", "come")+" from a source that cannot be pushed to")
