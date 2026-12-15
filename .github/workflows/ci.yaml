@@ -4,7 +4,8 @@
 #   a pull request    ->  checks; builds the image and starts it; packages the
 #                         chart and installs it from a registry; pushes nothing
 #   a commit on main  ->  the same, then pushes  ghcr.io/<owner>/<repo>:main-<sha8>-<unix time>
-#   a tag vX.Y.Z      ->  the same, and the end-to-end run (hack/e2e/run.sh);
+#   a tag vX.Y.Z      ->  refused unless main has passed its commit; then
+#                         the same, and the end-to-end run (hack/e2e/run.sh);
 #                         then pushes            ghcr.io/<owner>/<repo>:X.Y.Z
 #                         and the chart          ghcr.io/<owner>/<repo>/chart:X.Y.Z
 #   started by hand   ->  the checks and the end-to-end run; pushes nothing
@@ -85,8 +86,8 @@ jobs:
           key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
   # The whole story against real Flux in a kind cluster: what a release must
-  # pass before anything of it is published (DEP-8). About a quarter of an
-  # hour, and it pulls from ghcr.io and Docker Hub, so it runs for a tag and
+  # pass before anything of it is published (DEP-8). About eight minutes,
+  # and it pulls from ghcr.io and Docker Hub, so it runs for a tag and
   # when started by hand, not for every pull request.
   #
   # The script builds its own image and loads it into the cluster; nothing is
@@ -96,8 +97,12 @@ jobs:
   e2e:
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    # The run takes about 15 minutes; its longest single wait is 7.
+    # The run takes about 8 minutes; its longest single wait is 7.
     timeout-minutes: 45
+    # actions: read, to find main's run for the tagged commit.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7
 
@@ -106,6 +111,16 @@ jobs:
       - name: Refuse a tag that is not a release
         if: startsWith(github.ref, 'refs/tags/')
         run: hack/ci/image-tag.sh
+
+      # A release is tagged on a commit that main has built and passed, and
+      # only after that run has finished (DEP-17). Refused in seconds, before
+      # the end-to-end run; when main was still building, run this job again
+      # once it has passed.
+      - name: Refuse a tag that main has not passed
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: hack/ci/tag-from-main.sh
 
       # The runner has docker, kind, kubectl, helm and jq; it has no flux.
       # The script installs the controllers of the CLI's own version.

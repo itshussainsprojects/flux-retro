@@ -179,8 +179,11 @@ each one from 0.2.0 on.
 
 The canary tags follow Flux's
 [sortable image tags](https://fluxcd.io/flux/guides/sortable-image-tags/)
-convention, so Flux can keep flux-retro itself on the newest build. With
-flux-retro's own annotations on its Deployment, that is:
+convention, so Flux can keep flux-retro itself on the newest build
+([running `main` on a cluster](docs/releasing.md#running-main-on-a-cluster)
+says how to keep the chart, and how long it takes). With flux-retro's own
+annotations on the object that names its image (its HelmRelease when it is
+installed with the chart), that is:
 
 ```yaml
 metadata:
@@ -430,7 +433,7 @@ branch, in 0.4.0.
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 236 numbered requirements, each cited by at least one test.
+of truth: 237 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests

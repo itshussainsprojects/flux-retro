@@ -23,26 +23,39 @@ image automation can commit there.
 
 ## How a release is made
 
-From 0.1.0 on.
+From 0.1.0 on, and since 0.3.1 as follows. [docs/releasing.md](docs/releasing.md)
+has the steps.
 
-- **A release is a candidate that passed.** Candidates are `X.Y.Z-rc.N`.
-  They are published the way a release is and installed on the cluster. The
-  release is the candidate that passed with its version line changed, and
-  nothing else.
+- **`main` can always be released as a patch.** A bug fix merges when it is
+  ready and goes out as the next patch of its series; it does not wait for a
+  minor release. A feature or a breaking change is a pull request of its own
+  and merges when its minor release is due.
+- **A tag goes on a commit of `main` that `main` has already passed.** Not
+  on a branch, and not in the seconds after a merge. CI refuses any other.
+- **The end-to-end run is part of the release.** It runs on the tag, before
+  anything is published, and costs a release about ten minutes. Pull
+  requests do not pay it; their checks should be enough that nobody worries
+  a release is at risk.
+- **Every merge runs on the test cluster minutes later**, from `main`'s
+  canary image, so a change is seen working before it is released.
+- **A minor release is a candidate that passed.** Candidates are
+  `X.Y.Z-rc.N`, tagged on `main` the way a release is, and installed on the
+  cluster. The release is the candidate that passed with its version line
+  changed, and nothing else. A patch may skip the candidate when its fixes
+  have already run on the cluster from `main`.
 - **What a candidate has to show is written down first**, under "Before it
   is released" in the release's section. It is of two kinds: seen on the
   cluster, where the Git host, the registry and the other tenants are real;
   and passed by the end-to-end run (`make e2e`), which installs from nothing
   into a cluster nobody has prepared.
-- **A bug found in a candidate** is fixed and makes the next candidate.
+- **A bug found in a candidate** is fixed on `main` and makes the next
+  candidate.
 - **A feature asked for while a release is being checked** goes into a later
   release, and gets its place in this file the same day. A release is done
   when its own list is.
 - **A limit that is known and stays** is said in the
   [README](README.md#limitations) before the release, in words a person
   would search for.
-- **Patch releases** (0.1.1) are small, come from what the last check
-  showed, and do not wait for a theme.
 - **A release has notes**, written by hand, as a GitHub Release on its
   tag. From 0.2.0 on; a candidate has none.
 
