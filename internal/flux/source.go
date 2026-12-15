@@ -83,7 +83,7 @@ type Source struct {
 	Undoable bool
 	// Failed is the message of a chart's OCIRepository or a FluxInstance
 	// that has failed: it is then not in sync, and not on its way there
-	// (DSC-21).
+	// (DSC-22).
 	Failed string
 }
 
@@ -184,7 +184,7 @@ func ReleaseFailure(hr *helmv2.HelmRelease) string {
 
 // failedReady reports whether a Ready condition that is not True says the
 // object has failed: it is False, and not for an attempt under way or a
-// wait for a dependency or a source (DSC-16, DSC-21).
+// wait for a dependency or a source (DSC-16, DSC-22).
 func failedReady(ready *metav1.Condition) bool {
 	return ready != nil && ready.Status == metav1.ConditionFalse &&
 		!strings.Contains(ready.Reason, "Progress") && !strings.HasSuffix(ready.Reason, "NotReady")

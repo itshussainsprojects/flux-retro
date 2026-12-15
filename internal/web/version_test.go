@@ -252,7 +252,7 @@ func TestChartRow(t *testing.T) {
 	})
 }
 
-// Spec: DSC-21 WEB-2 — a chart that cannot fetch its tag carries the
+// Spec: DSC-22 WEB-2 — a chart that cannot fetch its tag carries the
 // failure and source-controller's message; one still fetching does not.
 func TestFailedChartRow(t *testing.T) {
 	chart := podinfoChart(`tag: "9.9.9"`)

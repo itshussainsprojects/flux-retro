@@ -61,7 +61,7 @@ with annotations.
   whatever the release does. The tag that repairs the release is written
   once for each version the policy selects, by Flux's automation at the
   marker, or by a person (WEB-6). The controller asks no HelmRelease to
-  reconcile. A chart or FluxInstance that has failed (DSC-21) is treated
+  reconcile. A chart or FluxInstance that has failed (DSC-22) is treated
   the same way, and reported as `Failed` with its controller's message: a
   person or Flux's automation repairs it with a new version in Git, which
   the wait would hold back.

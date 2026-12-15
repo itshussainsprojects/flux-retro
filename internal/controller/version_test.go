@@ -244,10 +244,10 @@ func TestChartWaitsForItsController(t *testing.T) {
 	}
 }
 
-// Spec: CTL-17 DSC-21 — a chart or FluxInstance that has failed is reported
+// Spec: CTL-17 DSC-22 — a chart or FluxInstance that has failed is reported
 // with its controller's message, not waited for, and its marker is written.
 func TestFailedChartOrInstanceIsNotWaitedFor(t *testing.T) {
-	t.Run("CTL-17 DSC-21 a chart whose tag cannot be fetched", func(t *testing.T) {
+	t.Run("CTL-17 DSC-22 a chart whose tag cannot be fetched", func(t *testing.T) {
 		manifest := chart(`tag: "9.9.9"`, automated)
 		e := newChartEnv(t, manifest)
 		var o sourcev1.OCIRepository
@@ -275,7 +275,7 @@ func TestFailedChartOrInstanceIsNotWaitedFor(t *testing.T) {
 		}
 	})
 
-	t.Run("CTL-17 DSC-21 a FluxInstance asked for a version its operator does not ship", func(t *testing.T) {
+	t.Run("CTL-17 DSC-22 a FluxInstance asked for a version its operator does not ship", func(t *testing.T) {
 		manifest := instance(pinned261, automated)
 		u := fluxtest.Instance(t, manifest, "v2.6.0")
 		u.Object["status"].(map[string]any)["conditions"] = []any{map[string]any{

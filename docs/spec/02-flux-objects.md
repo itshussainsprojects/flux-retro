@@ -194,7 +194,7 @@ flux-retro follows.
   `status.observedGeneration` equals `metadata.generation` and the `Ready`
   condition is `True`. For a FluxInstance it requires a `Ready` condition
   that is `True` for the current generation.
-- **DSC-21** *A chart or FluxInstance that has failed.* A chart or
+- **DSC-22** *A chart or FluxInstance that has failed.* A chart or
   FluxInstance that is not in sync (DSC-13) is either still on its way or
   has *failed*, and its controller (source-controller, the Flux Operator)
   says which, the way helm-controller does for a HelmRelease (DSC-16): it

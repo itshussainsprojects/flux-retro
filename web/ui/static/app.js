@@ -365,7 +365,7 @@ function deployTable(shown) {
 // its way, a problem, or why it cannot be changed.
 function subLine(w) {
   // A release, chart or FluxInstance that has failed says so first: the
-  // change that is waited for may be the one that failed (DSC-16, DSC-21).
+  // change that is waited for may be the one that failed (DSC-16, DSC-22).
   // The key cannot push: said first, with the way to Setup, since it is why
   // every control on the row is off (UI-28).
   const push = L.pushBlock(w);
@@ -414,7 +414,7 @@ function tableRows(r, picking) {
 
   // One line of context under the name: the first of its lines that has
   // something to say. A release or chart that has failed says so whichever
-  // line was changed (DSC-16, DSC-21).
+  // line was changed (DSC-16, DSC-22).
   const failed = parts.find((m) => L.failure(m));
   let sub = failed ? subLine(failed) : "";
   for (const m of parts) if (!sub) sub = subLine(m);

@@ -226,7 +226,7 @@ export function workloadKinds(w) {
   if (isRelease(w)) return releaseKinds(w);
   const kinds = new Set();
   // A reason that only says how things are is no problem (FLX-21); a
-  // release, chart or FluxInstance that has failed is one (DSC-16, DSC-21).
+  // release, chart or FluxInstance that has failed is one (DSC-16, DSC-22).
   const problems = (w.reasons || []).some((r) => !r.waiting && !r.info) || !!failure(w);
   if (w.invalid || problems || w.containers.some((c) => c.status === "error")) kinds.add("problems");
   // Following a range is automation too, done by Flux alone (UI-19).
@@ -619,7 +619,7 @@ function block(w) {
     };
   }
   // A change to a release that has failed may be waited for in vain, and
-  // the next change is what repairs it (DSC-16, DSC-21).
+  // the next change is what repairs it (DSC-16, DSC-22).
   if (w.pending && !failure(w)) return { label: "A change is on its way", text: "A change is waiting for Flux to apply it" };
   return null;
 }
@@ -633,14 +633,14 @@ export function releaseFailure(w) {
 
 // failure says that the HelmRelease that renders a workload, or the chart
 // or FluxInstance that it is, has failed, with its controller's message, or
-// "" (DSC-16, DSC-21).
+// "" (DSC-16, DSC-22).
 export function failure(w) {
   const src = (w && w.source) || {};
   return releaseFailure(w) || (src.failed ? `${kindOf(w)} ${w.namespace}/${w.name} failed: ${src.failed}` : "");
 }
 
 // syncWord says whether what runs is what Git says. A release, chart or
-// FluxInstance that has failed is not on its way there (DSC-16, DSC-21).
+// FluxInstance that has failed is not on its way there (DSC-16, DSC-22).
 export function syncWord(w) {
   if (w.inSync) return "in sync";
   if (releaseFailure(w)) return "the release failed";

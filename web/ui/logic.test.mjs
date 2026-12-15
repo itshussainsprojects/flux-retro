@@ -1852,7 +1852,7 @@ test("DSC-16 a release that has failed says so, and a pending change does not di
   assert.equal(releaseFailure(workload()), "");
 });
 
-test("DSC-21 UI-26 a chart or FluxInstance that has failed says so, on the row and in the trail", () => {
+test("DSC-22 UI-26 a chart or FluxInstance that has failed says so, on the row and in the trail", () => {
   const chart = (over = {}) =>
     workload({ kind: "OCIRepository", name: "podinfo", inSync: false, source: { ...workload().source, failed: "MANIFEST_UNKNOWN: 9.9.9" }, ...over });
   const t = trail(8);

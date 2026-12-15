@@ -136,7 +136,7 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   watched namespaces with: namespace, name, source (managed, Kustomization,
   GitRepository, the HelmRelease when a chart renders it, URL, branch, path,
   writable, reason, and why a release, chart or FluxInstance failed, DSC-16
-  and DSC-21), tracked, automated,
+  and DSC-22), tracked, automated,
   locked (with who and why), in-sync, whether the user can write, the
   controller's reasons, a pending change if any, and per container: name,
   image, tag, digest, selected, policy, latest tag, candidate tags, status
@@ -625,7 +625,7 @@ three views: Deploy, History and Setup.
   wrote, the total, and for a step that took no time, why. A change that
   was not seen to finish says so, and which step it was waiting for.
   Where the step under way is `rollout` and the workload's release, chart
-  or FluxInstance has failed (DSC-16, DSC-21), that step and the line on
+  or FluxInstance has failed (DSC-16, DSC-22), that step and the line on
   the row say that it failed, with the message, and not how long it has
   been waited for: the wait would not end by itself. A
   length of time is written to the tenth of a second below ten seconds

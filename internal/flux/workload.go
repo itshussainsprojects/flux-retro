@@ -427,7 +427,7 @@ func (w *Workload) settled() bool {
 }
 
 // failure returns the message of a chart's OCIRepository or a FluxInstance
-// that has failed, and "" when it is ready or still on its way (DSC-21).
+// that has failed, and "" when it is ready or still on its way (DSC-22).
 // Only a Ready condition of the current generation counts.
 func (w *Workload) failure() string {
 	var ready *metav1.Condition

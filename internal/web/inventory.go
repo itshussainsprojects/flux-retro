@@ -98,7 +98,7 @@ type Source struct {
 	// (DSC-16).
 	ReleaseFailed string `json:"releaseFailed,omitempty"`
 	// Failed is the message of the chart's OCIRepository or the FluxInstance
-	// when it has failed (DSC-21).
+	// when it has failed (DSC-22).
 	Failed string `json:"failed,omitempty"`
 
 	repo gitops.RepoRef

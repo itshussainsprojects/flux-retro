@@ -18,7 +18,7 @@ const (
 	noMatch    = "fetching version 2.99.x failed: no match found for 2.99.x"
 )
 
-// Spec: DSC-21 — a chart or FluxInstance that has failed is told from one
+// Spec: DSC-22 — a chart or FluxInstance that has failed is told from one
 // that is still on its way, by what its controller says about it as it now
 // stands.
 func TestChartOrInstanceThatHasFailed(t *testing.T) {
@@ -46,7 +46,7 @@ func TestChartOrInstanceThatHasFailed(t *testing.T) {
 		return flux.ForInstance(u)
 	}
 
-	t.Run("DSC-21 an OCIRepository that cannot fetch its tag, to be tried again", func(t *testing.T) {
+	t.Run("DSC-22 an OCIRepository that cannot fetch its tag, to be tried again", func(t *testing.T) {
 		src := discover(t, chart(1,
 			cond(meta.ReadyCondition, metav1.ConditionFalse, "OCIArtifactPullFailed", tagMissing, 1),
 			cond(meta.ReconcilingCondition, metav1.ConditionTrue, meta.ProgressingWithRetryReason, "retrying", 1),
@@ -55,7 +55,7 @@ func TestChartOrInstanceThatHasFailed(t *testing.T) {
 			t.Fatalf("src = %+v", src)
 		}
 	})
-	t.Run("DSC-21 one that was given up, with its reason when it has no message", func(t *testing.T) {
+	t.Run("DSC-22 one that was given up, with its reason when it has no message", func(t *testing.T) {
 		src := discover(t, chart(1,
 			cond(meta.ReadyCondition, metav1.ConditionFalse, "AuthenticationFailed", "", 1),
 			cond(meta.StalledCondition, metav1.ConditionTrue, "AuthenticationFailed", "", 1),
@@ -64,7 +64,7 @@ func TestChartOrInstanceThatHasFailed(t *testing.T) {
 			t.Fatalf("failed = %q", src.Failed)
 		}
 	})
-	t.Run("DSC-21 a FluxInstance asked for a version its operator does not ship", func(t *testing.T) {
+	t.Run("DSC-22 a FluxInstance asked for a version its operator does not ship", func(t *testing.T) {
 		src := discover(t, instance(2, map[string]any{
 			"type": meta.ReadyCondition, "status": "False", "reason": "ReconciliationFailed", "message": noMatch, "observedGeneration": int64(2),
 		}))
@@ -72,7 +72,7 @@ func TestChartOrInstanceThatHasFailed(t *testing.T) {
 			t.Fatalf("src = %+v", src)
 		}
 	})
-	t.Run("DSC-21 still on its way is not failed", func(t *testing.T) {
+	t.Run("DSC-22 still on its way is not failed", func(t *testing.T) {
 		for name, w := range map[string]*flux.Workload{
 			"a fetch under way":       chart(1, cond(meta.ReadyCondition, metav1.ConditionUnknown, meta.ProgressingReason, "reconciliation in progress", 1)),
 			"progress, said False":    chart(1, cond(meta.ReadyCondition, metav1.ConditionFalse, meta.ProgressingReason, "reconciliation in progress", 1)),
@@ -90,7 +90,7 @@ func TestChartOrInstanceThatHasFailed(t *testing.T) {
 			}
 		}
 	})
-	t.Run("DSC-21 one that is ready has not failed", func(t *testing.T) {
+	t.Run("DSC-22 one that is ready has not failed", func(t *testing.T) {
 		src := discover(t, chart(1, cond(meta.ReadyCondition, metav1.ConditionTrue, "Succeeded", "stored artifact", 1)))
 		if !src.InSync || src.Failed != "" {
 			t.Fatalf("src = %+v", src)

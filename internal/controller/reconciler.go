@@ -44,7 +44,7 @@ const (
 	// failed. It is reported and not waited for (CTL-17).
 	ReasonReleaseFailed = "ReleaseFailed"
 	// ReasonFailed: the chart's OCIRepository or the FluxInstance has
-	// failed. It is reported and not waited for (CTL-17, DSC-21).
+	// failed. It is reported and not waited for (CTL-17, DSC-22).
 	ReasonFailed = "Failed"
 	// ReasonSharedLine: the container's tag is decided on a line of values
 	// that another container's policy follows (FLX-21). Not a refusal.
