@@ -608,11 +608,14 @@ func TestSetup(t *testing.T) {
 		}
 	})
 
-	t.Run("WEB-15 workloads, but none that can be changed: the step says why", func(t *testing.T) {
+	t.Run("WEB-15 DSC-21 workloads, but none that can be changed: the step says why", func(t *testing.T) {
 		for name, labels := range map[string]map[string]string{
 			"engine": {flux.HelmNameLabel: "engine"},
 			"web":    {flux.HelmNameLabel: "web"},
 			"byhand": nil,
+			// A controller of a bootstrapped Flux: its repository may take
+			// a push, but it is not changed from here.
+			"source-controller": {flux.PartOfLabel: "flux", flux.KustomizeNameLabel: "flux-system", flux.KustomizeNamespaceLabel: "flux-system"},
 		} {
 			d := fluxtest.Deployment(t, manifest(name, "charts", "busybox:1"))
 			d.Labels = labels
@@ -626,16 +629,17 @@ func TestSetup(t *testing.T) {
 			t.Fatalf("setup = %s: %+v", states(s), git)
 		}
 		for _, want := range []string{
-			"sees 3 workloads here and can change none of them",
+			"sees 4 workloads here and can change none of them",
 			"2 are rendered by a Helm release that is not a HelmRelease on this cluster",
 			"1 is not applied by a Flux Kustomization",
+			"1 is a controller of Flux, which flux bootstrap upgrades",
 			"no repository to check",
 		} {
 			if !strings.Contains(git.Detail, want) {
 				t.Errorf("detail lacks %q: %s", want, git.Detail)
 			}
 		}
-		if strings.Contains(git.Detail, "nothing to check") {
+		if strings.Contains(git.Detail, "nothing to check") || strings.Contains(git.Detail, "cannot be pushed to") {
 			t.Errorf("detail reads as if nothing were there: %s", git.Detail)
 		}
 		if len(git.Fixes) != 2 || !strings.Contains(git.Fixes[0].Intro, "plain manifests") || !strings.Contains(git.Fixes[1].Label, "Helm release") {

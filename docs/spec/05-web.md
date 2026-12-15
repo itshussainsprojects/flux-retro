@@ -318,8 +318,9 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   whether the controller is running. When the user sees workloads but none
   whose manifest can be written back, the push step does not wait in silence:
   it says how many there are and why they cannot be changed (rendered by a
-  HelmRelease, not applied by a Flux Kustomization, or from a source that
-  cannot be pushed to) and what kind of workload can be. A blocked step says
+  HelmRelease, not applied by a Flux Kustomization, Flux's own controllers
+  that `flux bootstrap` upgrades (DSC-21), or from a source that cannot be
+  pushed to) and what kind of workload can be. A blocked step says
   what it is for; it never reports progress, since the step before it is not
   done.
 - **WEB-23** The push step judges credentials, not branches, and says
