@@ -387,9 +387,8 @@ branch, in 0.4.0.
   and values that more than one patch could decide are refused.
 - Two workloads of one release that run the same image share one place
   in the values: one policy and one marker update both.
-- A release whose upgrade failed can be changed, and says that it failed.
-  A chart or a FluxInstance that is not ready is not told apart from one
-  still on its way.
+- A release, chart or FluxInstance that has failed can be changed, and
+  says that it failed.
 - Flagger: a change reads as live when the HelmRelease has upgraded, which
   is before Flagger has promoted it. The `-primary` Deployment is a row of
   its own that cannot be changed: Flagger made it, and Git does not
