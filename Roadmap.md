@@ -12,6 +12,7 @@ cluster; each section says what that check is.
 | [0.1.1](#011) | Track all, and the rough edges 0.1.0 leaves | Released |
 | [0.2.0](#020) | Sign-in with Pocket ID, over TLS; what this project is | Released; [notes](https://github.com/kingdonb/flux-retro/releases/tag/v0.2.0) |
 | [0.3.0](#030) | StatefulSets, DaemonSets and CronJobs | Released; [notes](https://github.com/kingdonb/flux-retro/releases/tag/v0.3.0) |
+| [0.3.1](#031) | Three bugs: a bootstrapped Flux, APIs installed later, failed charts | Released; [notes](https://github.com/kingdonb/flux-retro/releases/tag/v0.3.1) |
 | [0.4.0](#040) | From `flux bootstrap` to the Flux Operator; push to a review branch | Planned |
 
 The cluster these are checked on is a single-node k3s with Flux, Traefik as the
@@ -908,6 +909,32 @@ and no errors. 0.3.0 is that candidate with only its version changed, and
 Next, in this order, each a release of its own: images and charts
 that need credentials, with one kind of workload identity and not all of
 them; and writing new files to Git, which [0.4.0](#040) needs first.
+
+## 0.3.1
+
+The first patch release made the way 0.4.0 asks for: each fix in its own
+pull request, merged to `main`, and the candidate and the release tagged on
+`main` once its CI had finished. What is left is in the
+[issues](https://github.com/kingdonb/flux-retro/issues).
+
+- [#9](https://github.com/kingdonb/flux-retro/issues/9): a Flux installed
+  with `flux bootstrap` had each controller as a row that could be tracked
+  and automated. They are read-only now (DSC-21). What 0.3.0 may have
+  written on one can still be taken out. One Flux row for such a cluster is
+  part of [#13](https://github.com/kingdonb/flux-retro/issues/13).
+- [#22](https://github.com/kingdonb/flux-retro/issues/22): an API installed
+  after flux-retro started was not seen until a restart. It restarts by
+  itself now (CTL-22).
+- [#23](https://github.com/kingdonb/flux-retro/issues/23): a chart or
+  FluxInstance that had failed read as still on its way. It says that it
+  failed, and why (DSC-22).
+
+**How it was checked.** `make check`, then the end-to-end run on the tag
+`v0.3.1-rc.1`. The test cluster installed that candidate from its own
+automation of the chart, about 90 seconds after it was published, and ran
+it without a restart. The test cluster has no bootstrapped Flux and no
+failed chart, so #9 and #23 rest on the tests; neither has been seen on a
+real cluster.
 
 ## 0.4.0
 
