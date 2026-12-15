@@ -426,13 +426,50 @@ func (w *Workload) settled() bool {
 	return true
 }
 
+// failure returns the message of a chart's OCIRepository or a FluxInstance
+// that has failed, and "" when it is ready or still on its way (DSC-21).
+// Only a Ready condition of the current generation counts.
+func (w *Workload) failure() string {
+	var ready *metav1.Condition
+	switch o := w.Object.(type) {
+	case *sourcev1.OCIRepository:
+		ready = apimeta.FindStatusCondition(o.Status.Conditions, meta.ReadyCondition)
+	case *unstructured.Unstructured:
+		conditions, _, _ := unstructured.NestedSlice(o.Object, "status", "conditions")
+		for _, raw := range conditions {
+			cond, _ := raw.(map[string]any)
+			if cond["type"] != meta.ReadyCondition {
+				continue
+			}
+			ready = &metav1.Condition{Type: meta.ReadyCondition}
+			status, _, _ := unstructured.NestedString(cond, "status")
+			ready.Status = metav1.ConditionStatus(status)
+			ready.Reason, _, _ = unstructured.NestedString(cond, "reason")
+			ready.Message, _, _ = unstructured.NestedString(cond, "message")
+			ready.ObservedGeneration, _, _ = unstructured.NestedInt64(cond, "observedGeneration")
+			break
+		}
+	}
+	if ready == nil || ready.ObservedGeneration != w.Object.GetGeneration() || !failedReady(ready) {
+		return ""
+	}
+	if ready.Message != "" {
+		return ready.Message
+	}
+	return ready.Reason
+}
+
 // Discover traces the workload to its Kustomization and GitRepository
 // (DSC-1, DSC-2, DSC-10, DSC-20).
 func (w *Workload) Discover(ctx context.Context, c client.Reader) (Source, error) {
 	if IsPodKind(w.Kind) {
 		return Discover(ctx, c, w.Object)
 	}
-	return trace(ctx, c, Source{}, w.Object.GetLabels(), w.settled())
+	s, err := trace(ctx, c, Source{}, w.Object.GetLabels(), w.settled())
+	if err == nil && !s.InSync {
+		s.Failed = w.failure()
+	}
+	return s, err
 }
 
 // TargetFor is what the Git writer needs to find the workload's lines in

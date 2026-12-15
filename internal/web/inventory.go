@@ -97,6 +97,9 @@ type Source struct {
 	// failed: its upgrade is over, and what runs may not be what Git says
 	// (DSC-16).
 	ReleaseFailed string `json:"releaseFailed,omitempty"`
+	// Failed is the message of the chart's OCIRepository or the FluxInstance
+	// when it has failed (DSC-21).
+	Failed string `json:"failed,omitempty"`
 
 	repo gitops.RepoRef
 	src  flux.Source
@@ -352,7 +355,7 @@ func (inv *Inventory) build(ctx context.Context, wl *flux.Workload,
 		Source: Source{
 			Writable: src.Writable(), Reason: src.Reason, Message: src.Message, Undoable: src.Undoable,
 			URL: gitops.Redact(src.URL), Branch: src.Branch, Path: src.Locate.Path, Applied: src.AppliedSHA,
-			ReleaseFailed: src.ReleaseFailed, repo: src.RepoRef(), src: src,
+			ReleaseFailed: src.ReleaseFailed, Failed: src.Failed, repo: src.RepoRef(), src: src,
 		},
 	}
 	if src.URL == "" {

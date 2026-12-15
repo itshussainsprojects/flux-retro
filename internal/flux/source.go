@@ -81,6 +81,10 @@ type Source struct {
 	// written back: flux-retro's annotations and markers may still be taken
 	// out of it, and nothing else written (DSC-21).
 	Undoable bool
+	// Failed is the message of a chart's OCIRepository or a FluxInstance
+	// that has failed: it is then not in sync, and not on its way there
+	// (DSC-21).
+	Failed string
 }
 
 // Applied reports whether the Kustomization has applied the revision the
@@ -161,11 +165,7 @@ func ReleaseFailure(hr *helmv2.HelmRelease) string {
 		return c
 	}
 	ready := now(meta.ReadyCondition)
-	if ready == nil || ready.Status != metav1.ConditionFalse {
-		return ""
-	}
-	// An attempt under way, or a wait for a dependency or for the chart.
-	if strings.Contains(ready.Reason, "Progress") || strings.HasSuffix(ready.Reason, "NotReady") {
+	if !failedReady(ready) {
 		return ""
 	}
 	msg := ready.Message
@@ -180,6 +180,14 @@ func ReleaseFailure(hr *helmv2.HelmRelease) string {
 		msg = ready.Reason
 	}
 	return msg
+}
+
+// failedReady reports whether a Ready condition that is not True says the
+// object has failed: it is False, and not for an attempt under way or a
+// wait for a dependency or a source (DSC-16, DSC-21).
+func failedReady(ready *metav1.Condition) bool {
+	return ready != nil && ready.Status == metav1.ConditionFalse &&
+		!strings.Contains(ready.Reason, "Progress") && !strings.HasSuffix(ready.Reason, "NotReady")
 }
 
 // Discover traces a pod workload to its Kustomization and GitRepository, by

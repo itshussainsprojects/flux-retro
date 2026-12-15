@@ -226,8 +226,8 @@ export function workloadKinds(w) {
   if (isRelease(w)) return releaseKinds(w);
   const kinds = new Set();
   // A reason that only says how things are is no problem (FLX-21); a
-  // release that has failed is one (DSC-16).
-  const problems = (w.reasons || []).some((r) => !r.waiting && !r.info) || !!releaseFailure(w);
+  // release, chart or FluxInstance that has failed is one (DSC-16, DSC-21).
+  const problems = (w.reasons || []).some((r) => !r.waiting && !r.info) || !!failure(w);
   if (w.invalid || problems || w.containers.some((c) => c.status === "error")) kinds.add("problems");
   // Following a range is automation too, done by Flux alone (UI-19).
   if (w.automated || w.follows) kinds.add("automated");
@@ -619,8 +619,8 @@ function block(w) {
     };
   }
   // A change to a release that has failed may be waited for in vain, and
-  // the next change is what repairs it (DSC-16).
-  if (w.pending && !releaseFailure(w)) return { label: "A change is on its way", text: "A change is waiting for Flux to apply it" };
+  // the next change is what repairs it (DSC-16, DSC-21).
+  if (w.pending && !failure(w)) return { label: "A change is on its way", text: "A change is waiting for Flux to apply it" };
   return null;
 }
 
@@ -631,10 +631,20 @@ export function releaseFailure(w) {
   return src.releaseFailed ? `HelmRelease ${src.helmRelease} failed: ${src.releaseFailed}` : "";
 }
 
-// syncWord says whether what runs is what Git says. A release that has
-// failed is not on its way there (DSC-16).
+// failure says that the HelmRelease that renders a workload, or the chart
+// or FluxInstance that it is, has failed, with its controller's message, or
+// "" (DSC-16, DSC-21).
+export function failure(w) {
+  const src = (w && w.source) || {};
+  return releaseFailure(w) || (src.failed ? `${kindOf(w)} ${w.namespace}/${w.name} failed: ${src.failed}` : "");
+}
+
+// syncWord says whether what runs is what Git says. A release, chart or
+// FluxInstance that has failed is not on its way there (DSC-16, DSC-21).
 export function syncWord(w) {
-  return w.inSync ? "in sync" : releaseFailure(w) ? "the release failed" : "not in sync yet";
+  if (w.inSync) return "in sync";
+  if (releaseFailure(w)) return "the release failed";
+  return failure(w) ? "failed" : "not in sync yet";
 }
 
 // writeBlock explains why nothing about a workload can be changed, or
@@ -888,8 +898,10 @@ export function trailOpen(w) {
 // trailView prepares the trail of a workload's last change (WEB-24): every
 // step with how long it took, the one under way with how long it has been
 // waited for, and their parts. now is the server's time when it answered,
-// so that a clock that is off on this side does not show.
-export function trailView(trail, now = Date.now()) {
+// so that a clock that is off on this side does not show. failed is what
+// failure says of the workload: a rollout under way says that instead of
+// how long it has been waited for (UI-26).
+export function trailView(trail, now = Date.now(), failed = "") {
   if (!trail || !(trail.steps || []).length) return null;
   now = new Date(now);
   const objectOf = (of) => (of || "").replace(/^(\S+) \S+\/(\S+)$/, "$1 $2");
@@ -907,6 +919,8 @@ export function trailView(trail, now = Date.now()) {
     let label = open ? `Waiting for ${words[1]}` : words[0];
     if (st.id === "fetch" && second) label = open ? "Waiting for Flux to fetch that commit" : "Flux fetched that commit";
     if (open && trail.end) label = `Not seen: ${words[1]}`;
+    const stopped = open && !trail.end && st.id === "rollout" && failed;
+    if (stopped) label = failed;
     // Running is said only of what was seen to run (UI-31).
     const noted = st.id === "rollout" && !open && (st.steps || []).map((p) => ROLLOUT_NOTED[p.note]).find(Boolean);
     if (noted) label = noted;
@@ -917,7 +931,8 @@ export function trailView(trail, now = Date.now()) {
       of: st.of || "",
       sha: st.id === "apply" || (st.id === "fetch" && !second) ? "" : shortSHA(st.commit || ""),
       note: STEP_NOTES[st.note] || "",
-      took: st.note ? "" : open ? (trail.end ? "" : took(span(st, now))) : took(span(st, now)),
+      took: st.note || stopped ? "" : open ? (trail.end ? "" : took(span(st, now))) : took(span(st, now)),
+      failed: !!stopped,
       parts: (st.steps || []).map((p) => part(p, st)),
     };
   });
@@ -941,9 +956,10 @@ export function changeLabel(w, now = Date.now()) {
   const p = w.pending;
   const open = trailOpen(w) && (!p || p.commit === w.trail.commit);
   if (!open) return p ? pendingLabel(p) : "";
-  const v = trailView(w.trail, now);
+  const v = trailView(w.trail, now, failure(w));
   const step = v.steps[v.steps.length - 1];
   const head = p ? pendingLabel(p).replace(/ · waiting for Flux$/, "") : v.title;
+  if (step.failed) return `${head} · ${step.label}`;
   return `${head} · ${step.label.replace(/^W/, "w")} · ${step.took}`;
 }
 
@@ -1399,10 +1415,10 @@ export function notices(w) {
   if (w.invalid) out.push({ level: "error", text: "Invalid annotations: " + w.invalid });
   // What the list saw of the release is newer than what the controller
   // last reported, so the controller's own word for it is left out.
-  const failed = releaseFailure(w);
+  const failed = failure(w);
   if (failed) out.push({ level: "error", text: failed });
   for (const r of w.reasons || []) {
-    if (failed && r.reason === "ReleaseFailed") continue;
+    if (failed && (r.reason === "ReleaseFailed" || r.reason === "Failed")) continue;
     const who = r.container ? ` (${r.container})` : "";
     const text = `${r.reason}${who}: ${r.message}`;
     if (r.info) out.push({ level: "info", text, quiet: true });
