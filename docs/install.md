@@ -135,6 +135,8 @@ flux install --components-extra=image-reflector-controller,image-automation-cont
 
 Until the image controllers exist flux-retro runs in setup mode: the pages
 work, nothing is managed, and it restarts by itself once they appear.
+It restarts by itself, too, when helm-controller or the Flux Operator is
+installed after it started, so that it watches their kinds.
 
 ### Give Flux's Git credentials write access
 
