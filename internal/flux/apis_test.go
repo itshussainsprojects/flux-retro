@@ -132,3 +132,45 @@ func TestWaitForAPIs(t *testing.T) {
 		}
 	})
 }
+
+// Spec: CTL-22.
+func TestWaitForAddedAPIs(t *testing.T) {
+	start := flux.APIs{Flux: true, Images: true, Charts: true}
+	t.Run("returns the kinds that appear, once two checks agree", func(t *testing.T) {
+		both := flux.APIs{Flux: true, Images: true, Charts: true, Helm: true, Instances: true}
+		type check struct {
+			apis flux.APIs
+			err  error
+		}
+		seq := []check{
+			{apis: start},
+			{apis: both},                          // once is not enough
+			{err: errors.New("discovery failed")}, // a failure is no change
+			{apis: both},                          // the count starts again
+			{apis: flux.APIs{Flux: true, Images: true}}, // a kind going away is not a reason
+			{apis: both},
+			{apis: flux.APIs{Flux: true, Images: true, Charts: true, Helm: true, Instances: true, Operator: true}},
+		}
+		calls := 0
+		detect := func() (flux.APIs, error) {
+			c := seq[min(calls, len(seq)-1)]
+			calls++
+			return c.apis, c.err
+		}
+		got := flux.WaitForAddedAPIs(context.Background(), detect, start, time.Millisecond)
+		if len(got) != 2 || got[0] != "HelmRelease" || got[1] != "FluxInstance" {
+			t.Fatalf("got %v after %d calls", got, calls)
+		}
+		if calls != 7 {
+			t.Fatalf("calls = %d", calls)
+		}
+	})
+	t.Run("nothing new: waits until the context ends", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		gone := func() (flux.APIs, error) { return flux.APIs{Flux: true, Images: true}, nil }
+		if got := flux.WaitForAddedAPIs(ctx, gone, start, time.Millisecond); got != nil {
+			t.Fatalf("got %v", got)
+		}
+	})
+}

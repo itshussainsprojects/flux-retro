@@ -181,3 +181,11 @@ with annotations.
   does not start: the web layer runs alone, lists workloads without image
   data, and reports what is missing (WEB-15). When the missing kinds appear
   the process exits so that it is restarted with the controller running.
+- **CTL-22** The controller watches `HelmRelease`, `OCIRepository` and
+  `FluxInstance` only if the API server serves them when the process
+  starts. While it runs, discovery is asked again every 15 seconds. When
+  one of those kinds is served that was not at start, and two checks in a
+  row agree, the process logs which kinds appeared and exits so that it is
+  restarted watching them. A kind that stops being served does not cause a
+  restart: only a kind missing at start can, so the restarted process does
+  not restart again for it. A failed discovery counts as no change.

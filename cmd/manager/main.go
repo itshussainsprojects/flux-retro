@@ -213,6 +213,19 @@ func run(o options) error {
 		if err := reconciler.SetupWithManager(mgr); err != nil {
 			return err
 		}
+		// CTL-22: watches for HelmRelease, OCIRepository and FluxInstance
+		// are set up only now. Leave when one of them appears later, so the
+		// process is restarted watching it.
+		err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+			if kinds := flux.WaitForAddedAPIs(ctx, detect, apis, apiPollInterval); kinds != nil {
+				log.Info("kinds flux-retro watches are now served that were not at start; exiting to restart watching them", "kinds", kinds)
+				stop()
+			}
+			return nil
+		}))
+		if err != nil {
+			return err
+		}
 	} else {
 		log.Info("SETUP MODE: Flux's image controllers are not installed; serving the setup guide only", "flux", apis.Flux, "images", apis.Images)
 		err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {

@@ -116,3 +116,47 @@ func WaitForAPIs(ctx context.Context, detect func() (APIs, error), interval time
 		}
 	}
 }
+
+// added names the kinds the running controller watches only when they are
+// served at start, and that now serves but start did not.
+func added(start, now APIs) []string {
+	var out []string
+	if now.Helm && !start.Helm {
+		out = append(out, "HelmRelease")
+	}
+	if now.Charts && !start.Charts {
+		out = append(out, "OCIRepository")
+	}
+	if now.Instances && !start.Instances {
+		out = append(out, "FluxInstance")
+	}
+	return out
+}
+
+// WaitForAddedAPIs blocks until two checks in a row find a kind served that
+// start did not have and the controller would watch, or ctx ends. It returns
+// the kinds that appeared, or nil when ctx ended (CTL-22). A kind that goes
+// away is not a change; a failed check resets the count.
+func WaitForAddedAPIs(ctx context.Context, detect func() (APIs, error), start APIs, interval time.Duration) []string {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	agreed := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+		var kinds []string
+		if apis, err := detect(); err == nil {
+			kinds = added(start, apis)
+		}
+		if len(kinds) == 0 {
+			agreed = 0
+			continue
+		}
+		if agreed++; agreed >= 2 {
+			return kinds
+		}
+	}
+}
