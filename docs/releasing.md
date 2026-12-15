@@ -285,8 +285,44 @@ How long it takes, from the merge: `main`'s run builds and publishes the
 image (3 to 7 minutes); the ImageRepository finds it at its next scan (the
 chart's `scanInterval`, 5 minutes unless set); the ImageUpdateAutomation
 commits the new tag; and the HelmRelease upgrades once its GitRepository has
-fetched that commit, at the GitRepository's own interval. A shorter `scanInterval`
-makes it quicker, and asks the registry more often.
+fetched that commit, at the GitRepository's own interval. Measured once on the
+test cluster: 6 minutes 20 seconds from the merge to a ready pod, of which
+the build was under 3 minutes, the wait for the next scan over 3, and
+everything after the scan 18 seconds.
+
+The scan is the part that waits. A shorter `scanInterval` makes it quicker,
+and asks the registry more often. A webhook takes it away: GitHub can call a
+Flux [Receiver](https://fluxcd.io/flux/guides/webhook-receivers/) when a
+package is published, and the Receiver has the ImageRepository scanned at
+once. flux-retro does not set that up. It is a few objects on the cluster
+and a webhook on the repository, and it is worth having only for a workload
+that is being developed, on the cluster it is developed on; everywhere else
+the interval is enough. The Receiver for flux-retro's own objects selects
+them by label:
+
+```yaml
+apiVersion: notification.toolkit.fluxcd.io/v1
+kind: Receiver
+metadata:
+  name: flux-retro-images
+  namespace: flux-retro
+spec:
+  type: github
+  events: ["ping", "package", "registry_package"]
+  secretRef:
+    name: flux-retro-webhook-token
+  resources:
+    - apiVersion: image.toolkit.fluxcd.io/v1
+      kind: ImageRepository
+      name: "*"
+      matchLabels:
+        app.kubernetes.io/managed-by: flux-retro
+```
+
+The Secret's `token` is the webhook's secret on GitHub, and the webhook's
+address is the cluster's, followed by the Receiver's
+`status.webhookPath`. The Receiver has to be reachable from GitHub, which is
+a decision about the cluster and not about flux-retro.
 
 To go back to releases, remove the four annotations, set `tag` back to a
 release or delete it so the chart's own version is used, and pin or
