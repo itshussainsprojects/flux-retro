@@ -461,3 +461,21 @@ the details, including what is cached.
 | `charts/flux-retro` | Helm chart |
 | `hack/demo`, `hack/e2e` | The demo harness and the end-to-end script |
 | `hack/ci`, `.github/workflows` | The image tag convention, the chart publisher, and the workflow that uses them |
+
+## Licence and governance
+
+flux-retro is licensed under the [Apache License 2.0](LICENSE), as Flux is.
+That is on purpose: the code could move to the `fluxcd` or
+`fluxcd-community` organisation one day without being relicensed.
+
+It is not a Flux project today. It has one maintainer, and help is best
+effort. It loosely follows the Flux community's
+[governance](https://github.com/fluxcd/community/blob/main/GOVERNANCE.md)
+and its
+[code of conduct](https://github.com/fluxcd/community/blob/main/CODE_OF_CONDUCT.md).
+
+What is planned and what is known to be unfinished is in the
+[issues](https://github.com/kingdonb/flux-retro/issues). Not all of them are
+the maintainer's to close. The ones labelled
+[good first issue](https://github.com/kingdonb/flux-retro/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+ask only that someone who runs flux-retro says what they saw.
