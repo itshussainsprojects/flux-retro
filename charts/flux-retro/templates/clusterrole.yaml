@@ -1,4 +1,7 @@
-{{- /* DEP-2: the complete cluster-wide permission set. Secrets are not here (DEP-3). */ -}}
+{{- /*
+DEP-2: the complete cluster-wide permission set. Secrets are not here (DEP-3).
+DEP-18: with readOnly it is get, list and watch, and nothing that writes.
+*/ -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -22,22 +25,27 @@ rules:
     verbs: ["get", "list", "watch"]
   - apiGroups: ["source.toolkit.fluxcd.io"]
     resources: ["gitrepositories"]
-    verbs: ["get", "list", "watch", "patch"]
+    verbs: ["get", "list", "watch"{{ if not .Values.readOnly }}, "patch"{{ end }}]
   # A chart's version is the tag of the OCIRepository it is pulled from (DSC-10).
   - apiGroups: ["source.toolkit.fluxcd.io"]
     resources: ["ocirepositories"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["image.toolkit.fluxcd.io"]
     resources: ["imagerepositories", "imagepolicies", "imageupdateautomations"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "list", "watch"{{ if not .Values.readOnly }}, "create", "update", "patch", "delete"{{ end }}]
   # Read-only: Flux's own version is a FluxInstance's (DSC-12), and the setup
   # instructions are worded for it (WEB-15).
   - apiGroups: ["fluxcd.controlplane.io"]
     resources: ["fluxinstances"]
     verbs: ["get", "list", "watch"]
+  {{- /* DEP-18: a read-only instance asks who may see what only when people sign in. */}}
+  {{- if not (and .Values.readOnly (or .Values.insecureNoAuth .Values.lanMode.enabled)) }}
   - apiGroups: ["authorization.k8s.io"]
     resources: ["subjectaccessreviews"]
     verbs: ["create"]
+  {{- end }}
+  {{- /* DEP-18: a read-only instance records no Event and reads none. */}}
+  {{- if not .Values.readOnly }}
   - apiGroups: ["", "events.k8s.io"]
     resources: ["events"]
     verbs: ["create", "patch"]
@@ -45,6 +53,7 @@ rules:
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["list"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -177,7 +177,11 @@ func (s *Server) pushCheck(ctx context.Context, src flux.Source) (gitops.PushChe
 		}
 		s.verdicts[key] = v
 	}
-	creds, err := flux.LoadCredentials(ctx, s.APIReader, src)
+	if s.ReadOnly {
+		// WEB-29: no verdict is kept, because nothing was checked.
+		return gitops.PushCheck{Message: errReadOnly.Error()}, gitops.Credentials{}, errReadOnly
+	}
+	creds, err := s.credentials(ctx, src)
 	if err != nil {
 		// Nothing was asked of the Git host: the secret itself is out of reach.
 		check := gitops.PushCheck{Message: err.Error()}
@@ -548,6 +552,12 @@ func (b bootstrapInfo) command() string {
 func (s *Server) stepGit(ctx context.Context, apis APIs, list []Workload) SetupStep {
 	st := SetupStep{ID: "git-write", Title: "Flux's Git credentials can push", State: StepTodo}
 	why := "Automating a workload is a commit: flux-retro and image-automation-controller both push to the branch Flux deploys from, using the credentials of the GitRepository."
+	if s.ReadOnly {
+		// WEB-29: not a step of this instance, and not one to wait for.
+		st.Title, st.State = "Git credentials are not checked here", StepDone
+		st.Detail = "This instance is read-only: it reads no Git credentials and asks the Git host nothing. Whether commits can be pushed is checked by the instance that makes them."
+		return st
+	}
 	if !apis.Flux {
 		st.Detail = why
 		return st

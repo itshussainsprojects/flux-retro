@@ -7,6 +7,9 @@ import {
   askedAbout,
   ago,
   authBadge,
+  readOnlyNotice,
+  withReadOnly,
+  historyEmpty,
   automationRequest,
   confirmation,
   controls,
@@ -2138,4 +2141,46 @@ test("UI-33 an empty list under sign-in names whom Kubernetes was asked about", 
   assert.equal(askedAbout({ authMode: "lan", username: "lan@localhost", groups: [] }), "");
   assert.equal(askedAbout({ authMode: "none", username: "admin" }), "");
   assert.equal(askedAbout(null), "");
+});
+
+// ---- UI-34: a read-only instance ----
+
+test("UI-34 a read-only instance says so, and what it does not show", () => {
+  assert.equal(readOnlyNotice({ authMode: "oidc" }), null);
+  assert.equal(readOnlyNotice({ readOnly: false }), null);
+  assert.equal(readOnlyNotice(null), null);
+  const n = readOnlyNotice({ authMode: "none", authDisabled: true, readOnly: true });
+  assert.equal(n.label, "read-only");
+  assert.match(n.text, /read-only instance/);
+  assert.match(n.text, /nothing can be changed here/);
+  for (const missing of [/reasons/, /last commit/, /push checks/, /History/]) assert.match(n.text, missing);
+  assert.match(n.text, /only by the instance that makes the changes/);
+  // With no sign-in the badge beside it does not promise full access.
+  assert.doesNotMatch(authBadge({ authMode: "lan", readOnly: true }).title, /full access/);
+});
+
+test("UI-34 a read-only instance offers no control, whatever the rows say", () => {
+  const me = { readOnly: true };
+  const list = [workload(), untracked({ name: "new" }), workload({ name: "auto", automated: true }), workload({ name: "theirs", canWrite: false })];
+  // Any other server leaves the rows as they are.
+  assert.equal(withReadOnly(list, { readOnly: false }), list);
+  assert.equal(withReadOnly(list, null), list);
+  const rows = withReadOnly(list, me);
+  for (const w of rows) {
+    assert.equal(w.canWrite, false, w.name);
+    const ctl = controls(w);
+    for (const c of [ctl.automate, ctl.policy, ctl.track, ctl.untrack, ctl.lock, ...Object.values(ctl.update)]) {
+      assert.equal(c.enabled, false, w.name);
+      assert.match(c.reason, /^This instance is read-only: nothing can be changed here$/, w.name);
+    }
+    assert.equal(pushBlock(w), null);
+  }
+  assert.deepEqual(releaseCandidates(rows), []);
+  assert.deepEqual(trackCandidates(rows).items, []);
+});
+
+test("UI-34 the History of a read-only instance says why it is empty", () => {
+  assert.equal(historyEmpty("History is not available on a read-only instance.", "No changes yet."), "History is not available on a read-only instance.");
+  assert.equal(historyEmpty("", "No changes yet."), "No changes yet.");
+  assert.equal(historyEmpty(undefined, "No changes yet."), "No changes yet.");
 });

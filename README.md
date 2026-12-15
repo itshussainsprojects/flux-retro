@@ -346,6 +346,26 @@ HTTPS.
 It does not write Deployments, HelmReleases or any other workload: it reads them. The pod runs as non-root with a read-only root
 filesystem; clones live in an `emptyDir`.
 
+### A read-only instance
+
+Installed with `readOnly: true`, flux-retro is a second view that cannot
+change anything: no controller runs, every change is refused, no Secret is
+read and no Git host is contacted. Its ClusterRole only reads, and it gets no
+Role for Secrets, so there is little for someone who breaks into it to use.
+
+```bash
+helm install flux-retro-view oci://ghcr.io/kingdonb/flux-retro/chart \
+  --namespace flux-retro-view --create-namespace \
+  --set readOnly=true --set insecureNoAuth=true
+kubectl -n flux-retro-view port-forward deploy/flux-retro-view 9080:9080
+```
+
+It works with OIDC as well. It does not show the controller's reasons, the
+last commit, the push checks or the History: those come from the controller's
+memory or are read with the Git credentials, and stay with the instance that
+makes the changes. [The installation guide](docs/install.md#a-read-only-instance)
+has the whole list.
+
 ## When it will not write
 
 flux-retro edits one line of someone else's YAML, so it is strict about being
@@ -433,7 +453,7 @@ branch, in 0.4.0.
 ## Development
 
 This repository is spec-driven. [docs/spec](docs/spec/README.md) is the source
-of truth: 237 numbered requirements, each cited by at least one test.
+of truth: 241 numbered requirements, each cited by at least one test.
 
 ```bash
 make check        # gofmt, vet, spec traceability, all tests

@@ -3,6 +3,10 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/kingdonb/flux-retro/internal/flux"
+	"github.com/kingdonb/flux-retro/internal/gitops"
+	"github.com/kingdonb/flux-retro/internal/web"
 )
 
 // Spec: AUTH-9 AUTH-10 — exactly one way in: sign-in, no login on loopback,
@@ -47,5 +51,51 @@ func TestCheckAuth(t *testing.T) {
 		case (lan != nil) != c.lan:
 			t.Errorf("%s: LAN authenticator = %v", name, lan)
 		}
+	}
+}
+
+// Spec: CTL-23 — a read-only instance never runs the controller, whatever
+// the cluster serves, and is let in by the same rules as any other.
+func TestReadOnly(t *testing.T) {
+	all := flux.APIs{Flux: true, Images: true, Helm: true, Charts: true, Instances: true}
+	if !all.Complete() {
+		t.Fatal("the test's cluster should serve everything the controller needs")
+	}
+	if !(options{}).reconciles(all) {
+		t.Error("an instance that is not read-only runs no controller on a complete cluster")
+	}
+	if (options{}).reconciles(flux.APIs{Flux: true}) {
+		t.Error("the controller runs without the image APIs")
+	}
+	for _, apis := range []flux.APIs{all, {Flux: true}, {}} {
+		if (options{readOnly: true}).reconciles(apis) {
+			t.Errorf("a read-only instance runs the controller with %+v", apis)
+		}
+	}
+
+	// What a server changes things with is given in one place, which a
+	// read-only instance does not pass through.
+	var s web.Server
+	if s.Writer != nil || s.Client != nil || s.APIReader != nil {
+		t.Fatal("a server starts out with something to write with")
+	}
+	w := &gitops.Writer{}
+	grantWrites(&s, nil, nil, w)
+	if s.Writer != w {
+		t.Error("grantWrites did not hand over the Git writer")
+	}
+
+	// Read-only does not loosen how people get in.
+	if _, err := checkAuth(options{readOnly: true, webAddr: ":9080"}); err == nil {
+		t.Error("a read-only instance started with no sign-in configured")
+	}
+	if _, err := checkAuth(options{readOnly: true, insecureNoAuth: true, webAddr: ":9080"}); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Errorf("a read-only instance with no login on the pod's address: %v", err)
+	}
+	if _, err := checkAuth(options{readOnly: true, insecureNoAuth: true, webAddr: "127.0.0.1:9080"}); err != nil {
+		t.Errorf("a read-only instance with no login on loopback: %v", err)
+	}
+	if got := (options{readOnly: true}).access(); !strings.Contains(got, "change nothing") {
+		t.Errorf("a read-only instance logs %q for what everyone may do", got)
 	}
 }

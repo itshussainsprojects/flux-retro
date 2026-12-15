@@ -63,6 +63,7 @@ const state = {
   setup: null,
   history: [],
   historyErrors: [],
+  historyUnavailable: "",
   historyLoaded: false,
   loaded: false,
   fingerprint: "",
@@ -152,7 +153,7 @@ async function refresh() {
     banner("");
     state.loaded = true;
     if (setup) state.setup = setup;
-    state.workloads = L.withSetup(list.workloads || [], state.setup);
+    state.workloads = L.withReadOnly(L.withSetup(list.workloads || [], state.setup), state.me);
     state.generatedAt = list.generatedAt || "";
     state.rows = L.rows(state.workloads);
     if (history) {
@@ -162,6 +163,7 @@ async function refresh() {
       } else {
         state.history = history.entries || [];
         state.historyErrors = history.errors || [];
+        state.historyUnavailable = history.unavailable || "";
       }
     }
     const present = new Set(state.workloads.map(L.workloadKey));
@@ -210,7 +212,7 @@ function render(force) {
       state.loaded,
       state.workloads,
       state.setup,
-      wantsHistory() && [state.historyLoaded, state.history, state.historyErrors, minute],
+      wantsHistory() && [state.historyLoaded, state.history, state.historyErrors, state.historyUnavailable, minute],
       state.filter,
       [...state.selected],
       state.fixTab,
@@ -842,7 +844,7 @@ function timelineItem(r) {
 
 function drawerHistory(entries) {
   if (!state.historyLoaded) return h("p", { class: "muted" }, "Loading…");
-  if (!entries.length) return h("p", { class: "muted" }, "No changes to this workload in the recent Git history.");
+  if (!entries.length) return h("p", { class: "muted" }, L.historyEmpty(state.historyUnavailable, "No changes to this workload in the recent Git history."));
   return h("ul", { class: "timeline" }, ...L.historyRows(entries.slice(0, 12)).map(timelineItem));
 }
 
@@ -875,7 +877,7 @@ function renderHistory() {
   }
   const rows = L.historyRows(state.history);
   if (!rows.length) {
-    fill($("history"), head, ...errors, h("p", { class: "empty" }, "No changes yet. Automate a workload or release an update, and it shows up here."));
+    fill($("history"), head, ...errors, h("p", { class: "empty" }, L.historyEmpty(state.historyUnavailable, "No changes yet. Automate a workload or release an update, and it shows up here.")));
     return;
   }
   fill($("history"),
@@ -1498,10 +1500,15 @@ async function start() {
     return;
   }
   const badge = L.authBadge(state.me);
+  const readOnly = L.readOnlyNotice(state.me);
   fill($("user"),
     state.me.name || state.me.username,
     badge ? h("span", { class: "dev", title: badge.title }, badge.label) : "",
+    readOnly ? h("span", { class: "dev", title: readOnly.text }, readOnly.label) : "",
   );
+  // UI-34: said once in the header and in full under it, on every view.
+  $("read-only").textContent = readOnly ? readOnly.text : "";
+  $("read-only").hidden = !readOnly;
   $("logout").hidden = !!badge;
   state.route = L.parseRoute(location.hash, null);
   refresh();

@@ -96,6 +96,10 @@ spec:
             - {{ printf "--session-ttl=%v" (.) | quote }}
             {{- end }}
             - --work-dir=/work
+            {{- if .Values.readOnly }}
+            # DEP-18: no controller, no write, no Secret read, no Git host.
+            - --read-only
+            {{- end }}
             {{- with .Values.annotationPrefix }}
             - {{ printf "--annotation-prefix=%v" (.) | quote }}
             {{- end }}

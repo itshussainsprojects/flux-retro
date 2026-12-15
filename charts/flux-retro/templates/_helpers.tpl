@@ -118,6 +118,10 @@ unless OIDC is configured or insecureNoAuth is set explicitly.
 {{- fail "flux-retro: httpRoute.hostnames is required when httpRoute.enabled is set. Without a host name the route would answer for every name the Gateway serves." }}
 {{- end }}
 {{- end }}
+{{- /* DEP-18: a read-only instance is given no Git credentials, so asking for some is a mistake. */ -}}
+{{- if and .Values.readOnly .Values.gitSecrets }}
+{{- fail "flux-retro: readOnly cannot be combined with gitSecrets. A read-only instance reads no Secret and gets no Role for one; remove gitSecrets, or install the instance that makes the changes without readOnly." }}
+{{- end }}
 {{- if not (has .Values.scanMode (list "annotated" "all")) }}
 {{- fail (printf "flux-retro: scanMode must be \"annotated\" or \"all\", got %q." .Values.scanMode) }}
 {{- end }}

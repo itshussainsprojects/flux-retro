@@ -162,6 +162,7 @@ code, .mono { font-family: var(--mono); font-size: 0.86em; }
 .toplink:hover { color: var(--top-ink); }
 
 .banner { margin: 1rem 1.5rem 0; padding: 0.7rem 1rem; border-radius: 4px; background: var(--bad-bg); color: var(--bad); }
+.notice { margin: 1rem 1.5rem 0; padding: 0.7rem 1rem; border-radius: 4px; border: 1px solid var(--line); color: var(--muted); }
 
 main { padding: 1.4rem 1.5rem 4rem; max-width: 96rem; margin: 0 auto; }
 

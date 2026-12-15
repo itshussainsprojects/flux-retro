@@ -192,3 +192,17 @@ with annotations.
   restarted watching them. A kind that stops being served does not cause a
   restart: only a kind missing at start can, so the restarted process does
   not restart again for it. A failed discovery counts as no change.
+
+## Read-only
+
+- **CTL-23** Started with `--read-only`, the process runs no controller,
+  whatever the API server serves: nothing is reconciled, no Flux object is
+  created, changed or deleted, no Event is recorded, no annotation is
+  patched and no repository is cloned. The work directory is not prepared.
+  The process does not exit when kinds appear (CTL-13, CTL-22), because it
+  has no controller to restart with. The web layer runs alone, as a
+  read-only one (WEB-29), and is given no Git writer, no client to write
+  with and no reader of Secrets. The store of findings (CTL-10) stays
+  empty: findings are made by reconciling, and are kept in the process that
+  reconciles. Who is let in is decided as for any other instance (AUTH-9,
+  AUTH-10): `--read-only` loosens nothing.

@@ -32,6 +32,12 @@ var oidc = []string{
 // helmTemplate renders the chart. A rendering failure is returned as text.
 func helmTemplate(t *testing.T, args ...string) (objs []object, stderr string, err error) {
 	t.Helper()
+	return helmTemplateAs(t, release, namespace, args...)
+}
+
+// helmTemplateAs renders the chart as a release of the given name.
+func helmTemplateAs(t *testing.T, release, namespace string, args ...string) (objs []object, stderr string, err error) {
+	t.Helper()
 	if _, lookErr := exec.LookPath("helm"); lookErr != nil {
 		t.Skip("helm is not on PATH")
 	}
@@ -836,4 +842,126 @@ func TestChartFlags(t *testing.T) {
 	if _, stderr, err := helmTemplate(t, append(oidc, "--set", "scanMode=everything")...); err == nil || !strings.Contains(stderr, "scanMode") {
 		t.Errorf("invalid scanMode accepted: %v %s", err, stderr)
 	}
+}
+
+// Spec: DEP-18 — a read-only release: the flag, a ClusterRole that only
+// reads, and no way to a Secret through RBAC.
+func TestChartReadOnly(t *testing.T) {
+	read := []string{"get", "list", "watch"}
+	want := map[string][]string{
+		"apps/deployments":  read,
+		"apps/statefulsets": read,
+		"apps/daemonsets":   read,
+		"batch/cronjobs":    read,
+		"kustomize.toolkit.fluxcd.io/kustomizations":     read,
+		"helm.toolkit.fluxcd.io/helmreleases":            read,
+		"source.toolkit.fluxcd.io/gitrepositories":       read,
+		"source.toolkit.fluxcd.io/ocirepositories":       read,
+		"image.toolkit.fluxcd.io/imagerepositories":      read,
+		"image.toolkit.fluxcd.io/imagepolicies":          read,
+		"image.toolkit.fluxcd.io/imageupdateautomations": read,
+		"fluxcd.controlplane.io/fluxinstances":           read,
+	}
+	withReview := map[string][]string{"authorization.k8s.io/subjectaccessreviews": {"create"}}
+	for k, v := range want {
+		withReview[k] = v
+	}
+
+	for name, c := range map[string]struct {
+		args  []string
+		rules map[string][]string
+	}{
+		"no login":        {[]string{"--set", "insecureNoAuth=true"}, want},
+		"LAN mode":        {[]string{"--set", "lanMode.enabled=true", "--set", "lanMode.hosts={view.home.arpa}"}, want},
+		"sign-in":         {oidc, withReview},
+		"with namespaces": {[]string{"--set", "insecureNoAuth=true", "--set", "gitSecretNamespaces={flux-system,tenant-a}"}, want},
+	} {
+		t.Run(name, func(t *testing.T) {
+			objs := render(t, append([]string{"--set", "readOnly=true"}, c.args...)...)
+			_, ctr := container(t, objs)
+			if args := strs(ctr, "args"); !hasArg(args, "--read-only") {
+				t.Errorf("the flag is not passed: %v", args)
+			}
+			if got := rules(one(t, objs, "ClusterRole")); !reflect.DeepEqual(got, c.rules) {
+				t.Errorf("ClusterRole rules:\n got %v\nwant %v", got, c.rules)
+			}
+			if n := len(ofKind(objs, "Role")) + len(ofKind(objs, "RoleBinding")); n != 0 {
+				t.Errorf("%d Roles and RoleBindings are rendered; a read-only instance gets none", n)
+			}
+			for _, kind := range []string{"ClusterRole", "Role"} {
+				for _, o := range ofKind(objs, kind) {
+					for key := range rules(o) {
+						if strings.HasSuffix(key, "/secrets") || strings.HasSuffix(key, "/*") || strings.HasPrefix(key, "*/") {
+							t.Errorf("%s %s grants %s", kind, str(o, "metadata", "name"), key)
+						}
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("not the default", func(t *testing.T) {
+		objs := render(t, oidc...)
+		_, ctr := container(t, objs)
+		if hasArg(strs(ctr, "args"), "--read-only") {
+			t.Error("the default render is read-only")
+		}
+		if len(ofKind(objs, "Role")) == 0 {
+			t.Error("the default render has no Role for Git credentials")
+		}
+	})
+
+	t.Run("refused with Secrets named for it to read", func(t *testing.T) {
+		_, stderr, err := helmTemplate(t, "--set", "readOnly=true", "--set", "insecureNoAuth=true", "--set", "gitSecrets={flux-system/push-auth}")
+		if err == nil || !strings.Contains(stderr, "readOnly cannot be combined with gitSecrets") {
+			t.Errorf("err %v, stderr %s", err, stderr)
+		}
+	})
+
+	t.Run("still refused without a way in", func(t *testing.T) {
+		if _, stderr, err := helmTemplate(t, "--set", "readOnly=true"); err == nil || !strings.Contains(stderr, "oidc.issuerURL is required") {
+			t.Errorf("err %v, stderr %s", err, stderr)
+		}
+	})
+
+	t.Run("beside the instance that writes, no name is shared", func(t *testing.T) {
+		main, stderr, err := helmTemplateAs(t, "flux-retro", "flux-retro", oidc...)
+		if err != nil {
+			t.Fatalf("%v\n%s", err, stderr)
+		}
+		view, stderr, err := helmTemplateAs(t, "flux-retro-view", "flux-retro-view", "--set", "readOnly=true", "--set", "insecureNoAuth=true")
+		if err != nil {
+			t.Fatalf("%v\n%s", err, stderr)
+		}
+		// Cluster-scoped objects by name; namespaced ones by namespace too.
+		// The Roles for Secrets live in the Secrets' namespace, not the
+		// release's, so they count as well.
+		id := func(o object) string {
+			kind, _ := o["kind"].(string)
+			if kind == "ClusterRole" || kind == "ClusterRoleBinding" {
+				return kind + "/" + str(o, "metadata", "name")
+			}
+			return kind + "/" + str(o, "metadata", "namespace") + "/" + str(o, "metadata", "name")
+		}
+		seen := map[string]bool{}
+		for _, o := range main {
+			seen[id(o)] = true
+		}
+		for _, kind := range []string{"ClusterRole", "ClusterRoleBinding"} {
+			if !seen[kind+"/flux-retro"] {
+				t.Fatalf("the writing release has no %s named flux-retro: %v", kind, seen)
+			}
+		}
+		for _, o := range view {
+			if kind, _ := o["kind"].(string); (kind == "Role" || kind == "RoleBinding" || kind == "ClusterRole" || kind == "ClusterRoleBinding") && seen[id(o)] {
+				t.Errorf("both releases render %s", id(o))
+			}
+		}
+		crb := one(t, view, "ClusterRoleBinding")
+		subjects := list(crb, "subjects")
+		if str(crb, "roleRef", "name") != "flux-retro-view" || len(subjects) != 1 ||
+			str(subjects[0], "name") != "flux-retro-view" || str(subjects[0], "namespace") != "flux-retro-view" {
+			t.Errorf("the read-only release's binding = %v", crb)
+		}
+	})
 }
