@@ -214,18 +214,13 @@ func run(o options) error {
 	ctx, stop := context.WithCancel(ctrl.SetupSignalHandler())
 	defer stop()
 	controllerRunning := o.reconciles(apis)
-	var writer *gitops.Writer
-	if !o.readOnly {
-		writer = &gitops.Writer{Repos: &gitops.Repos{WorkDir: o.workDir, Bot: bot}, Annotations: ann}
-		grantWrites(server, mgr.GetClient(), mgr.GetAPIReader(), writer)
-	}
+	writer := o.wire(server, mgr.GetClient(), mgr.GetAPIReader(), ann, bot)
 	server.ControllerRunning = func() bool { return controllerRunning }
 	switch {
 	case o.readOnly:
 		// CTL-23: no controller, no Git writer, and nothing that restarts
 		// the process for a controller it will never run.
 		log.Info("READ-ONLY: this instance shows the dashboard and changes nothing. No controller runs, no Secret is read and no Git host is contacted")
-		server.ReadOnly = true
 	case controllerRunning:
 		reconciler := &controller.Reconciler{
 			Client:    mgr.GetClient(),
@@ -324,11 +319,18 @@ func (o options) access() string {
 	return "full access"
 }
 
-// grantWrites gives the web server what it changes things with: a client
-// that may write, a reader of Secrets and the Git writer. A read-only
-// instance never calls it (CTL-23), so its server holds none of them.
-func grantWrites(s *web.Server, c client.Client, secrets client.Reader, w *gitops.Writer) {
+// wire gives the web server what it changes things with: a client that may
+// write, a reader of Secrets and the Git writer, which it returns. A
+// read-only instance gets none of them (CTL-23): its server is marked
+// read-only and there is no writer.
+func (o options) wire(s *web.Server, c client.Client, secrets client.Reader, ann annotations.Config, bot gitops.Identity) *gitops.Writer {
+	if o.readOnly {
+		s.ReadOnly = true
+		return nil
+	}
+	w := &gitops.Writer{Repos: &gitops.Repos{WorkDir: o.workDir, Bot: bot}, Annotations: ann}
 	s.Client, s.APIReader, s.Writer = c, secrets, w
+	return w
 }
 
 // cachedAPIs re-detects the served kinds at most every few seconds while

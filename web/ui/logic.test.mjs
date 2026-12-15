@@ -2157,6 +2157,7 @@ test("UI-34 a read-only instance says so, and what it does not show", () => {
   assert.match(n.text, /only by the instance that makes the changes/);
   // With no sign-in the badge beside it does not promise full access.
   assert.doesNotMatch(authBadge({ authMode: "lan", readOnly: true }).title, /full access/);
+  assert.match(authBadge({ authMode: "lan", readOnly: true }).title, /is this user, and can change nothing here\.$/);
 });
 
 test("UI-34 a read-only instance offers no control, whatever the rows say", () => {

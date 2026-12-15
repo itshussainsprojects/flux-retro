@@ -46,7 +46,9 @@ excludeNamespaces:
 # created: gitSecretNamespaces is ignored, and gitSecrets must be empty. For a
 # second release beside the one that makes the changes, under another release
 # name. It shows no reasons, last commits, push checks or History: those are
-# the other instance's.
+# the other instance's. With sign-in, give it a Secret and a session key of
+# its own (oidc.existingSecret, session.key): whoever holds a session key
+# can sign in as anyone wherever that key is used.
 readOnly: false
 
 # -- Namespaces whose Secrets flux-retro may read (`get` only). These are the

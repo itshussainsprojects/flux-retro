@@ -1676,7 +1676,7 @@ export function authBadge(me) {
     return {
       mode,
       label: "LAN mode",
-      title: `Started with --lan-mode: there is no sign-in. Everyone who can reach this address is this user, with ${me.readOnly ? "nothing to change here" : "full access"}.`,
+      title: `Started with --lan-mode: there is no sign-in. Everyone who can reach this address is this user, ${me.readOnly ? "and can change nothing here" : "with full access"}.`,
     };
   }
   if (mode === "none") {

@@ -201,8 +201,9 @@ with annotations.
   patched and no repository is cloned. The work directory is not prepared.
   The process does not exit when kinds appear (CTL-13, CTL-22), because it
   has no controller to restart with. The web layer runs alone, as a
-  read-only one (WEB-29), and is given no Git writer, no client to write
-  with and no reader of Secrets. The store of findings (CTL-10) stays
+  read-only one (WEB-29), and is given no Git writer, no reader of Secrets
+  and no client in the place it writes from. The client it reads with is
+  kept from writing by its permissions (DEP-18), not by its type. The store of findings (CTL-10) stays
   empty: findings are made by reconciling, and are kept in the process that
   reconciles. Who is let in is decided as for any other instance (AUTH-9,
   AUTH-10): `--read-only` loosens nothing.

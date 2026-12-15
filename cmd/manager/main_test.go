@@ -4,6 +4,9 @@ import (
 	"strings"
 	"testing"
 
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/kingdonb/flux-retro/internal/annotations"
 	"github.com/kingdonb/flux-retro/internal/flux"
 	"github.com/kingdonb/flux-retro/internal/gitops"
 	"github.com/kingdonb/flux-retro/internal/web"
@@ -73,16 +76,23 @@ func TestReadOnly(t *testing.T) {
 		}
 	}
 
-	// What a server changes things with is given in one place, which a
-	// read-only instance does not pass through.
-	var s web.Server
-	if s.Writer != nil || s.Client != nil || s.APIReader != nil {
-		t.Fatal("a server starts out with something to write with")
+	// What a server changes things with is given in one place, and a
+	// read-only instance is given none of it.
+	c, secrets := fake.NewClientBuilder().Build(), fake.NewClientBuilder().Build()
+	s := &web.Server{}
+	w := (options{workDir: "/work"}).wire(s, c, secrets, annotations.Config{}, gitops.Identity{})
+	if w == nil || s.Writer != w || s.Client == nil || s.APIReader == nil || s.ReadOnly {
+		t.Errorf("an instance that is not read-only was wired with writer %v, client %v, reader of Secrets %v, read-only %v", w, s.Client, s.APIReader, s.ReadOnly)
 	}
-	w := &gitops.Writer{}
-	grantWrites(&s, nil, nil, w)
-	if s.Writer != w {
-		t.Error("grantWrites did not hand over the Git writer")
+	s = &web.Server{}
+	if w := (options{readOnly: true, workDir: "/work"}).wire(s, c, secrets, annotations.Config{}, gitops.Identity{}); w != nil {
+		t.Error("a read-only instance was given a Git writer")
+	}
+	if s.Writer != nil || s.Client != nil || s.APIReader != nil {
+		t.Errorf("a read-only server holds something to write with: writer %v, client %v, reader of Secrets %v", s.Writer, s.Client, s.APIReader)
+	}
+	if !s.ReadOnly {
+		t.Error("a read-only instance's server is not marked read-only")
 	}
 
 	// Read-only does not loosen how people get in.

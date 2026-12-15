@@ -768,7 +768,11 @@ Then open <http://localhost:9080>. Give it a release name of its own, as
 here: two releases of the same name would share one ClusterRole. It works
 with sign-in too: set the `oidc` values as in
 [A real installation](#a-real-installation), with a redirect URL of its own,
-and each person sees the namespaces Kubernetes lets them see.
+and each person sees the namespaces Kubernetes lets them see. Make it a
+Secret of its own, with a session key of its own, and never copy the first
+instance's: a session is whatever that key seals, so whoever takes the key
+from this instance could sign in to the other one as anyone, and change
+things there. A separate client at your identity provider is better too.
 
 What it cannot do:
 
