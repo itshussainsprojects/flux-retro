@@ -90,10 +90,6 @@ func (s Source) Applied() bool { return s.SHA != "" && s.AppliedSHA == s.SHA }
 // Writable reports whether the workload can be written back to Git.
 func (s Source) Writable() bool { return s.Reason == "" }
 
-// CanUndo reports whether flux-retro's annotations and markers can be taken
-// out of the workload's manifest in Git (DSC-21).
-func (s Source) CanUndo() bool { return s.Writable() || s.Undoable }
-
 // Pusher is the GitRepository whose URL and credentials commits are pushed
 // with: the one the workload is applied from, unless DSC-15 found another.
 func (s Source) Pusher() types.NamespacedName {
