@@ -13,6 +13,7 @@ cluster; each section says what that check is.
 | [0.2.0](#020) | Sign-in with Pocket ID, over TLS; what this project is | Released; [notes](https://github.com/kingdonb/flux-retro/releases/tag/v0.2.0) |
 | [0.3.0](#030) | StatefulSets, DaemonSets and CronJobs | Released; [notes](https://github.com/kingdonb/flux-retro/releases/tag/v0.3.0) |
 | [0.3.1](#031) | Three bugs: a bootstrapped Flux, APIs installed later, failed charts | Released; [notes](https://github.com/kingdonb/flux-retro/releases/tag/v0.3.1) |
+| [0.3.2](#032) | Operator-made workloads; a read-only instance | Released; [notes](https://github.com/kingdonb/flux-retro/releases/tag/v0.3.2) |
 | [0.4.0](#040) | From `flux bootstrap` to the Flux Operator; push to a review branch | Planned |
 
 The cluster these are checked on is a single-node k3s with Flux, Traefik as the
@@ -948,6 +949,28 @@ automation of the chart, about 90 seconds after it was published, and ran
 it without a restart. The test cluster has no bootstrapped Flux and no
 failed chart, so #9 and #23 rest on the tests; neither has been seen on a
 real cluster.
+
+## 0.3.2
+
+A patch: one fix, and one feature that merged ahead of 0.4.0 so the test
+cluster could run it from `main`. What is left is in the
+[issues](https://github.com/kingdonb/flux-retro/issues).
+
+- [#50](https://github.com/kingdonb/flux-retro/issues/50): a workload an
+  operator made from a chart's objects, such as the Prometheus Operator's
+  Alertmanager StatefulSet or Flagger's primary Deployment, copies the
+  chart's Helm labels and could be taken for part of the release. It could
+  take the release's image policy and its place in the values, and be shown
+  as automated. Such a workload now takes none of its release's intent,
+  values or chart commit, and is never shown as automated (DSC-20).
+- [#44](https://github.com/kingdonb/flux-retro/pull/44): a read-only
+  instance (`readOnly: true`), a second dashboard that can change nothing
+  and holds no credentials. Off by default.
+
+**How it was checked.** `make check`, then the end-to-end run on the tag.
+The read-only instance has run on the test cluster from `main`'s canary.
+The test cluster tracks no chart whose operator makes workloads, so #50
+rests on the tests.
 
 ## 0.4.0
 
