@@ -123,12 +123,18 @@ func TestOtherKindsAreRows(t *testing.T) {
 		owned := fluxtest.Object(t, podManifest(flux.KindStatefulSet, "made", "ghcr.io/acme/db:1.0.0"))
 		yes := true
 		owned.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "db.example.com/v1", Kind: "Database", Name: "main", UID: "uid-db", Controller: &yes}})
+		owned.SetAnnotations(map[string]string{"image-automation.fluxcd.io/automated": "true"})
 		if err := e.c.Create(t.Context(), owned); err != nil {
 			t.Fatal(err)
 		}
 		w, ok := e.row("jane", flux.KindStatefulSet, "default", "made")
 		if !ok || w.Source.Writable || w.Source.Reason != flux.ReasonUnmanaged || !strings.Contains(w.Source.Message, "made by Database main") {
 			t.Fatalf("row = %+v", w.Source)
+		}
+		// Tracked by its own annotations, and never shown as automated:
+		// nothing is written to it.
+		if !w.Tracked || w.Automated {
+			t.Fatalf("tracked %v, automated %v", w.Tracked, w.Automated)
 		}
 		r := e.do("PUT", ofKind(auto("made"), flux.KindStatefulSet), "jane", map[string]any{"automated": false})
 		if r.status != http.StatusConflict || r.errorCode(t) != flux.ReasonUnmanaged {

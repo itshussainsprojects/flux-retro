@@ -31,9 +31,15 @@ How a workload is traced back to the Git repository that declares it.
   that owner and is not declared in Git, whatever labels it carries: an
   operator may copy the labels of DSC-1 or DSC-2 from its own resource onto
   what it makes. Such a workload has no source, with reason `Unmanaged`, and
-  the message names the owner's kind and name. It can be tracked as DSC-1
-  says and is never written back. Flux and Helm set no owner reference on
-  what they apply.
+  the message names the owner's kind and name. It can be tracked by its own
+  annotations, as DSC-1 says, and is never written back. Labels of DSC-2
+  copied onto it do not make it part of that release: it takes neither the
+  HelmRelease's annotations (ANN-18) nor a place in its values (DSC-17),
+  and a commit to the release's chart does not count it among what the
+  release renders. A workload that Flagger made from a Canary's target (its
+  primary Deployment or DaemonSet) takes no intent at all, since its
+  annotations are a copy of the target's. It is never shown as automated. Flux and Helm set no owner
+  reference on what they apply.
 - **DSC-21** A pod workload labelled `app.kubernetes.io/part-of: flux` that
   carries the labels of DSC-1 is a controller of a Flux that `flux
   bootstrap` installed: the Kustomization applies it from

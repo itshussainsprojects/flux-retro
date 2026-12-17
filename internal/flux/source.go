@@ -133,8 +133,15 @@ func Release(ctx context.Context, c client.Reader, obj client.Object) (*helmv2.H
 // Intent returns the annotations that say what is wanted for a pod workload:
 // its own, or those of the HelmRelease that renders it. Annotations on a
 // rendered object are the chart's and are lost at the next upgrade, so they
-// are not read (ANN-18).
+// are not read (ANN-18). What a controller made is not rendered by a
+// release, whatever labels it was given, and has only its own (DSC-20).
 func Intent(ctx context.Context, c client.Reader, obj client.Object) (map[string]string, error) {
+	if owner := metav1.GetControllerOf(obj); owner != nil {
+		if copiesAnnotations(owner) {
+			return nil, nil
+		}
+		return obj.GetAnnotations(), nil
+	}
 	if obj.GetLabels()[HelmNameLabel] == "" {
 		return obj.GetAnnotations(), nil
 	}
@@ -143,6 +150,14 @@ func Intent(ctx context.Context, c client.Reader, obj client.Object) (map[string
 		return nil, err
 	}
 	return hr.Annotations, nil
+}
+
+// copiesAnnotations reports whether the owner is a controller that copies
+// the annotations of a workload declared elsewhere onto the one it makes, so
+// that they say nothing about what is wanted for it: Flagger's Canary makes
+// the primary from its target (DSC-20).
+func copiesAnnotations(owner *metav1.OwnerReference) bool {
+	return owner.Kind == "Canary" && strings.HasPrefix(owner.APIVersion, "flagger.app/")
 }
 
 // released reports whether helm-controller has finished with the HelmRelease

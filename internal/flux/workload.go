@@ -308,9 +308,10 @@ func InstanceRunning(u *unstructured.Unstructured) string {
 
 // Release names the HelmRelease whose chart rendered the workload, by the
 // labels helm-controller puts on what it renders (DSC-2). It is empty for
-// anything that is not such a pod workload.
+// anything that is not such a pod workload, and for one a controller made,
+// which may carry labels copied from what the release did render (DSC-20).
 func (w *Workload) Release() types.NamespacedName {
-	if !IsPodKind(w.Kind) {
+	if !IsPodKind(w.Kind) || metav1.GetControllerOf(w.Object) != nil {
 		return types.NamespacedName{}
 	}
 	labels := w.Object.GetLabels()
