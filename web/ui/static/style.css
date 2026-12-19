@@ -454,7 +454,7 @@ input[type="text"] {
 .trail .parts li { flex-wrap: wrap; row-gap: 0; }
 .trail .parts li .why { flex-basis: 100%; }
 .trail li.open > .went .what, .trail .parts li.open { color: var(--accent); }
-.trail.unseen li.open > .went .what { color: var(--warn-ink); }
+.trail:is(.unseen, .failed, .superseded) li.open > .went .what { color: var(--warn-ink); }
 .timeline { list-style: none; margin: 0; padding: 0; }
 .timeline li { display: flex; gap: 0.7rem; padding: 0.5rem 0; border-bottom: 1px solid var(--line); font-size: 0.9rem; }
 .timeline li:last-child { border-bottom: 0; }

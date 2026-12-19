@@ -911,7 +911,7 @@ export function trailView(trail, now = Date.now(), failed = "") {
     title: p.of || "",
     open: !p.end,
     took: p.end ? took(span(p, now)) : trail.end ? "" : `waiting ${took(span(p, now))}`,
-    note: (step.id === "rollout" && STEP_NOTES[p.note]) || "",
+    note: p.detail || (step.id === "rollout" && STEP_NOTES[p.note]) || "",
   });
   const steps = trail.steps.map((st) => {
     const open = !st.end;
@@ -922,6 +922,7 @@ export function trailView(trail, now = Date.now(), failed = "") {
     if (open && trail.end) label = `Not seen: ${words[1]}`;
     const stopped = open && !trail.end && st.id === "rollout" && failed;
     if (stopped) label = failed;
+    if (open && st.id === "rollout" && st.detail) label = st.detail;
     // Running is said only of what was seen to run (UI-31).
     const noted = st.id === "rollout" && !open && (st.steps || []).map((p) => ROLLOUT_NOTED[p.note]).find(Boolean);
     if (noted) label = noted;
@@ -938,13 +939,16 @@ export function trailView(trail, now = Date.now(), failed = "") {
     };
   });
   const verbs = { ...ACTION_LABELS, automation: "Change" };
-  const state = !trail.end ? "open" : trail.outcome === "live" ? "live" : "unseen";
+  const state = !trail.end ? "open" : ["live", "failed", "superseded"].includes(trail.outcome) ? trail.outcome : "unseen";
   const total = took(span({ start: trail.start, end: trail.end }, now));
   return {
     title: `${verbs[trail.action] || "Change"} · ${shortSHA(trail.commit)}`,
     state,
     total:
-      state === "open" ? `${total} so far` : state === "live" ? `${total} in all` : `not seen to finish: flux-retro watched for ${total}`,
+      state === "open" ? `${total} so far` : state === "live" ? `${total} in all`
+        : state === "failed" ? `rollout failed after ${total}`
+        : state === "superseded" ? `superseded after ${total}`
+        : `not seen to finish: flux-retro watched for ${total}`,
     steps,
   };
 }
