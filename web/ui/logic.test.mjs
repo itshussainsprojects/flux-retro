@@ -2185,3 +2185,28 @@ test("UI-34 the History of a read-only instance says why it is empty", () => {
   assert.equal(historyEmpty("", "No changes yet."), "No changes yet.");
   assert.equal(historyEmpty(undefined, "No changes yet."), "No changes yet.");
 });
+
+
+// Spec: UI-26, WEB-24 — showing a Flagger gate is not showing a live release.
+test("UI-26 displays Flagger gating and distinct terminal outcomes", () => {
+  const start = "2026-05-01T10:00:00Z";
+  const end = "2026-05-01T10:12:05Z";
+  const pending = {
+    action: "tag", commit: "a1b2c3d4", start,
+    steps: [{ id: "rollout", start, detail: "Flagger: WaitingPromotion · held by a Flagger gate",
+      steps: [{ id: "rollout", start, of: "Deployment default/example-primary", detail: "canary weight 50" }] }],
+  };
+  const view = trailView(pending, Date.parse(end));
+  assert.equal(view.state, "open");
+  assert.match(view.steps[0].label, /held by a Flagger gate/);
+  assert.match(view.steps[0].parts[0].note, /canary weight 50/);
+
+  const failed = trailView({...pending, end, outcome: "failed",
+    steps: [{...pending.steps[0], detail: "Flagger promotion failed; traffic remains on the canary"}]});
+  assert.equal(failed.state, "failed");
+  assert.match(failed.total, /rollout failed/);
+  assert.match(failed.steps[0].label, /traffic remains on the canary/);
+  const superseded = trailView({...pending, end, outcome: "superseded"});
+  assert.equal(superseded.state, "superseded");
+  assert.match(superseded.total, /superseded after/);
+});
