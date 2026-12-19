@@ -377,7 +377,14 @@ JSON over HTTP under `/api/v1`. Errors are `{"error": {"code", "message"}}`.
   the policy selects, has the note `nothing`; both take no time. A part of
   `rollout` may have the note `next-run` or `manual` (WEB-28). The trail
   ends with `outcome` `live`, or `unseen` when it has not finished ten
-  minutes after it began, and is then kept for an hour. It is followed
+  minutes after it began, and is then kept for an hour. For a workload that
+  a Flagger Canary targets, readiness is not proof of promotion: Flagger
+  can keep an idle target at zero replicas and Helm can be Ready before
+  analysis. The rollout waits for the target's requested images on a
+  rolled-out, serving primary. It reports Flagger's phase while waiting,
+  stays open for active analysis or a suspended Canary, and ends
+  `failed` for an observed new failure or `superseded` when another
+  revision displaced it before promotion. It is followed
   whether or not anyone has the page open, is visible to everyone who may
   view the workload, and is held in memory only. It follows one commit of
   Flux's automation: a later one that the first makes possible is in the

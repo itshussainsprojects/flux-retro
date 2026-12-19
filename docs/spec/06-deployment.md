@@ -10,7 +10,8 @@
   patch `gitrepositories`; full control of `imagerepositories`,
   `imagepolicies`, `imageupdateautomations`; read `fluxinstances` (DSC-12,
   and to tailor setup instructions, WEB-15); create `subjectaccessreviews`;
-  create, patch and list `events` (listing is for FLX-19).
+  create, patch and list `events` (listing is for FLX-19); get and list
+  `canaries.flagger.app` for rollout observation (WEB-24).
 - **DEP-3** Secret access is not cluster-wide: `get` on `secrets` is granted
   by a `Role` in each namespace listed in `gitSecretNamespaces` (default
   `flux-system`), which is where GitRepository credentials live. A Secret
