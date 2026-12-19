@@ -19,6 +19,10 @@ rules:
   - apiGroups: ["kustomize.toolkit.fluxcd.io"]
     resources: ["kustomizations"]
     verbs: ["get", "list", "watch"]
+  # Optional Flagger promotion observations do not write Canary resources.
+  - apiGroups: ["flagger.app"]
+    resources: ["canaries"]
+    verbs: ["get", "list"]
   # A workload a chart renders is traced through its HelmRelease (DSC-2).
   - apiGroups: ["helm.toolkit.fluxcd.io"]
     resources: ["helmreleases"]
