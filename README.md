@@ -397,6 +397,10 @@ branch, in 0.4.0.
   operator's own resource.
 - A CronJob's change reads as live once the CronJob holds the version. Its
   next run is the first to use it, and no run is waited for.
+- For a Flagger-managed Deployment or DaemonSet, the change trail waits
+  for the requested images on the serving primary. Helm or Kustomization
+  readiness alone can be green while analysis is still running. The
+  chart gives flux-retro read-only access to list Canary resources.
 - A StatefulSet or DaemonSet that replaces pods only when they are deleted
   (`OnDelete`, or a partition above 0) is not waited for either: the change
   reads as live once the object holds the version.
