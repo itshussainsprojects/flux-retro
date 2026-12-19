@@ -61,7 +61,9 @@ const (
 	// TrailLive: everything the change set in motion was seen to finish.
 	TrailLive = "live"
 	// TrailUnseen: flux-retro stopped watching before that.
-	TrailUnseen = "unseen"
+	TrailUnseen     = "unseen"
+	TrailFailed     = "failed"
+	TrailSuperseded = "superseded"
 
 	// A finished trail is kept this long, in memory.
 	trailKeep = time.Hour
@@ -80,8 +82,9 @@ type TrailStep struct {
 	End    *time.Time `json:"end,omitempty"`
 	// Note is NoteBefore or NoteNothing, and the step then took no time; or,
 	// on a part of the rollout, NoteNextRun or NoteManual.
-	Note  string      `json:"note,omitempty"`
-	Steps []TrailStep `json:"steps,omitempty"`
+	Note   string      `json:"note,omitempty"`
+	Detail string      `json:"detail,omitempty"`
+	Steps  []TrailStep `json:"steps,omitempty"`
 
 	// waited says a look at the step found it not done.
 	waited bool
@@ -94,8 +97,7 @@ type Trail struct {
 	Commit string     `json:"commit"`
 	Start  time.Time  `json:"start"`
 	End    *time.Time `json:"end,omitempty"`
-	// Outcome is empty while the change is under way, then TrailLive or
-	// TrailUnseen.
+	// Outcome is empty while the change is under way, then a Trail outcome.
 	Outcome string      `json:"outcome,omitempty"`
 	Steps   []TrailStep `json:"steps"`
 }
@@ -105,10 +107,12 @@ type queued struct{ id, commit string }
 // trail is a Trail with what is needed to follow it.
 type trail struct {
 	Trail
-	key  types.NamespacedName
-	src  flux.Source
-	auto types.NamespacedName // the ImageUpdateAutomation that writes for the workload
-	done func(Workload) bool
+	key          types.NamespacedName
+	src          flux.Source
+	auto         types.NamespacedName // the ImageUpdateAutomation that writes for the workload
+	done         func(Workload) bool
+	changedLines []string
+	canary       canaryTrail
 	// queue is what comes after the step under way.
 	queue []queued
 	// wrote says the change hands the version to Flux's automation: it is
@@ -213,6 +217,11 @@ func (s *Server) startTrail(ctx context.Context, it changeItem, action, commit s
 		auto:  types.NamespacedName{Namespace: it.sub.w.Namespace(), Name: flux.AutomationName(src.GitRepository)},
 		done:  it.done,
 		not:   map[string]bool{},
+	}
+	if it.edit.Tag != nil {
+		t.changedLines = []string{it.edit.Tag.Container}
+	} else {
+		t.changedLines = append([]string(nil), it.edit.Unpin...)
 	}
 	t.queue = []queued{{StepApply, commit}}
 	flow, wrote := flowOf(action, it.edit)
@@ -352,7 +361,11 @@ func (s *Server) advance(ctx context.Context, t *trail, row *Workload, now time.
 		t.queue = t.queue[1:]
 		t.open(next, ended)
 	}
-	if t.End == nil && now.Sub(t.Start) > pendingTTL {
+	deadlineStart := t.Start
+	if t.canary.lastHeld.After(deadlineStart) {
+		deadlineStart = t.canary.lastHeld
+	}
+	if t.End == nil && !t.canary.held && now.Sub(deadlineStart) > pendingTTL {
 		t.End, t.Outcome = &now, TrailUnseen
 	}
 }
@@ -625,6 +638,14 @@ func (s *Server) checkWrite(ctx context.Context, t *trail, st *TrailStep, row *W
 		}
 		st.end(now, now)
 		t.queue = nil
+		reader := s.APIReader
+		if reader == nil {
+			reader = s.Reader
+		}
+		key := types.NamespacedName{Namespace: row.Namespace, Name: row.Name}
+		if c, err := canaryFor(ctx, reader, row.Kind, key); c != nil || err != nil {
+			t.queue = []queued{{id: StepRollout}}
+		}
 		return true
 	}
 	return false
@@ -637,6 +658,8 @@ func (s *Server) checkRollout(ctx context.Context, t *trail, st *TrailStep, row 
 		return false
 	}
 	since := t.Start.Truncate(time.Second)
+	canaryPromoted := false
+	t.canary.held = false
 	upgraded := func(key types.NamespacedName, version string) {
 		p := &st.Steps[st.part(StepRollout, "HelmRelease "+key.String())]
 		var hr helmv2.HelmRelease
@@ -693,7 +716,37 @@ func (s *Server) checkRollout(ctx context.Context, t *trail, st *TrailStep, row 
 		}
 		key := types.NamespacedName{Namespace: row.Namespace, Name: row.Name}
 		p := &st.Steps[st.part(StepRollout, row.Kind+" "+key.String())]
-		if p.End == nil && ready {
+		reader := s.APIReader
+		if reader == nil {
+			reader = s.Reader
+		}
+		canary, err := canaryFor(ctx, reader, row.Kind, key)
+		if err != nil {
+			st.Detail = "Cannot verify Flagger promotion"
+			s.Log.Error(err, "failed to read Canary for rollout", "target", key.String())
+			return false
+		}
+		st.Detail = ""
+		if canary != nil {
+			// The target's template can be current while the old primary
+			// still serves traffic. The target part precedes promotion.
+			if p.End == nil && ready {
+				p.Detail = "Flagger target holds the requested image"
+				p.end(now, now)
+			}
+			primary := &st.Steps[st.part(StepRollout, row.Kind+" "+key.String()+"-primary")]
+			canaryPromoted = s.observeCanary(ctx, t, primary, row, key, canary, ready, now)
+			st.Detail = primary.Detail
+			if !canaryPromoted {
+				return false
+			}
+			p = &st.Steps[st.part(StepRollout, row.Kind+" "+key.String())]
+			if p.End == nil {
+				// A version already on the stable primary may be selected
+				// directly (Flagger's manual rollback path).
+				p.End = primary.End
+			}
+		} else if p.End == nil && ready {
 			if wl, err := flux.GetPods(ctx, s.Reader, row.Kind, key); err == nil {
 				if at, note, ok := rolledOut(wl.Object); ok {
 					p.Note = note
@@ -702,7 +755,7 @@ func (s *Server) checkRollout(ctx context.Context, t *trail, st *TrailStep, row 
 			}
 		}
 	}
-	if !t.done(*row) || (t.wrote && !current(row)) {
+	if !canaryPromoted && (!t.done(*row) || (t.wrote && !current(row))) {
 		return false
 	}
 	end := st.Start
